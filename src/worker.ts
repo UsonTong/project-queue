@@ -3,21 +3,47 @@ import type { OrcaWorkerApi, Disposable } from 'orca/worker'
 // @ts-ignore Node built-in
 import { execFile } from 'node:child_process'
 // @ts-ignore Node built-in
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 // @ts-ignore Node built-in
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 // @ts-ignore Node built-in
 import { dirname, join } from 'node:path'
 // @ts-ignore Node built-in
 import { env, execPath, platform } from 'node:process'
-import { aggregate, counts, currentView, deferItem, emptySources, localState, object, rows, str, until } from './queue-core.ts'
-import type { Row, Sources } from './queue-core'
+import { aggregate, counts, currentView, DEFAULT_GROUPS, deferItem, emptySources, localState, object, parseProjectGroups, rows, str, until } from './queue-core.ts'
+import type { ProjectGroup, Row, Sources } from './queue-core'
 import type { Snapshot, QueueLocalState, AddTask, Respond, Preset, TabId, ViewMode } from './protocol'
 
 type Execute = (args: string[]) => Promise<Row>
+type GroupLoader = (botName: string) => { groups: ProjectGroup[]; warning?: string }
 function commandError(raw: unknown, fallback: string) {
   const detail = object(object(raw).error)
   return Object.assign(new Error(str(detail.message) || fallback), { code: str(detail.code) })
+}
+
+export function loadProjectGroups(botName: string, botsRoot = join(homedir(), '.orca', 'bots')): { groups: ProjectGroup[]; warning?: string } {
+  try {
+    if (!existsSync(botsRoot)) return { groups: DEFAULT_GROUPS }
+    let botDir = ''
+    for (const entry of readdirSync(botsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const dir = join(botsRoot, entry.name)
+      const metaPath = join(dir, 'bot.json')
+      if (existsSync(metaPath)) {
+        try {
+          const meta = object(JSON.parse(readFileSync(metaPath, 'utf8')))
+          if (str(meta.name) === botName) { botDir = dir; break }
+        } catch { /* skip unreadable bot.json */ }
+      }
+      if (!botDir && entry.name.toLowerCase() === botName.toLowerCase()) botDir = dir
+    }
+    if (!botDir) return { groups: DEFAULT_GROUPS }
+    const file = join(botDir, 'project-groups.json')
+    if (!existsSync(file)) return { groups: DEFAULT_GROUPS }
+    return parseProjectGroups(JSON.parse(readFileSync(file, 'utf8')))
+  } catch (error) {
+    return { groups: DEFAULT_GROUPS, warning: 'project-groups.json 读取失败（' + (error instanceof Error ? error.message : '格式错误') + '），已暂用默认归组' }
+  }
 }
 
 export function resolveOrcaCli(
@@ -88,7 +114,7 @@ async function loadSources(run: Execute, bot: string, previous: Sources) {
   return { data, warnings, itemsComplete }
 }
 
-export function createWorker(run: Execute = execute, clock = Date.now) {
+export function createWorker(run: Execute = execute, clock = Date.now, readGroups: GroupLoader = loadProjectGroups) {
   const subscriptions: Disposable[] = []
   let poll: ReturnType<typeof setInterval> | undefined, debounce: ReturnType<typeof setTimeout> | undefined
   let stopped = false, chain: Promise<unknown> = Promise.resolve()
@@ -111,6 +137,7 @@ export function createWorker(run: Execute = execute, clock = Date.now) {
     const initialTab: TabId = firstTab === 'projects' || firstTab === 'add' ? firstTab : 'queue'
     const prefs = await orca.settings.get()
     let bot = str(prefs.botName) || '项目', revision = 0, warnings: string[] = [], itemsComplete = true
+    let projectGroups: ProjectGroup[] = DEFAULT_GROUPS
     let source = emptySources()
     let state: QueueLocalState, snapshot: Snapshot
     let refreshing: Promise<Snapshot> | undefined
@@ -123,7 +150,7 @@ export function createWorker(run: Execute = execute, clock = Date.now) {
     let lastStored = JSON.stringify(stored), lastBadge = ''
     async function publish() {
       const { snapshot: next, state: cleaned } = aggregate(source, state, clock(),
-        simulated ? path => Array.isArray(fixture.rules) && fixture.rules.includes(path) : existsSync, bot, itemsComplete)
+        simulated ? path => Array.isArray(fixture.rules) && fixture.rules.includes(path) : existsSync, bot, itemsComplete, projectGroups)
       state = cleaned
       const record = { ...state, botName: bot }, encoded = JSON.stringify(record)
       next.initialTab = initialTab
@@ -165,10 +192,13 @@ export function createWorker(run: Execute = execute, clock = Date.now) {
       if (!refreshing) refreshing = serialize(async () => {
         if (simulated) {
           for (const key of Object.keys(source) as (keyof Sources)[]) source[key] = rows(fixture[key])
+          projectGroups = DEFAULT_GROUPS
         } else {
           const loaded = await loadSources(run, bot, source)
+          const groupCfg = readGroups(bot)
           source = loaded.data
-          warnings = loaded.warnings
+          projectGroups = groupCfg.groups
+          warnings = groupCfg.warning ? [...loaded.warnings, groupCfg.warning] : loaded.warnings
           itemsComplete = loaded.itemsComplete
         }
         return publish()
@@ -287,7 +317,10 @@ export function createWorker(run: Execute = execute, clock = Date.now) {
             source = emptySources()
             if (!simulated) {
               const loaded = await loadSources(run, bot, source)
-              source = loaded.data; warnings = loaded.warnings; itemsComplete = loaded.itemsComplete
+              const groupCfg = readGroups(bot)
+              source = loaded.data; projectGroups = groupCfg.groups
+              warnings = groupCfg.warning ? [...loaded.warnings, groupCfg.warning] : loaded.warnings
+              itemsComplete = loaded.itemsComplete
             }
             await publish()
           }

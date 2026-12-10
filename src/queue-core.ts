@@ -70,17 +70,33 @@ export function until(preset: Preset, now: number) {
   return day.getTime()
 }
 
-const groups = [
+export type ProjectGroup = { name: string; members: string[]; terms: string[] }
+export const DEFAULT_GROUPS: ProjectGroup[] = [
   { name: '小灵 ERP（erp-ai-assistant）', members: ['erp-ai-assistant'], terms: ['erp-ai-assistant', '小灵erp', '小灵 erp', 'aierp', 'ai-native erp'] },
   { name: '慧印万佳在线设计平台', members: ['huiyinwanjia', 'huiyinwanjia-design', 'psd-signage-preview'], terms: ['huiyinwanjia', '慧印万佳', 'psd-signage-preview'] }
 ]
+export function parseProjectGroups(raw: unknown): { groups: ProjectGroup[]; warning?: string } {
+  const list = Array.isArray(raw) ? raw : object(raw).groups
+  if (!Array.isArray(list)) return { groups: DEFAULT_GROUPS, warning: 'project-groups.json 缺少 groups 数组，已暂用默认归组' }
+  const parsed: ProjectGroup[] = []
+  for (const entry of list) {
+    const item = object(entry)
+    const name = str(item.name)
+    const members = Array.isArray(item.members) ? item.members.map(m => str(m).toLowerCase()).filter(Boolean) : []
+    if (!name || !members.length) continue
+    const extra = Array.isArray(item.terms) ? item.terms.map(t => str(t).toLowerCase()).filter(Boolean) : []
+    const terms = [...new Set([name.toLowerCase(), ...members, ...extra])]
+    parsed.push({ name, members: [...new Set(members)], terms })
+  }
+  return { groups: parsed }
+}
 function newProject(name: string): Project {
   return { name, repos: [], primaryChatId: null, status: 'dormant', activeNeedsYouCount: 0,
     activeWorkers: [], runningItems: [], plannedItems: [], recentClosed: [] }
 }
 const needsYou = (r: Row) => r.status === 'needs_you' || r.status === 'needs-you'
 export function aggregate(data: Sources, previous: QueueLocalState, now: number, pathExists: (path: string) => boolean,
-  botName = '项目', itemsComplete = true) {
+  botName = '项目', itemsComplete = true, projectGroups: ProjectGroup[] = DEFAULT_GROUPS) {
   const state = localState(previous)
   const projects = new Map<string, Project>()
   const terms = new Map<string, Project>()
@@ -98,7 +114,7 @@ export function aggregate(data: Sources, previous: QueueLocalState, now: number,
     const name = path.split(/[/\\]/).pop() || path
     const display = str(repo.displayName) || name
     const labels = [name.toLowerCase(), display.toLowerCase()]
-    const group = groups.find(g => g.members.some(member => labels.includes(member)))
+    const group = projectGroups.find(g => g.members.some(member => labels.includes(member)))
     const project = getProject(group?.name || display)
     project.repos.push({ name, hasAgentsMd: pathExists(path + '/AGENTS.md') })
     if (str(repo.id)) repos.set(str(repo.id), project)

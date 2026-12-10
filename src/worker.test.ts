@@ -1,7 +1,13 @@
+// @ts-ignore Node built-in
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+// @ts-ignore Node built-in
+import { tmpdir } from 'node:os'
+// @ts-ignore Node built-in
+import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { aggregate, currentView, deferItem, emptySources, localState, parseQuestion, until } from './queue-core'
+import { aggregate, currentView, DEFAULT_GROUPS, deferItem, emptySources, localState, parseProjectGroups, parseQuestion, until } from './queue-core'
 import type { Row } from './queue-core'
-import { createWorker, resolveOrcaCli } from './worker'
+import { createWorker, loadProjectGroups, resolveOrcaCli } from './worker'
 import scenarios, { fixture } from './panel.check.ts'
 
 test('提取首个有效问题、推荐理由、简短背景和纯文本的最后一个问题', () => {
@@ -227,4 +233,51 @@ test('Windows 下优先定位 resources/bin/orca.exe 且同步失败时底栏不
       id: 'queue-status', text: '同步异常', icon: 'warning', tone: 'warning'
     })
   } finally { await w.deactivate() }
+})
+
+test('外置 project-groups.json 支持动态合组、空组拆开、损坏降级与热刷新', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pq-groups-'))
+  try {
+    const botDir = join(root, 'bot-3')
+    mkdirSync(botDir, { recursive: true })
+    writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'b3', name: '项目' }), 'utf8')
+    assert.deepEqual(loadProjectGroups('项目', root).groups, DEFAULT_GROUPS)
+
+    writeFileSync(join(botDir, 'project-groups.json'), JSON.stringify({
+      groups: [{ name: '新双仓项目', members: ['repo-a', 'repo-b'] }]
+    }), 'utf8')
+    const custom = loadProjectGroups('项目', root)
+    assert.equal(custom.warning, undefined)
+    assert.equal(custom.groups.length, 1)
+    assert.deepEqual(custom.groups[0].members, ['repo-a', 'repo-b'])
+    assert.ok(custom.groups[0].terms.includes('新双仓项目'))
+
+    const ungrouped = parseProjectGroups({ groups: [] })
+    assert.deepEqual(ungrouped.groups, [])
+    assert.equal(ungrouped.warning, undefined)
+
+    writeFileSync(join(botDir, 'project-groups.json'), '{bad json', 'utf8')
+    const broken = loadProjectGroups('项目', root)
+    assert.deepEqual(broken.groups, DEFAULT_GROUPS)
+    assert.match(broken.warning || '', /读取失败/)
+
+    let dynamicGroups = parseProjectGroups({ groups: [] }).groups
+    const run = async (args: string[]): Promise<Row> => {
+      if (args[0] === 'repo') return { repos: [
+        { id: '1', kind: 'git', path: 'C:/p/repo-a', displayName: 'repo-a' },
+        { id: '2', kind: 'git', path: 'C:/p/repo-b', displayName: 'repo-b' }
+      ] }
+      return emptySources()
+    }
+    const w = await mountWorker(createWorker(run, Date.now, () => ({ groups: dynamicGroups })))
+    try {
+      assert.equal((await w.request('queue.getState', { tab: 'projects' })).projectCount, 2)
+      dynamicGroups = custom.groups
+      await w.request('queue.refresh')
+      const merged = await w.request('queue.getState', { tab: 'projects' })
+      assert.equal(merged.projectCount, 1)
+      assert.equal(merged.projects[0].name, '新双仓项目')
+      assert.deepEqual(merged.projects[0].repos.map(r => r.name), ['repo-a', 'repo-b'])
+    } finally { await w.deactivate() }
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
