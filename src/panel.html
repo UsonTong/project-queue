@@ -8,97 +8,110 @@
 *, *::before, *::after { box-sizing: border-box }
 html, body { margin: 0; padding: 0; min-height: 100% }
 body {
-  background: var(--orca-background, #111113);
-  color: var(--orca-foreground, #ededef);
-  font: 13.5px/1.55 var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
+  background: var(--orca-background, #141414);
+  color: var(--orca-foreground, #e8e8ea);
+  font: 13px/1.5 var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
   -webkit-font-smoothing: antialiased;
-  padding: 14px 18px 28px;
   overflow-x: hidden;
 }
 h1, h2, h3, p, ul { margin: 0 }
 ul { list-style: none; padding: 0 }
 button, input, select, textarea { font: inherit; color: inherit }
 button { cursor: pointer }
-button:disabled { opacity: .42; cursor: not-allowed }
+button:disabled { opacity: .4; cursor: not-allowed }
 
 :root, html.dark {
   color-scheme: dark;
-  --fg: var(--orca-foreground, #ededef);
-  --muted: var(--orca-muted-foreground, #8a8a94);
-  --faint: color-mix(in srgb, var(--orca-muted-foreground, #8a8a94) 68%, transparent);
-  --surface: color-mix(in srgb, var(--orca-card, #18181b) 92%, var(--orca-foreground, #fff) 2%);
-  --surface-2: color-mix(in srgb, var(--orca-muted, #1f1f23) 72%, transparent);
-  --hover: color-mix(in srgb, var(--orca-accent, #27272c) 85%, transparent);
-  --line: color-mix(in srgb, var(--orca-border, #2b2b30) 72%, transparent);
-  --line-soft: color-mix(in srgb, var(--orca-border, #2b2b30) 44%, transparent);
-  --line-strong: color-mix(in srgb, var(--orca-foreground, #fff) 18%, transparent);
-  --keycap: color-mix(in srgb, var(--orca-foreground, #fff) 7%, transparent);
+  --bg: var(--orca-background, #141414);
+  --fg: var(--orca-foreground, #e8e8ea);
+  --muted: var(--orca-muted-foreground, #8e8e93);
+  --faint: color-mix(in srgb, var(--orca-muted-foreground, #8e8e93) 65%, transparent);
+  --surface: color-mix(in srgb, var(--orca-card, #1a1a1c) 82%, var(--orca-background, #141414));
+  --surface-2: color-mix(in srgb, var(--orca-muted, #222225) 75%, transparent);
+  --surface-inset: color-mix(in srgb, var(--orca-background, #141414) 52%, var(--orca-card, #1a1a1c));
+  --hover: color-mix(in srgb, var(--orca-accent, #262629) 70%, transparent);
+  --line: color-mix(in srgb, var(--orca-border, #2b2b2f) 80%, transparent);
+  --line-soft: color-mix(in srgb, var(--orca-border, #2b2b2f) 52%, transparent);
+  --line-strong: color-mix(in srgb, var(--orca-foreground, #fff) 24%, transparent);
+  --line-select: color-mix(in srgb, var(--orca-foreground, #fff) 44%, transparent);
+  --chip-bg: color-mix(in srgb, var(--orca-foreground, #fff) 5%, transparent);
   --mono: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
 
-  --amber: #f59e0b;
-  --amber-fg: #fbbf24;
-  --amber-bg: color-mix(in srgb, #f59e0b 12%, transparent);
+  --amber: #eab308;
+  --amber-fg: #facc15;
   --blue: #3b82f6;
   --blue-fg: #60a5fa;
-  --blue-bg: color-mix(in srgb, #3b82f6 13%, transparent);
-  --violet: #8b5cf6;
-  --violet-fg: #a78bfa;
-  --violet-bg: color-mix(in srgb, #8b5cf6 13%, transparent);
+  --violet: #a78bfa;
   --coral: #f97316;
-  --coral-fg: #fb923c;
-  --coral-bg: color-mix(in srgb, #f97316 13%, transparent);
   --green: #22c55e;
   --green-fg: #4ade80;
-  --green-bg: color-mix(in srgb, #22c55e 12%, transparent);
   --red-fg: #f87171;
-  --red-bg: color-mix(in srgb, #ef4444 13%, transparent);
+  --red-bg: color-mix(in srgb, #ef4444 12%, transparent);
+  --ok-bg: color-mix(in srgb, #22c55e 11%, transparent);
+  --warn-bg: color-mix(in srgb, #eab308 11%, transparent);
 }
 
 html.light {
   color-scheme: light;
-  --fg: var(--orca-foreground, #141416);
-  --muted: var(--orca-muted-foreground, #686872);
-  --line-strong: color-mix(in srgb, var(--orca-foreground, #000) 18%, transparent);
-  --keycap: color-mix(in srgb, var(--orca-foreground, #000) 6%, transparent);
-  --amber-fg: #b45309;
+  --bg: var(--orca-background, #ffffff);
+  --fg: var(--orca-foreground, #171717);
+  --muted: var(--orca-muted-foreground, #6b6b73);
+  --surface: var(--orca-card, #fafafa);
+  --surface-2: var(--orca-muted, #f2f2f4);
+  --surface-inset: color-mix(in srgb, var(--orca-muted, #f2f2f4) 55%, transparent);
+  --line-strong: color-mix(in srgb, var(--orca-foreground, #000) 20%, transparent);
+  --line-select: color-mix(in srgb, var(--orca-foreground, #000) 42%, transparent);
+  --chip-bg: color-mix(in srgb, var(--orca-foreground, #000) 4%, transparent);
+  --amber-fg: #a16207;
   --blue-fg: #1d4ed8;
-  --violet-fg: #6d28d9;
-  --coral-fg: #c2410c;
+  --violet: #7c3aed;
   --green-fg: #15803d;
   --red-fg: #b91c1c;
 }
 
-@keyframes pulse-ring {
-  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--violet) 45%, transparent) }
-  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--violet) 0%, transparent) }
+@keyframes pulse-dot {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--blue) 45%, transparent) }
+  50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--blue) 0%, transparent) }
+}
+@keyframes pulse-grill {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--fg) 38%, transparent) }
+  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--fg) 0%, transparent) }
 }
 
-.app {
+/* Single unified left-aligned shell matching Orca Settings & Home */
+.shell {
+  width: 100%;
+  max-width: 860px;
+  margin: 0;
+  padding: 20px 26px 40px;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
-  width: 100%;
+  gap: 18px;
   min-width: 0;
 }
 
-/* Sleek Top Bar */
-.topbar {
+/* Page Header (Orca Settings rhythm: Title + subtitle on left, controls on right) */
+.page-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
-  min-width: 0;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--line-soft);
+  gap: 14px;
+  flex-wrap: wrap;
 }
+.head-left { display: grid; gap: 2px; min-width: 0 }
+.page-title { font-size: 17px; font-weight: 600; letter-spacing: -.015em; line-height: 1.3 }
+.page-sub { font-size: 12.5px; color: var(--muted) }
+.head-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0 }
+
+/* Orca-style dark segmented control */
 .seg {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  background: var(--surface-2);
-  padding: 3px;
-  border-radius: 8px;
-  border: 1px solid var(--line-soft);
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--line);
 }
 .seg-btn {
   display: inline-flex;
@@ -107,48 +120,56 @@ html.light {
   border: 0;
   background: transparent;
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
-  padding: 4px 11px;
-  border-radius: 6px;
+  padding: 4px 10px;
+  border-radius: 5px;
   transition: background .12s ease, color .12s ease;
   white-space: nowrap;
 }
 .seg-btn:hover { color: var(--fg) }
 .seg-btn.active {
-  background: var(--surface);
+  background: var(--surface-2);
   color: var(--fg);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, .18);
 }
 .seg-cnt {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--keycap);
   color: var(--muted);
 }
-.seg-cnt.warn { background: var(--amber-bg); color: var(--amber-fg) }
+.seg-cnt.warn { color: var(--amber-fg); font-weight: 600 }
 
-.top-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0 }
-.pos-pill {
+/* Orca Monochrome Buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-radius: 6px;
   font-size: 12px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  padding: 0 4px;
+  font-weight: 500;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  background: var(--chip-bg);
+  color: var(--fg);
+  transition: background .12s ease, border-color .12s ease, color .12s ease;
+  white-space: nowrap;
 }
+.btn:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong) }
+.btn.ghost { border-color: transparent; background: transparent; color: var(--muted); padding: 4px 8px }
+.btn.ghost:hover:not(:disabled) { background: var(--hover); color: var(--fg); border-color: transparent }
+.btn.xs { font-size: 11.5px; padding: 3px 8px; border-radius: 5px }
+.btn.icon-btn { width: 28px; height: 28px; padding: 0; border-color: transparent; background: transparent; color: var(--muted) }
+.btn.icon-btn:hover:not(:disabled) { background: var(--hover); color: var(--fg) }
+.btn.solid {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: transparent;
+}
+.btn.solid:hover:not(:disabled) { opacity: .88; background: var(--fg) }
 
-/* Dots & minimalist labels */
-.dot { width: 6px; height: 6px; border-radius: 999px; display: inline-block; flex: 0 0 auto }
-.dot.amber { background: var(--amber) }
-.dot.blue { background: var(--blue); box-shadow: 0 0 0 3px var(--blue-bg) }
-.dot.violet { background: var(--violet) }
-.dot.violet-pulse { background: var(--violet); animation: pulse-ring 1.8s ease-in-out infinite }
-.dot.coral { background: var(--coral) }
-.dot.green { background: var(--green) }
-.dot.muted { background: var(--faint) }
-
-.tag {
+/* Orca Monochrome Chips & Keycaps (matching [Image #1] 聊天/CLI/6 已检测) */
+.chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -156,77 +177,56 @@ html.light {
   font-weight: 500;
   line-height: 1.3;
   padding: 2px 7px;
-  border-radius: 999px;
+  border-radius: 5px;
+  background: var(--chip-bg);
+  border: 1px solid var(--line-soft);
+  color: var(--muted);
   white-space: nowrap;
 }
-.tag.amber { background: var(--amber-bg); color: var(--amber-fg) }
-.tag.blue { background: var(--blue-bg); color: var(--blue-fg) }
-.tag.violet { background: var(--violet-bg); color: var(--violet-fg) }
-.tag.coral { background: var(--coral-bg); color: var(--coral-fg) }
-.tag.green { background: var(--green-bg); color: var(--green-fg) }
-.tag.muted { background: var(--keycap); color: var(--muted) }
+.chip.fg { color: var(--fg) }
+.chip.amber { color: var(--amber-fg); border-color: color-mix(in srgb, var(--amber) 32%, transparent) }
+.chip.coral { color: var(--coral); border-color: color-mix(in srgb, var(--coral) 32%, transparent) }
+.chip.green { color: var(--green-fg); border-color: color-mix(in srgb, var(--green) 32%, transparent) }
 
 .kbd {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 19px;
-  height: 19px;
-  padding: 0 5px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
   border-radius: 4px;
   font-family: var(--mono);
   font-size: 10.5px;
-  font-weight: 500;
   color: var(--muted);
-  background: var(--keycap);
+  background: var(--chip-bg);
   border: 1px solid var(--line-soft);
   flex-shrink: 0;
 }
 
-/* Minimalist Buttons */
-.btn {
+/* Status glyphs (subtle, like [Image #2] green circle check & small status dots) */
+.st-ico {
+  width: 16px;
+  height: 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  border-radius: 7px;
-  font-size: 12px;
-  font-weight: 500;
-  padding: 5px 10px;
-  border: 1px solid var(--line);
-  background: transparent;
-  color: var(--fg);
-  transition: background .12s ease, border-color .12s ease, color .12s ease;
-  white-space: nowrap;
+  flex-shrink: 0;
 }
-.btn:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong) }
-.btn.ghost { border-color: transparent; color: var(--muted); padding: 4px 8px }
-.btn.ghost:hover:not(:disabled) { background: var(--hover); color: var(--fg); border-color: transparent }
-.btn.xs { font-size: 11.5px; padding: 3px 8px; border-radius: 6px }
-.btn.icon-btn { width: 28px; height: 28px; padding: 0; border-color: transparent; color: var(--muted) }
-.btn.icon-btn:hover:not(:disabled) { background: var(--hover); color: var(--fg) }
-.btn.solid {
-  background: var(--fg);
-  color: var(--orca-background, #111113);
-  border-color: transparent;
-}
-.btn.solid:hover:not(:disabled) { opacity: .9; background: var(--fg) }
-.btn.grill-trigger {
-  border-color: color-mix(in srgb, var(--violet) 32%, transparent);
-  background: var(--violet-bg);
-  color: var(--violet-fg);
-  padding: 4px 10px;
-}
-.btn.grill-trigger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--violet) 21%, transparent);
-  border-color: color-mix(in srgb, var(--violet) 48%, transparent);
-}
+.dot { width: 7px; height: 7px; border-radius: 999px; display: inline-block; flex-shrink: 0 }
+.dot.amber { background: var(--amber) }
+.dot.blue { background: var(--blue); animation: pulse-dot 2.2s ease-in-out infinite }
+.dot.violet { background: var(--violet) }
+.dot.coral { background: var(--coral) }
+.dot.green { background: var(--green) }
+.dot.muted { background: var(--faint) }
+.dot.grill { background: var(--fg); animation: pulse-grill 1.8s ease-in-out infinite }
 
-/* Notices */
-.banners { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; max-width: 780px; width: 100%; margin: 0 auto }
+/* Banners */
+.banners { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px }
 .banner {
   padding: 7px 11px;
-  border-radius: 8px;
+  border-radius: 7px;
   font-size: 12px;
   line-height: 1.45;
   display: flex;
@@ -234,132 +234,341 @@ html.light {
   justify-content: space-between;
   gap: 8px;
 }
-.banner.warn { background: var(--amber-bg); color: var(--amber-fg) }
+.banner.warn { background: var(--warn-bg); color: var(--amber-fg) }
 .banner.err { background: var(--red-bg); color: var(--red-fg) }
-.banner.ok { background: var(--green-bg); color: var(--green-fg) }
+.banner.ok { background: var(--ok-bg); color: var(--green-fg) }
 
-/* ==================== QUEUE FOCUS VIEW (Linear / Raycast style) ==================== */
-.focus-stage {
-  width: 100%;
-  max-width: 660px;
-  margin: 8px auto 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 14px;
-  min-width: 0;
-}
-
-.q-surface {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 18px;
-  padding: 20px 22px;
-  border-radius: 12px;
+/* Orca Grouped Container (matching [Image #1] 新智能体 & 已安装 boxes) */
+.group-box {
   background: var(--surface);
-  border: 1px solid var(--line-soft);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
-  overflow-wrap: anywhere;
-}
-.q-surface.is-grill {
-  border-color: color-mix(in srgb, var(--violet) 38%, transparent);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--violet) 5%, transparent), transparent 140px), var(--surface);
-}
-.q-surface.is-confirm {
-  border-color: color-mix(in srgb, var(--green) 36%, transparent);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--green) 5%, transparent), transparent 140px), var(--surface);
 }
 
-.q-meta {
+/* Section Headers (matching [Image #1] 已安装 6 已检测 & [Image #2] 已关闭) */
+.sec-wrap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+.sec-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+.sec-bar-l {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg);
+}
+.sec-bar-l.muted-title { color: var(--muted); font-weight: 500; font-size: 12px }
+.cnt-pill {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--chip-bg);
+  border: 1px solid var(--line-soft);
+  color: var(--muted);
+}
+
+/* ==================== PROJECTS VIEW (Orca Native Grouped Accordion) ==================== */
+.quick-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  min-width: 0;
+}
+.quick-sel {
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg);
+  outline: none;
+  max-width: 180px;
+  flex-shrink: 0;
+}
+.quick-sel option { background: var(--bg); color: var(--fg) }
+.quick-inp {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  outline: none;
+  font-size: 12.5px;
+  color: var(--fg);
+  padding: 3px 2px;
+}
+.quick-inp::placeholder { color: var(--muted) }
+
+.filter-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
 }
-.q-meta-l {
+.filter-tabs {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 2px;
   flex-wrap: wrap;
+}
+.ftab {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background .12s ease, color .12s ease;
+}
+.ftab:hover { background: var(--hover); color: var(--fg) }
+.ftab.active { background: var(--surface-2); color: var(--fg); font-weight: 500 }
+.ftab .n { font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums }
+.ftab.active .n { color: var(--muted) }
+
+.search-box {
+  position: relative;
+  width: 210px;
+  max-width: 100%;
+  flex-shrink: 0;
+}
+.search-box svg {
+  position: absolute;
+  left: 9px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+.search-inp {
+  width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 5px 9px 5px 28px;
+  font-size: 12px;
+  color: var(--fg);
+  outline: none;
+}
+.search-inp:focus { border-color: var(--line-strong) }
+.search-inp::placeholder { color: var(--muted) }
+
+/* Orca Settings-style flat accordion row */
+.prow + .prow { border-top: 1px solid var(--line-soft) }
+.prow-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  cursor: pointer;
+  user-select: none;
+  transition: background .1s ease;
   min-width: 0;
 }
-.q-proj { font-size: 13px; font-weight: 600; letter-spacing: -.01em }
-.q-submeta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums }
-.q-meta-r { display: flex; align-items: center; gap: 2px; flex-shrink: 0 }
-
-.q-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px }
-.q-context-title { font-size: 12px; color: var(--muted) }
-.q-headline {
-  font-size: 19px;
-  font-weight: 600;
-  line-height: 1.4;
-  letter-spacing: -.02em;
-  color: var(--fg);
+.prow-head:hover { background: var(--hover) }
+.prow-left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  flex: 1;
 }
-.q-desc {
+.prow-text {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+.prow-title-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.prow-name {
   font-size: 13px;
-  line-height: 1.6;
-  color: var(--muted);
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+.prow-sub {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.prow-right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+.rel { font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; white-space: nowrap }
+.chev { color: var(--faint); transition: transform .15s ease; flex-shrink: 0 }
+.prow.open > .prow-head .chev { transform: rotate(90deg); color: var(--muted) }
 
-/* Raycast-style option rows */
-.opt-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px }
+/* Expanded in-place panel (exact DeepSeek Harness detail style from [Image #1]) */
+.prow-body {
+  padding: 12px 16px 14px 41px;
+  border-top: 1px solid var(--line-soft);
+  background: var(--surface-inset);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.kv-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  font-size: 12px;
+}
+.kv-k { color: var(--muted); padding-top: 2px }
+.kv-v { min-width: 0; display: grid; gap: 6px }
+.stage-text {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--fg);
+  line-height: 1.5;
+}
+.stage-form { display: flex; gap: 6px; align-items: center; width: 100% }
+.stage-inp {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+  color: var(--fg);
+  outline: none;
+}
+.stage-inp:focus { border-color: var(--line-strong) }
+
+.flat-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px }
+.flat-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.flat-main { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1; color: var(--fg) }
+.mono-id { font-family: var(--mono); font-size: 11px; color: var(--faint); flex-shrink: 0 }
+.ops-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
+
+/* Archived collapsible section */
+.arch-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 4px 2px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.arch-toggle:hover { color: var(--fg) }
+.arch-toggle.open .chev { transform: rotate(90deg) }
+
+/* ==================== QUEUE VIEW (Orca Native Monochrome Focus) ==================== */
+.q-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--line-soft);
+  flex-wrap: wrap;
+}
+.q-head-l { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0 }
+.q-proj { font-size: 13px; font-weight: 600 }
+.q-head-r { display: flex; align-items: center; gap: 4px; flex-shrink: 0 }
+
+.q-main {
+  padding: 18px 20px 20px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.q-titles { display: grid; gap: 6px }
+.q-ctx { font-size: 12px; color: var(--muted) }
+.q-headline { font-size: 18px; font-weight: 600; line-height: 1.42; letter-spacing: -.015em }
+.q-desc { font-size: 13px; color: var(--muted); line-height: 1.6 }
+
+/* Orca Settings-style option cards (selected/recommended = crisp bright neutral border!) */
+.opt-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px }
 .opt-row {
   width: 100%;
   text-align: left;
   padding: 11px 13px;
-  border-radius: 9px;
-  border: 1px solid var(--line-soft);
-  background: var(--surface-2);
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
   display: flex;
   align-items: flex-start;
   gap: 11px;
-  transition: background .12s ease, border-color .12s ease, transform .08s ease;
+  transition: background .12s ease, border-color .12s ease;
 }
-.opt-row:hover:not(:disabled) {
-  background: var(--hover);
-  border-color: var(--line-strong);
-}
+.opt-row:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong) }
 .opt-row.rec {
-  background: color-mix(in srgb, var(--fg) 5%, var(--surface-2));
-  border-color: color-mix(in srgb, var(--fg) 16%, transparent);
+  border-color: var(--line-select);
+  background: color-mix(in srgb, var(--fg) 3%, var(--bg));
 }
-.opt-row.rec:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--fg) 8%, var(--surface-2));
-  border-color: color-mix(in srgb, var(--fg) 26%, transparent);
-}
+.opt-row.rec:hover:not(:disabled) { background: color-mix(in srgb, var(--fg) 6%, var(--bg)) }
 .opt-row.rec-green {
-  background: var(--green-bg);
-  border-color: color-mix(in srgb, var(--green) 36%, transparent);
+  border-color: color-mix(in srgb, var(--green) 42%, transparent);
+  background: var(--ok-bg);
 }
-.opt-row.rec-green:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--green) 19%, transparent);
-}
-.opt-row.rec-violet {
-  background: var(--violet-bg);
-  border-color: color-mix(in srgb, var(--violet) 36%, transparent);
-}
-.opt-row.rec-violet:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--violet) 20%, transparent);
-}
-.opt-content { flex: 1; min-width: 0; display: grid; gap: 2px }
+.opt-body { flex: 1; min-width: 0; display: grid; gap: 2px }
 .opt-top { display: flex; align-items: center; justify-content: space-between; gap: 8px }
-.opt-label { font-size: 13.5px; font-weight: 500; color: var(--fg) }
-.opt-detail { font-size: 12px; color: var(--muted); line-height: 1.45 }
-.opt-rec-hint { font-size: 11px; font-weight: 500; color: var(--muted); flex-shrink: 0 }
-.opt-row.rec-green .opt-rec-hint { color: var(--green-fg) }
-.opt-row.rec-violet .opt-rec-hint { color: var(--violet-fg) }
+.opt-lbl { font-size: 13px; font-weight: 500; color: var(--fg) }
+.opt-det { font-size: 12px; color: var(--muted); line-height: 1.45 }
+.opt-hint { font-size: 11px; color: var(--muted); flex-shrink: 0 }
+.opt-row.rec-green .opt-hint { color: var(--green-fg) }
 
-/* Unified bottom composer (free text + Grill me trigger) */
+/* Unified Multi-line Composer */
 .composer {
-  border-radius: 10px;
+  border-radius: 8px;
   border: 1px solid var(--line);
-  background: var(--orca-background, #111113);
+  background: var(--bg);
   padding: 9px 11px 8px;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
-  transition: border-color .14s ease;
+  transition: border-color .12s ease;
 }
 .composer:focus-within { border-color: var(--line-strong) }
 .composer-inp {
@@ -385,334 +594,73 @@ html.light {
   gap: 8px;
   flex-wrap: wrap;
 }
-.composer-foot-l { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
 
-/* Waiting state for in-place Grill me */
+/* Grill Waiting Panel */
 .grill-wait {
-  padding: 16px;
-  border-radius: 10px;
-  background: var(--surface-2);
+  padding: 15px 16px;
+  border-radius: 8px;
+  background: var(--surface-inset);
+  border: 1px solid var(--line-soft);
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
-}
-.grill-wait-head {
-  display: flex;
-  align-items: center;
   gap: 9px;
-  font-size: 13.5px;
-  font-weight: 500;
-  color: var(--violet-fg);
 }
+.grill-wait-title { display: flex; align-items: center; gap: 9px; font-size: 13px; font-weight: 500; color: var(--fg) }
 .grill-wait-note { font-size: 12.5px; color: var(--muted); line-height: 1.5 }
-.grill-wait-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 2px }
+.grill-wait-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 2px }
 
-.queue-foot {
+.q-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 0 4px;
+  padding: 0 2px;
   font-size: 12px;
   color: var(--muted);
 }
-.shortcuts { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11.5px; color: var(--faint) }
+.shortcuts { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--faint) }
 .shortcuts span { display: inline-flex; align-items: center; gap: 4px }
 
-/* Zen Empty State */
-.zen-empty {
-  text-align: center;
-  padding: 58px 16px 40px;
+/* Empty state (matching [Image #2] calm minimal Home) */
+.empty-block {
+  padding: 28px 4px;
   display: grid;
-  gap: 10px;
-  justify-items: center;
-}
-.zen-icon {
-  width: 40px;
-  height: 40px;
-  border-radius: 999px;
-  display: grid;
-  place-items: center;
-  background: var(--green-bg);
-  color: var(--green-fg);
-  font-size: 18px;
-  font-weight: 600;
-}
-.zen-title { font-size: 16px; font-weight: 600; letter-spacing: -.01em }
-.zen-sub { font-size: 13px; color: var(--muted); max-width: 340px; line-height: 1.55 }
-
-/* ==================== PROJECTS REGISTRY VIEW ==================== */
-.proj-stage {
-  width: 100%;
-  max-width: 780px;
-  margin: 0 auto;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
-  min-width: 0;
-}
-
-/* Single-line Quick Producer Bar */
-.quick-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
-  border-radius: 10px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  min-width: 0;
-}
-.quick-bar:focus-within { border-color: var(--line-strong) }
-.quick-sel {
-  background: var(--surface-2);
-  border: 0;
-  border-radius: 6px;
-  padding: 5px 8px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--fg);
-  outline: none;
-  max-width: 170px;
-  flex-shrink: 0;
-}
-.quick-sel option { background: var(--orca-card, #18181b); color: var(--fg) }
-.quick-inp {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  background: transparent;
-  outline: none;
-  font-size: 12.5px;
-  color: var(--fg);
-  padding: 4px 4px;
-}
-.quick-inp::placeholder { color: var(--muted) }
-
-/* Unified 5-col equal-width metric + filter bar (no duplicate filter row!) */
-.kpi-strip {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  width: 100%;
-  background: var(--surface);
-  border: 1px solid var(--line-soft);
-  border-radius: 10px;
-  overflow: hidden;
-}
-.kpi-slot {
-  border: 0;
-  background: transparent;
-  padding: 9px 11px;
-  text-align: left;
-  display: grid;
-  gap: 3px;
-  min-width: 0;
-  transition: background .12s ease;
-}
-.kpi-slot + .kpi-slot { border-left: 1px solid var(--line-soft) }
-.kpi-slot:hover { background: var(--hover) }
-.kpi-slot.active { background: var(--hover) }
-.kpi-lbl {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11.5px;
-  color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.kpi-slot.active .kpi-lbl { color: var(--fg); font-weight: 500 }
-.kpi-num {
-  font-size: 19px;
-  font-weight: 600;
-  line-height: 1.15;
-  letter-spacing: -.02em;
-  font-variant-numeric: tabular-nums;
-}
-
-.search-row {
-  position: relative;
-  width: 100%;
-}
-.search-row svg {
-  position: absolute;
-  left: 10px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--muted);
-  pointer-events: none;
-}
-.search-inp {
-  width: 100%;
-  background: var(--surface-2);
-  border: 1px solid var(--line-soft);
-  border-radius: 8px;
-  padding: 6px 10px 6px 30px;
-  font-size: 12.5px;
-  color: var(--fg);
-  outline: none;
-}
-.search-inp:focus { border-color: var(--line-strong); background: var(--surface) }
-.search-inp::placeholder { color: var(--muted) }
-
-/* Clean project list */
-.plist { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0 }
-.pcard {
-  background: var(--surface);
-  border: 1px solid var(--line-soft);
-  border-radius: 10px;
-  padding: 12px 14px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  transition: border-color .12s ease;
+  justify-items: start;
 }
-.pcard:hover { border-color: var(--line) }
-.pcard.archived { opacity: .78; background: var(--surface-2) }
-
-.pcard-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-.pcard-id {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-.pname { font-size: 13.5px; font-weight: 600; letter-spacing: -.01em }
-.pcard-ops { display: flex; align-items: center; gap: 4px; flex-shrink: 0 }
-
-.pstage {
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--fg);
-  padding: 6px 10px;
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--blue) 7%, transparent);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.pstage-lbl { color: var(--blue-fg); font-weight: 500; margin-right: 5px; font-size: 11.5px }
-
-.psummary {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 12.5px;
-  color: var(--muted);
-  min-width: 0;
-}
-.psummary-main { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1 }
-.mono-id { font-family: var(--mono); font-size: 11px; color: var(--faint); flex-shrink: 0 }
-.rel { font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0 }
-
-details.pdet { border-top: 1px solid var(--line-soft); padding-top: 8px }
-details.pdet > summary {
-  list-style: none;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--muted);
-  user-select: none;
-}
-details.pdet > summary::-webkit-details-marker { display: none }
-details.pdet > summary:hover { color: var(--fg) }
-.chev { transition: transform .15s ease; flex-shrink: 0; opacity: .7 }
-details[open] > summary .chev { transform: rotate(90deg); opacity: 1 }
-.pdet-body { padding-top: 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px }
-
-.drawer-acts {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.stage-form { display: flex; gap: 6px; align-items: center; width: 100% }
-.stage-inp {
-  flex: 1;
-  min-width: 0;
-  background: var(--orca-background, #111113);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 5px 9px;
-  font-size: 12.5px;
-  color: var(--fg);
-  outline: none;
-}
-.stage-inp:focus { border-color: var(--line-strong) }
-
-.sec-hdr { font-size: 11px; font-weight: 600; color: var(--faint); margin-bottom: 4px }
-.sec-rows { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px }
-.repo-chips { display: flex; flex-wrap: wrap; gap: 5px }
-
-/* Archived drawer */
-.archive-box {
-  border-top: 1px solid var(--line-soft);
-  padding-top: 10px;
-  margin-top: 4px;
-}
-.archive-box > summary {
-  list-style: none;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--muted);
-  padding: 4px 2px;
-  user-select: none;
-}
-.archive-box > summary::-webkit-details-marker { display: none }
-.archive-box > summary:hover { color: var(--fg) }
+.empty-title { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; color: var(--fg) }
+.empty-sub { font-size: 12.5px; color: var(--muted); line-height: 1.55 }
 
 .pager {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: var(--surface-2);
+  padding: 6px 2px;
   font-size: 11.5px;
   color: var(--muted);
 }
 
-@media (max-width: 480px) {
-  body { padding: 10px 12px 24px }
-  .q-surface { padding: 15px 14px }
-  .q-headline { font-size: 17px }
-  .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) }
-  .kpi-slot:nth-child(odd) { border-left: 0 }
-  .kpi-slot:nth-child(n+3) { border-top: 1px solid var(--line-soft) }
-  .quick-bar { flex-wrap: wrap }
+@media (max-width: 560px) {
+  .shell { padding: 14px 14px 28px; gap: 14px }
+  .search-box { width: 100% }
+  .quick-row { flex-wrap: wrap }
   .quick-sel { max-width: none; width: 100% }
+  .kv-row { grid-template-columns: minmax(0, 1fr); gap: 3px }
+  .prow-body { padding: 11px 12px 13px 16px }
+  .prow-right .rel { display: none }
 }
 </style>
 </head>
 <body>
-<div id="app" class="app"></div>
+<div id="app" class="shell"></div>
 <script>
 const CHEV = '<svg class="chev" width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const REFRESH = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.5v2.9h-2.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const SEARCH = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.6" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L13.6 13.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
-const SPARK = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 1.8L9.5 6.5L14.2 8L9.5 9.5L8 14.2L6.5 9.5L1.8 8L6.5 6.5L8 1.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+const SPARK = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M8 1.8L9.5 6.5L14.2 8L9.5 9.5L8 14.2L6.5 9.5L1.8 8L6.5 6.5L8 1.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+const CHECK_CIRCLE = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6" stroke="var(--green-fg)" stroke-width="1.4"/><path d="M5.5 8.2L7.2 9.9L10.6 6.3" stroke="var(--green-fg)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const IDLE_CIRCLE = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.6" stroke="var(--faint)" stroke-width="1.3"/></svg>';
 
 const ui = {
   view: null,
@@ -728,7 +676,8 @@ const ui = {
   quickTask: '',
   editingStage: null,
   stageDraft: '',
-  openDetails: {},
+  openRows: {},
+  showArchived: false,
   loadId: 0,
   noticeTimer: null,
 };
@@ -799,379 +748,6 @@ function draftKey(c) {
   return [ui.view && ui.view.botName, c.number, c.eventId].join('/');
 }
 
-function renderQueueView(s) {
-  const cur = s.activeQueue && s.activeQueue[0];
-  const next = s.activeQueue && s.activeQueue[1];
-  const pc = s.projectCounts || { total: 0, running: 0, stale: 0 };
-
-  if (!cur) {
-    if (s.warnings && s.warnings.length) {
-      return `<div class="focus-stage"><div class="zen-empty">
-        <div class="zen-title">暂时没有读到待处理事项</div>
-        <div class="zen-sub">请点右上角刷新按钮后再试。</div>
-      </div></div>`;
-    }
-    const hintParts = [];
-    if (pc.running > 0) hintParts.push(`${pc.running} 个项目正在后台跑`);
-    if (pc.stale > 0) hintParts.push(`${pc.stale} 个项目久未跟进`);
-    const sub = hintParts.length
-      ? `${hintParts.join('，')}。当前没有需要你拍板的事。`
-      : '所有需要你决策的事都已清空，后台正按队列自动推进。';
-    return `<div class="focus-stage"><div class="zen-empty">
-      <div class="zen-icon">✓</div>
-      <div class="zen-title">全部清空了</div>
-      <div class="zen-sub">${esc(sub)}</div>
-      <button class="btn" data-tab="projects" style="margin-top:6px">查看项目总账 (${pc.total}) →</button>
-    </div></div>`;
-  }
-
-  const key = draftKey(cur);
-  const draft = ui.drafts[key] || '';
-  const targetChat = cur.chatId || s.homeChatId || '';
-  const isGrill = cur.kind === 'grill';
-  const isConfirm = cur.kind === 'grill_confirm';
-  const isReview = cur.kind === 'review';
-  const surfaceCls = cur.grillWaiting || isGrill ? 'is-grill' : isConfirm ? 'is-confirm' : '';
-  const dotCls = cur.grillWaiting ? 'violet-pulse' : isGrill ? 'violet' : isConfirm || isReview ? 'green' : 'amber';
-  const modeTag = cur.grillWaiting
-    ? `<span class="tag violet">✦ Grill me 思考中</span>`
-    : isGrill
-      ? `<span class="tag violet">✦ Grill me 盘点中</span>`
-      : isConfirm
-        ? `<span class="tag green">✦ 盘清确认 · 点完即执行</span>`
-        : isReview
-          ? `<span class="tag green">等你验收</span>`
-          : '';
-
-  const skipBtn = s.activeCount > 1
-    ? `<button class="btn ghost xs" data-act="defer" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>跳过 <span class="kbd">S</span></button>`
-    : '';
-
-  let innerBody = '';
-  if (cur.grillWaiting) {
-    innerBody = `
-      <div class="grill-wait">
-        <div class="grill-wait-head"><span class="dot violet-pulse"></span><span>正在帮你把这道题盘清楚…</span></div>
-        <div class="grill-wait-note">${esc(cur.grillNote || '正在结合仓库梳理下一道小选择题（约 10~30 秒），出好会自动弹在这里。')}</div>
-        <div class="grill-wait-actions">
-          ${s.activeCount > 1 ? `<button class="btn xs" data-act="defer" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>不等了，先看下一条 ›</button>` : ''}
-          <button class="btn ghost xs" data-act="refresh" ${ui.busy ? 'disabled' : ''}>刷新看看</button>
-          <button class="btn ghost xs" data-act="cancel-grill" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>返回原题</button>
-        </div>
-      </div>
-      <div class="q-body" style="opacity:.52">
-        <div class="q-context-title">当前待盘点问题 · #${cur.number}</div>
-        <div class="q-desc">${esc(cur.question)}</div>
-      </div>`;
-  } else {
-    const optsHtml = cur.replies.map((r, i) => {
-      const recCls = r.recommended
-        ? (isConfirm || isReview ? 'rec-green' : isGrill ? 'rec-violet' : 'rec')
-        : '';
-      return `<button class="opt-row ${recCls}" data-act="choose" data-num="${cur.number}" data-opt="${i}" ${ui.busy ? 'disabled' : ''}>
-        <span class="kbd">${i + 1}</span>
-        <span class="opt-content">
-          <span class="opt-top">
-            <span class="opt-label">${esc(r.label)}</span>
-            ${r.recommended ? `<span class="opt-rec-hint">${isConfirm ? '确认执行' : '推荐'}</span>` : ''}
-          </span>
-          ${r.detail ? `<span class="opt-detail">${esc(r.detail)}</span>` : ''}
-        </span>
-      </button>`;
-    }).join('');
-
-    const notDoneRow = isReview
-      ? `<button class="opt-row" data-act="not-done" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>
-          <span class="kbd">${cur.replies.length + 1}</span>
-          <span class="opt-content">
-            <span class="opt-top"><span class="opt-label">其实没做完，继续跟进</span><span class="opt-rec-hint">不关闭</span></span>
-            <span class="opt-detail">退回负责人核对遗漏项，保持待办开启继续推进</span>
-          </span>
-        </button>`
-      : '';
-
-    const canGrill = cur.kind === 'decide';
-    const placeholder = isGrill
-      ? '选项都不贴切？直接用大白话回一句（Enter 发送，Shift+Enter 换行）…'
-      : isConfirm
-        ? '想微调一句再执行？直接输入（Enter 发送，Shift+Enter 换行）…'
-        : '或者直接说你的想法（Enter 发送，Shift+Enter 换行）…';
-
-    innerBody = `
-      <div class="q-body">
-        ${cur.title !== cur.question ? `<div class="q-context-title">#${cur.number} · ${esc(cleanTitle(cur.title))}</div>` : ''}
-        <div class="q-headline">${esc(cur.question)}</div>
-        ${cur.summary ? `<div class="q-desc">${esc(cur.summary)}</div>` : ''}
-        ${cur.decisionCount > 1 ? `<div class="q-submeta">共 ${cur.decisionCount} 问，先答第 1 问</div>` : ''}
-      </div>
-      <div class="opt-stack">${optsHtml}${notDoneRow}</div>
-      <div class="composer">
-        <textarea class="composer-inp" id="queue-composer" rows="1" data-draft="${esc(key)}" data-num="${cur.number}" placeholder="${esc(placeholder)}" ${ui.busy ? 'disabled' : ''}>${esc(draft)}</textarea>
-        <div class="composer-foot">
-          <div class="composer-foot-l">
-            ${canGrill ? `<button class="btn grill-trigger xs" data-act="grill-item" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>${SPARK}<span>拿不准？Grill me 帮我想清楚</span><span class="kbd">G</span></button>` : ''}
-          </div>
-          <button class="btn solid xs" id="queue-send-btn" data-act="send-draft" data-num="${cur.number}" data-key="${esc(key)}" ${ui.busy || !draft.trim() ? 'disabled' : ''}>发送 ↵</button>
-        </div>
-      </div>`;
-  }
-
-  return `<div class="focus-stage">
-    <article class="q-surface ${surfaceCls}">
-      <div class="q-meta">
-        <div class="q-meta-l">
-          <span class="dot ${dotCls}"></span>
-          <span class="q-proj">${esc(cur.projectName)}</span>
-          ${modeTag}
-          <span class="q-submeta">${esc(relTime(cur.at))}</span>
-        </div>
-        <div class="q-meta-r">
-          ${skipBtn}
-          ${targetChat ? `<button class="btn ghost xs" data-act="open-chat" data-chat="${esc(targetChat)}" ${ui.busy ? 'disabled' : ''}>原对话 ↗</button>` : ''}
-        </div>
-      </div>
-      ${innerBody}
-    </article>
-    <div class="queue-foot">
-      <span>${next ? `下一条 · <strong>${esc(next.projectName)}</strong> · ${esc(next.kindLabel)}` : '队列最后一条，处理完即清空'}</span>
-      <div class="shortcuts">
-        ${!cur.grillWaiting ? '<span><span class="kbd">1-9</span>选</span>' : ''}
-        ${cur.kind === 'decide' && !cur.grillWaiting ? '<span><span class="kbd">G</span>盘一盘</span>' : ''}
-        ${s.activeCount > 1 ? '<span><span class="kbd">S</span>跳过</span>' : ''}
-        ${!cur.grillWaiting ? '<span><span class="kbd">/</span>输入</span>' : ''}
-      </div>
-    </div>
-  </div>`;
-}
-
-const STATUS_META = {
-  needs_you: { label: '等你处理', dot: 'amber', tag: 'amber' },
-  running: { label: '正在跑', dot: 'blue', tag: 'blue' },
-  paused: { label: '排队中', dot: 'violet', tag: 'violet' },
-  idle: { label: '待命', dot: 'green', tag: 'green' },
-  dormant: { label: '未启动', dot: 'muted', tag: 'muted' },
-};
-
-function renderProjectItem(p, isArchived) {
-  const st = STATUS_META[p.status] || STATUS_META.dormant;
-  const hasRepos = p.repos && p.repos.length > 0;
-  const editing = ui.editingStage === p.name;
-
-  let stageBlock = '';
-  if (editing) {
-    stageBlock = `<div class="pstage"><div class="stage-form">
-      <input class="stage-inp" data-stage-input="${esc(p.name)}" value="${esc(ui.stageDraft)}" placeholder="一句话记下项目当前大阶段（留空清除）" ${ui.busy ? 'disabled' : ''}>
-      <button class="btn solid xs" data-act="save-stage" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>保存</button>
-      <button class="btn ghost xs" data-act="cancel-stage">取消</button>
-    </div></div>`;
-  } else if (p.stage) {
-    stageBlock = `<div class="pstage">
-      <div><span class="pstage-lbl">当前阶段</span>${esc(p.stage)}</div>
-      <button class="btn ghost xs" data-act="edit-stage" data-proj="${esc(p.name)}" data-stage="${esc(p.stage)}">改</button>
-    </div>`;
-  }
-
-  let summaryLine = '';
-  if (p.runningItems.length || p.activeWorkers.length) {
-    const w = p.activeWorkers[0];
-    const r = p.runningItems[0];
-    summaryLine = w
-      ? `<div class="psummary"><span class="psummary-main"><span class="tag blue">${esc(w.agent === 'antigravity' ? 'AGY' : w.agent === 'codex' ? 'Codex' : w.agent)}</span><span>${esc(w.title)}</span></span></div>`
-      : `<div class="psummary"><span class="psummary-main"><span class="mono-id">#${r.number}</span><span>${esc(cleanTitle(r.title))}</span></span><span class="rel">${esc(relTime(r.at))}</span></div>`;
-  } else if (p.plannedItems.length) {
-    const next = p.plannedItems[0];
-    summaryLine = `<div class="psummary"><span class="psummary-main"><span class="tag violet">排第 1</span><span class="mono-id">#${next.number}</span><span>${esc(cleanTitle(next.title))}</span></span></div>`;
-  } else if (p.recentClosed.length) {
-    const last = p.recentClosed[0];
-    summaryLine = `<div class="psummary"><span class="psummary-main"><span>最近完成：${esc(cleanTitle(last.title))}</span></span><span class="rel">${esc(relTime(last.at))}</span></div>`;
-  } else {
-    summaryLine = `<div class="psummary"><span>暂未启动任务</span></div>`;
-  }
-
-  if (isArchived) {
-    return `<article class="pcard archived">
-      <div class="pcard-top">
-        <div class="pcard-id">
-          <span class="dot muted"></span>
-          <span class="pname">${esc(p.name)}</span>
-          <span class="tag muted">已结项归档</span>
-        </div>
-        <div class="pcard-ops">
-          <button class="btn xs" data-act="set-archived" data-proj="${esc(p.name)}" data-arch="0" ${ui.busy ? 'disabled' : ''}>恢复活跃</button>
-          ${p.primaryChatId ? `<button class="btn ghost xs" data-act="open-chat" data-chat="${esc(p.primaryChatId)}" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
-        </div>
-      </div>
-      ${p.stage ? `<div class="psummary"><span>归档备忘：${esc(p.stage)}</span></div>` : summaryLine}
-    </article>`;
-  }
-
-  const metaBits = [
-    p.runningItems.length + p.activeWorkers.length ? `进行中 ${p.runningItems.length + p.activeWorkers.length}` : '',
-    p.plannedItems.length ? `排队 ${p.plannedItems.length}` : '',
-    p.recentClosed.length ? `近期完成 ${p.recentClosed.length}` : '',
-    hasRepos ? `${p.repos.length} 仓库` : '',
-  ].filter(Boolean).join(' · ');
-
-  const secRunning = (p.runningItems.length || p.activeWorkers.length)
-    ? `<div><div class="sec-hdr">正在做</div><div class="sec-rows">
-        ${p.runningItems.map(i => `<div class="psummary"><span class="psummary-main"><span class="mono-id">#${i.number}</span><span>${esc(cleanTitle(i.title))}</span></span><span class="rel">${esc(relTime(i.at))}</span></div>`).join('')}
-        ${p.activeWorkers.map(w => `<div class="psummary"><span class="psummary-main"><span class="tag blue">${esc(w.agent === 'antigravity' ? 'AGY' : w.agent === 'codex' ? 'Codex' : w.agent)}</span><span>${esc(w.title)}</span></span></div>`).join('')}
-      </div></div>` : '';
-  const secPlanned = p.plannedItems.length
-    ? `<div><div class="sec-hdr">排队列表 (${p.plannedItems.length})</div><div class="sec-rows">
-        ${p.plannedItems.map(i => `<div class="psummary"><span class="psummary-main"><span class="mono-id">#${i.number}</span><span>${esc(cleanTitle(i.title))}</span></span></div>`).join('')}
-      </div></div>` : '';
-  const secClosed = p.recentClosed.length
-    ? `<div><div class="sec-hdr">最近完成</div><div class="sec-rows">
-        ${p.recentClosed.map(i => `<div class="psummary"><span class="psummary-main"><span class="mono-id">#${i.number}</span><span>${esc(cleanTitle(i.title))}</span></span><span class="rel">${esc(relTime(i.at))}</span></div>`).join('')}
-      </div></div>` : '';
-  const secRepos = hasRepos
-    ? `<div class="repo-chips">${p.repos.map(r => `<span class="tag ${r.hasAgentsMd ? 'green' : 'muted'}">${esc(r.name)} · ${r.hasAgentsMd ? '规则已配' : '未配规则'}</span>`).join('')}</div>` : '';
-
-  const detKey = 'p:' + p.name;
-  return `<article class="pcard">
-    <div class="pcard-top">
-      <div class="pcard-id">
-        <span class="dot ${st.dot}"></span>
-        <span class="pname">${esc(p.name)}</span>
-        <span class="tag ${st.tag}">${st.label}</span>
-        ${p.activeWorkers.length ? `<span class="tag blue">${p.activeWorkers.length} 执行中</span>` : ''}
-        ${p.plannedItems.length ? `<span class="tag violet">排队 ${p.plannedItems.length}</span>` : ''}
-        ${p.isStale ? `<span class="tag coral">${p.staleDays > 0 ? '静默 ' + p.staleDays + ' 天' : '久未开工'}</span>` : ''}
-      </div>
-      <div class="pcard-ops">
-        ${p.primaryChatId ? `<button class="btn ghost xs" data-act="open-chat" data-chat="${esc(p.primaryChatId)}" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
-      </div>
-    </div>
-    ${stageBlock}
-    ${summaryLine}
-    <details class="pdet" ${ui.openDetails[detKey] ? 'open' : ''} data-det="${esc(detKey)}">
-      <summary><span>操作与明细${metaBits ? ' · ' + esc(metaBits) : ''}</span>${CHEV}</summary>
-      <div class="pdet-body">
-        <div class="drawer-acts">
-          ${hasRepos ? `<button class="btn grill-trigger xs" data-act="grill-proj" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>${SPARK}<span>盘一盘需求</span></button>` : ''}
-          ${hasRepos ? `<button class="btn xs" data-act="review-status" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>复盘现状</button>` : ''}
-          <button class="btn xs" data-act="edit-stage" data-proj="${esc(p.name)}" data-stage="${esc(p.stage || '')}" ${ui.busy ? 'disabled' : ''}>${p.stage ? '修改阶段' : '+ 写一句阶段'}</button>
-          <button class="btn ghost xs" data-act="set-archived" data-proj="${esc(p.name)}" data-arch="1" ${ui.busy ? 'disabled' : ''}>归档（已结项）</button>
-        </div>
-        ${secRunning}${secPlanned}${secClosed}${secRepos}
-      </div>
-    </details>
-  </article>`;
-}
-
-function renderProjectsView(s) {
-  const c = s.projectCounts || { total: 0, needsYou: 0, running: 0, planned: 0, stale: 0, idle: 0, archived: 0 };
-  const activeReg = (s.projects || []).filter(p => p.repos && p.repos.length);
-  const currentQuick = activeReg.find(p => p.name === ui.quickProject) || activeReg[0];
-  if (currentQuick && ui.quickProject !== currentQuick.name) ui.quickProject = currentQuick.name;
-
-  const kpis = [
-    { key: 'all', label: '活跃全部', val: c.total, dot: 'muted' },
-    { key: 'needs_you', label: '等你处理', val: c.needsYou, dot: 'amber' },
-    { key: 'running', label: '正在跑', val: c.running, dot: 'blue' },
-    { key: 'planned', label: '排队中', val: c.planned, dot: 'violet' },
-    { key: 'stale', label: '久未跟进', val: c.stale, dot: 'coral' },
-  ];
-
-  const totalPages = Math.ceil((s.projectCount || 0) / 20);
-  const pager = totalPages > 1
-    ? `<div class="pager">
-        <button class="btn xs" data-page="${s.page - 1}" ${ui.busy || s.page <= 0 ? 'disabled' : ''}>上一页</button>
-        <span>第 ${s.page + 1} / ${totalPages} 页 · 共 ${s.projectCount} 个</span>
-        <button class="btn xs" data-page="${s.page + 1}" ${ui.busy || s.page + 1 >= totalPages ? 'disabled' : ''}>下一页</button>
-      </div>` : '';
-
-  const archived = s.archivedProjects || [];
-  const archivedBlock = archived.length
-    ? `<details class="archive-box" ${ui.openDetails['archived'] ? 'open' : ''} data-det="archived">
-        <summary><span>已结项归档 (${archived.length})</span>${CHEV}</summary>
-        <div class="plist" style="margin-top:8px">${archived.map(p => renderProjectItem(p, true)).join('')}</div>
-      </details>` : '';
-
-  return `<div class="proj-stage">
-    <div class="quick-bar">
-      <select class="quick-sel" id="quick-proj" ${!activeReg.length || ui.busy ? 'disabled' : ''}>
-        ${activeReg.map(p => `<option value="${esc(p.name)}" ${currentQuick && p.name === currentQuick.name ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
-      </select>
-      <input class="quick-inp" id="quick-task" value="${esc(ui.quickTask)}" placeholder="一句话给所选项目派活，回车入队…" ${ui.busy || !currentQuick ? 'disabled' : ''}>
-      <button class="btn solid xs" data-act="quick-add" ${ui.busy || !currentQuick || !ui.quickTask.trim() ? 'disabled' : ''}>入队 ↵</button>
-    </div>
-
-    <div class="kpi-strip">
-      ${kpis.map(k => `<button class="kpi-slot ${ui.filter === k.key ? 'active' : ''}" data-filter="${k.key}">
-        <span class="kpi-lbl"><span class="dot ${k.dot}"></span>${k.label}</span>
-        <span class="kpi-num">${k.val}</span>
-      </button>`).join('')}
-    </div>
-
-    <div class="search-row">${SEARCH}<input class="search-inp" id="proj-search" type="search" value="${esc(ui.query)}" placeholder="搜索项目、仓库或阶段备忘… (快捷键 /)"></div>
-
-    ${s.projects.length
-      ? `<div class="plist">${s.projects.map(p => renderProjectItem(p, false)).join('')}</div>${pager}`
-      : `<div class="zen-empty" style="padding:32px 12px"><div class="zen-title">没有匹配的项目</div><div class="zen-sub">换个筛选状态或清空搜索词试试。</div></div>`}
-
-    ${archivedBlock}
-  </div>`;
-}
-
-function render() {
-  const root = document.getElementById('app');
-  const s = ui.view;
-  const activeEl = document.activeElement;
-  const focusId = activeEl && (activeEl.id || activeEl.getAttribute('data-draft') || activeEl.getAttribute('data-stage-input'));
-  const selStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
-
-  const activeTotal = s && s.projectCounts ? s.projectCounts.total : 0;
-  const posText = s && ui.tab === 'queue' && s.activeCount > 0
-    ? `<span class="pos-pill">第 1 / ${s.activeCount} 条</span>`
-    : '';
-
-  const banners = [
-    ui.error ? `<div class="banner err"><span>${esc(ui.error)}</span></div>` : '',
-    ui.notice ? `<div class="banner ok"><span>${esc(ui.notice)}</span></div>` : '',
-    ...(s && s.warnings ? s.warnings.map(w => `<div class="banner warn"><span>${esc(w)}</span></div>`) : [])
-  ].filter(Boolean).join('');
-
-  let body = `<div class="focus-stage"><div class="zen-empty"><div class="zen-sub">正在读取项目队列…</div></div></div>`;
-  if (s) body = ui.tab === 'projects' ? renderProjectsView(s) : renderQueueView(s);
-
-  root.innerHTML = `
-    <header class="topbar">
-      <nav class="seg" aria-label="视图切换">
-        <button class="seg-btn ${ui.tab === 'queue' ? 'active' : ''}" data-tab="queue">
-          <span>队列</span>
-          ${s && s.activeCount ? `<span class="seg-cnt warn">${s.activeCount}</span>` : ''}
-        </button>
-        <button class="seg-btn ${ui.tab === 'projects' ? 'active' : ''}" data-tab="projects">
-          <span>项目总账</span>
-          ${s ? `<span class="seg-cnt">${activeTotal}</span>` : ''}
-        </button>
-      </nav>
-      <div class="top-right">
-        ${posText}
-        <button class="btn icon-btn" data-act="refresh" title="立即同步 (R)" ${ui.busy ? 'disabled' : ''}>${REFRESH}</button>
-      </div>
-    </header>
-    ${banners ? `<div class="banners">${banners}</div>` : ''}
-    ${body}`;
-
-  const composer = document.getElementById('queue-composer');
-  if (composer) autosize(composer);
-
-  if (focusId) {
-    const nextEl = document.getElementById(focusId)
-      || document.querySelector(`[data-draft="${CSS.escape(focusId)}"]`)
-      || document.querySelector(`[data-stage-input="${CSS.escape(focusId)}"]`);
-    if (nextEl) {
-      nextEl.focus();
-      if (selStart !== null && typeof nextEl.setSelectionRange === 'function') {
-        try { nextEl.setSelectionRange(selStart, selStart); } catch {}
-      }
-    }
-  }
-}
-
 function autosize(el) {
   el.style.height = 'auto';
   el.style.height = Math.min(160, Math.max(24, el.scrollHeight)) + 'px';
@@ -1201,7 +777,533 @@ function findProject(name) {
   return [...(ui.view.projects || []), ...(ui.view.archivedProjects || [])].find(p => p.name === name) || null;
 }
 
+function statusGlyph(p) {
+  if (p.archived) return `<span class="st-ico">${IDLE_CIRCLE}</span>`;
+  if (p.status === 'needs_you') return `<span class="st-ico"><span class="dot amber"></span></span>`;
+  if (p.status === 'running') return `<span class="st-ico"><span class="dot blue"></span></span>`;
+  if (p.status === 'paused') return `<span class="st-ico"><span class="dot violet"></span></span>`;
+  if (p.isStale) return `<span class="st-ico"><span class="dot coral"></span></span>`;
+  if (p.status === 'idle') return `<span class="st-ico">${CHECK_CIRCLE}</span>`;
+  return `<span class="st-ico">${IDLE_CIRCLE}</span>`;
+}
+
+function projectSubtitle(p) {
+  if (p.runningItems.length || p.activeWorkers.length) {
+    const w = p.activeWorkers[0];
+    const r = p.runningItems[0];
+    if (w) return w.title;
+    if (r) return `#${r.number} ${cleanTitle(r.title)}`;
+  }
+  if (p.stage) return p.stage;
+  if (p.plannedItems.length) return `下一条排队：#${p.plannedItems[0].number} ${cleanTitle(p.plannedItems[0].title)}`;
+  if (p.recentClosed.length) return `最近完成：${cleanTitle(p.recentClosed[0].title)}`;
+  return '暂未启动任务';
+}
+
+function renderProjectRow(p, isArchived) {
+  const open = Boolean(ui.openRows[p.name]);
+  const hasRepos = p.repos && p.repos.length > 0;
+  const editing = ui.editingStage === p.name;
+
+  // At most 1-2 crisp monochrome chips on the right, matching [Image #1]
+  const rightChips = [];
+  if (isArchived) {
+    rightChips.push(`<span class="chip">已归档</span>`);
+  } else {
+    if (p.activeWorkers.length) {
+      const a = p.activeWorkers[0].agent;
+      const lbl = a === 'antigravity' ? 'AGY' : a === 'codex' ? 'Codex' : a;
+      rightChips.push(`<span class="chip fg">${esc(lbl)} · 运行中</span>`);
+    } else if (p.status === 'needs_you') {
+      rightChips.push(`<span class="chip amber">等你处理</span>`);
+    }
+    if (p.plannedItems.length) {
+      rightChips.push(`<span class="chip">排队 ${p.plannedItems.length}</span>`);
+    }
+    if (p.isStale) {
+      rightChips.push(`<span class="chip coral">${p.staleDays > 0 ? '静默 ' + p.staleDays + ' 天' : '久未开工'}</span>`);
+    }
+  }
+
+  const timeText = !p.activeWorkers.length && p.lastActiveAt ? relTime(p.lastActiveAt) : '';
+
+  let bodyHtml = '';
+  if (open) {
+    const stageVal = editing
+      ? `<div class="stage-form">
+          <input class="stage-inp" data-stage-input="${esc(p.name)}" value="${esc(ui.stageDraft)}" placeholder="一句话记下项目当前大阶段（留空清除）" ${ui.busy ? 'disabled' : ''}>
+          <button class="btn solid xs" data-act="save-stage" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>保存</button>
+          <button class="btn ghost xs" data-act="cancel-stage">取消</button>
+        </div>`
+      : `<div class="stage-text">
+          <span style="${p.stage ? '' : 'color:var(--muted)'}">${esc(p.stage || '暂未记录阶段备忘')}</span>
+          <button class="btn ghost xs" data-act="edit-stage" data-proj="${esc(p.name)}" data-stage="${esc(p.stage || '')}">${p.stage ? '编辑' : '+ 记录'}</button>
+        </div>`;
+
+    const runningBlock = (p.runningItems.length || p.activeWorkers.length)
+      ? `<div class="kv-row"><div class="kv-k">正在进行</div><div class="kv-v"><div class="flat-list">
+          ${p.runningItems.map(i => `<div class="flat-item"><span class="flat-main"><span class="mono-id">#${i.number}</span><span>${esc(cleanTitle(i.title))}</span></span><span class="rel">${esc(relTime(i.at))}</span></div>`).join('')}
+          ${p.activeWorkers.map(w => `<div class="flat-item"><span class="flat-main"><span class="chip">${esc(w.agent === 'antigravity' ? 'AGY' : w.agent === 'codex' ? 'Codex' : w.agent)}</span><span>${esc(w.title)}</span></span></div>`).join('')}
+        </div></div></div>` : '';
+
+    const plannedBlock = p.plannedItems.length
+      ? `<div class="kv-row"><div class="kv-k">排队列表</div><div class="kv-v"><div class="flat-list">
+          ${p.plannedItems.map(i => `<div class="flat-item"><span class="flat-main"><span class="mono-id">#${i.number}</span><span>${esc(cleanTitle(i.title))}</span></span></div>`).join('')}
+        </div></div></div>` : '';
+
+    const closedBlock = p.recentClosed.length
+      ? `<div class="kv-row"><div class="kv-k">近期完成</div><div class="kv-v"><div class="flat-list">
+          ${p.recentClosed.map(i => `<div class="flat-item"><span class="flat-main"><span class="mono-id">#${i.number}</span><span style="color:var(--muted)">${esc(cleanTitle(i.title))}</span></span><span class="rel">${esc(relTime(i.at))}</span></div>`).join('')}
+        </div></div></div>` : '';
+
+    const repoBlock = hasRepos
+      ? `<div class="kv-row"><div class="kv-k">关联仓库</div><div class="kv-v"><div class="ops-row">
+          ${p.repos.map(r => `<span class="chip ${r.hasAgentsMd ? 'green' : ''}">${esc(r.name)}${r.hasAgentsMd ? ' · 规则已配' : ''}</span>`).join('')}
+        </div></div></div>` : '';
+
+    const opsBlock = isArchived
+      ? `<div class="kv-row"><div class="kv-k">操作</div><div class="kv-v"><div class="ops-row">
+          <button class="btn xs" data-act="set-archived" data-proj="${esc(p.name)}" data-arch="0" ${ui.busy ? 'disabled' : ''}>恢复活跃</button>
+          ${p.primaryChatId ? `<button class="btn ghost xs" data-act="open-chat" data-chat="${esc(p.primaryChatId)}" ${ui.busy ? 'disabled' : ''}>打开对话 ↗</button>` : ''}
+        </div></div></div>`
+      : `<div class="kv-row"><div class="kv-k">操作</div><div class="kv-v"><div class="ops-row">
+          ${hasRepos ? `<button class="btn xs" data-act="grill-proj" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>${SPARK}<span>盘一盘需求</span></button>` : ''}
+          ${hasRepos ? `<button class="btn xs" data-act="review-status" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>复盘现状</button>` : ''}
+          <button class="btn ghost xs" data-act="set-archived" data-proj="${esc(p.name)}" data-arch="1" ${ui.busy ? 'disabled' : ''}>归档（已结项）</button>
+        </div></div></div>`;
+
+    bodyHtml = `<div class="prow-body">
+      <div class="kv-row"><div class="kv-k">当前阶段</div><div class="kv-v">${stageVal}</div></div>
+      ${runningBlock}${plannedBlock}${closedBlock}${repoBlock}${opsBlock}
+    </div>`;
+  }
+
+  return `<div class="prow ${open ? 'open' : ''}">
+    <div class="prow-head" data-toggle-row="${esc(p.name)}">
+      <div class="prow-left">
+        ${statusGlyph(p)}
+        <div class="prow-text">
+          <div class="prow-title-line"><span class="prow-name">${esc(p.name)}</span></div>
+          <div class="prow-sub">${esc(projectSubtitle(p))}</div>
+        </div>
+      </div>
+      <div class="prow-right">
+        ${rightChips.join('')}
+        ${timeText ? `<span class="rel">${esc(timeText)}</span>` : ''}
+        ${!isArchived && p.primaryChatId ? `<button class="btn xs" data-act="open-chat" data-chat="${esc(p.primaryChatId)}" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
+        ${isArchived ? `<button class="btn xs" data-act="set-archived" data-proj="${esc(p.name)}" data-arch="0" ${ui.busy ? 'disabled' : ''}>恢复</button>` : ''}
+        ${CHEV}
+      </div>
+    </div>
+    ${bodyHtml}
+  </div>`;
+}
+
+function renderProjectsView(s) {
+  const c = s.projectCounts || { total: 0, needsYou: 0, running: 0, planned: 0, stale: 0, idle: 0, archived: 0 };
+  const activeReg = (s.projects || []).filter(p => p.repos && p.repos.length);
+  const currentQuick = activeReg.find(p => p.name === ui.quickProject) || activeReg[0];
+  if (currentQuick && ui.quickProject !== currentQuick.name) ui.quickProject = currentQuick.name;
+
+  const filters = [
+    { key: 'all', label: '全部', n: c.total },
+    { key: 'needs_you', label: '等你处理', n: c.needsYou },
+    { key: 'running', label: '正在跑', n: c.running },
+    { key: 'planned', label: '排队中', n: c.planned },
+    { key: 'stale', label: '久未跟进', n: c.stale },
+  ];
+
+  // Build Orca-style grouped sections when viewing "all", or single group when filtered
+  let listSections = '';
+  if (!s.projects.length) {
+    listSections = `<div class="empty-block"><div class="empty-title">没有匹配的项目</div><div class="empty-sub">换个筛选条件或清空搜索词试试。</div></div>`;
+  } else if (ui.filter === 'all' && !ui.query.trim()) {
+    const groups = [
+      { title: '等你处理', items: s.projects.filter(p => p.status === 'needs_you') },
+      { title: '正在推进', items: s.projects.filter(p => p.status === 'running') },
+      { title: '排队等待', items: s.projects.filter(p => p.status === 'paused') },
+      { title: '久未跟进', items: s.projects.filter(p => (p.status === 'idle' || p.status === 'dormant') && p.isStale) },
+      { title: '待命', items: s.projects.filter(p => (p.status === 'idle' || p.status === 'dormant') && !p.isStale) },
+    ].filter(g => g.items.length > 0);
+    listSections = groups.map(g => `<section class="sec-wrap">
+      <div class="sec-bar"><div class="sec-bar-l"><span>${g.title}</span><span class="cnt-pill">${g.items.length}</span></div></div>
+      <div class="group-box">${g.items.map(p => renderProjectRow(p, false)).join('')}</div>
+    </section>`).join('');
+  } else {
+    listSections = `<div class="group-box">${s.projects.map(p => renderProjectRow(p, false)).join('')}</div>`;
+  }
+
+  const totalPages = Math.ceil((s.projectCount || 0) / 20);
+  const pager = totalPages > 1
+    ? `<div class="pager">
+        <button class="btn xs" data-page="${s.page - 1}" ${ui.busy || s.page <= 0 ? 'disabled' : ''}>上一页</button>
+        <span>第 ${s.page + 1} / ${totalPages} 页 · 共 ${s.projectCount} 个</span>
+        <button class="btn xs" data-page="${s.page + 1}" ${ui.busy || s.page + 1 >= totalPages ? 'disabled' : ''}>下一页</button>
+      </div>` : '';
+
+  const archived = s.archivedProjects || [];
+  const archSection = archived.length
+    ? `<section class="sec-wrap">
+        <button class="arch-toggle ${ui.showArchived ? 'open' : ''}" data-act="toggle-archived">
+          <span>已结项归档 (${archived.length})</span>${CHEV}
+        </button>
+        ${ui.showArchived ? `<div class="group-box">${archived.map(p => renderProjectRow(p, true)).join('')}</div>` : ''}
+      </section>` : '';
+
+  return `
+    <div class="group-box">
+      <div class="quick-row">
+        <select class="quick-sel" id="quick-proj" ${!activeReg.length || ui.busy ? 'disabled' : ''}>
+          ${activeReg.map(p => `<option value="${esc(p.name)}" ${currentQuick && p.name === currentQuick.name ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+        </select>
+        <input class="quick-inp" id="quick-task" value="${esc(ui.quickTask)}" placeholder="一句话给所选项目派活，回车入队…" ${ui.busy || !currentQuick ? 'disabled' : ''}>
+        <button class="btn xs" data-act="quick-add" ${ui.busy || !currentQuick || !ui.quickTask.trim() ? 'disabled' : ''}>入队 ↵</button>
+      </div>
+    </div>
+
+    <div class="filter-bar">
+      <div class="filter-tabs">
+        ${filters.map(f => `<button class="ftab ${ui.filter === f.key ? 'active' : ''}" data-filter="${f.key}"><span>${f.label}</span><span class="n">${f.n}</span></button>`).join('')}
+      </div>
+      <div class="search-box">${SEARCH}<input class="search-inp" id="proj-search" type="search" value="${esc(ui.query)}" placeholder="搜索项目或仓库… (/)"></div>
+    </div>
+
+    ${listSections}
+    ${pager}
+    ${archSection}`;
+}
+
+function renderQueueView(s) {
+  const cur = s.activeQueue && s.activeQueue[0];
+  const next = s.activeQueue && s.activeQueue[1];
+  const pc = s.projectCounts || { total: 0, running: 0, stale: 0 };
+
+  if (!cur) {
+    if (s.warnings && s.warnings.length) {
+      return `<div class="empty-block">
+        <div class="empty-title">暂时没有读到待处理事项</div>
+        <div class="empty-sub">请点右上角刷新按钮后再试。</div>
+      </div>`;
+    }
+    const hints = [];
+    if (pc.running > 0) hints.push(`${pc.running} 个项目正在后台运行`);
+    if (pc.stale > 0) hints.push(`${pc.stale} 个项目久未跟进`);
+    const sub = hints.length ? `${hints.join('，')}。当前没有需要你拍板的事。` : '当前暂无需要你拍板的事项，后台正按队列自动推进。';
+    return `<div class="empty-block">
+      <div class="empty-title">${CHECK_CIRCLE}<span>暂无事项需要你</span></div>
+      <div class="empty-sub">${esc(sub)}</div>
+      <button class="btn xs" data-tab="projects" style="margin-top:4px">查看项目总账 (${pc.total}) →</button>
+    </div>`;
+  }
+
+  const key = draftKey(cur);
+  const draft = ui.drafts[key] || '';
+  const targetChat = cur.chatId || s.homeChatId || '';
+  const isGrill = cur.kind === 'grill';
+  const isConfirm = cur.kind === 'grill_confirm';
+  const isReview = cur.kind === 'review';
+
+  const badgeHtml = cur.grillWaiting
+    ? `<span class="chip fg">${SPARK}<span>Grill me 思考中</span></span>`
+    : isGrill
+      ? `<span class="chip fg">${SPARK}<span>Grill me 盘点中</span></span>`
+      : isConfirm
+        ? `<span class="chip green">盘清确认</span>`
+        : isReview
+          ? `<span class="chip green">等你验收</span>`
+          : `<span class="chip amber">等你决策</span>`;
+
+  const dotCls = cur.grillWaiting ? 'grill' : isConfirm || isReview ? 'green' : isGrill ? 'violet' : 'amber';
+  const skipBtn = s.activeCount > 1
+    ? `<button class="btn ghost xs" data-act="defer" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>跳过 <span class="kbd">S</span></button>`
+    : '';
+
+  let mainBody = '';
+  if (cur.grillWaiting) {
+    mainBody = `
+      <div class="grill-wait">
+        <div class="grill-wait-title"><span class="dot grill"></span><span>正在帮你把这道题盘清楚…</span></div>
+        <div class="grill-wait-note">${esc(cur.grillNote || '正在结合仓库梳理下一道小选择题（约 10~30 秒），出好会自动刷新在这里。')}</div>
+        <div class="grill-wait-acts">
+          ${s.activeCount > 1 ? `<button class="btn xs" data-act="defer" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>不等了，先看下一条 ›</button>` : ''}
+          <button class="btn ghost xs" data-act="refresh" ${ui.busy ? 'disabled' : ''}>刷新看看</button>
+          <button class="btn ghost xs" data-act="cancel-grill" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>返回原题</button>
+        </div>
+      </div>
+      <div class="q-titles" style="opacity:.52">
+        <div class="q-ctx">当前待盘点问题 · #${cur.number}</div>
+        <div class="q-desc">${esc(cur.question)}</div>
+      </div>`;
+  } else {
+    const optsHtml = cur.replies.map((r, i) => {
+      const recCls = r.recommended ? (isConfirm || isReview ? 'rec-green' : 'rec') : '';
+      return `<button class="opt-row ${recCls}" data-act="choose" data-num="${cur.number}" data-opt="${i}" ${ui.busy ? 'disabled' : ''}>
+        <span class="kbd">${i + 1}</span>
+        <span class="opt-body">
+          <span class="opt-top">
+            <span class="opt-lbl">${esc(r.label)}</span>
+            ${r.recommended ? `<span class="opt-hint">${isConfirm ? '确认执行' : '推荐'}</span>` : ''}
+          </span>
+          ${r.detail ? `<span class="opt-det">${esc(r.detail)}</span>` : ''}
+        </span>
+      </button>`;
+    }).join('');
+
+    const notDoneRow = isReview
+      ? `<button class="opt-row" data-act="not-done" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>
+          <span class="kbd">${cur.replies.length + 1}</span>
+          <span class="opt-body">
+            <span class="opt-top"><span class="opt-lbl">其实没做完，继续跟进</span><span class="opt-hint">不关闭</span></span>
+            <span class="opt-det">退回负责人核对遗漏项，保持待办开启继续推进</span>
+          </span>
+        </button>`
+      : '';
+
+    const canGrill = cur.kind === 'decide';
+    const placeholder = isGrill
+      ? '选项都不贴切？直接用大白话回一句（Enter 发送，Shift+Enter 换行）…'
+      : isConfirm
+        ? '想微调一句再执行？直接输入（Enter 发送，Shift+Enter 换行）…'
+        : '或者直接说你的想法（Enter 发送，Shift+Enter 换行）…';
+
+    mainBody = `
+      <div class="q-titles">
+        ${cur.title !== cur.question ? `<div class="q-ctx">#${cur.number} · ${esc(cleanTitle(cur.title))}</div>` : ''}
+        <div class="q-headline">${esc(cur.question)}</div>
+        ${cur.summary ? `<div class="q-desc">${esc(cur.summary)}</div>` : ''}
+        ${cur.decisionCount > 1 ? `<div class="q-ctx">共 ${cur.decisionCount} 问，先答第 1 问</div>` : ''}
+      </div>
+      <div class="opt-list">${optsHtml}${notDoneRow}</div>
+      <div class="composer">
+        <textarea class="composer-inp" id="queue-composer" rows="1" data-draft="${esc(key)}" data-num="${cur.number}" placeholder="${esc(placeholder)}" ${ui.busy ? 'disabled' : ''}>${esc(draft)}</textarea>
+        <div class="composer-foot">
+          <div>
+            ${canGrill ? `<button class="btn xs" data-act="grill-item" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>${SPARK}<span>拿不准？Grill me 帮我想清楚</span><span class="kbd">G</span></button>` : ''}
+          </div>
+          <button class="btn solid xs" id="queue-send-btn" data-act="send-draft" data-num="${cur.number}" data-key="${esc(key)}" ${ui.busy || !draft.trim() ? 'disabled' : ''}>发送 ↵</button>
+        </div>
+      </div>`;
+  }
+
+  return `
+    <div class="group-box">
+      <div class="q-head">
+        <div class="q-head-l">
+          <span class="dot ${dotCls}"></span>
+          <span class="q-proj">${esc(cur.projectName)}</span>
+          ${badgeHtml}
+          <span class="rel">${esc(relTime(cur.at))}</span>
+        </div>
+        <div class="q-head-r">
+          <span class="rel" style="margin-right:4px">第 1 / ${s.activeCount} 条</span>
+          ${skipBtn}
+          ${targetChat ? `<button class="btn ghost xs" data-act="open-chat" data-chat="${esc(targetChat)}" ${ui.busy ? 'disabled' : ''}>原对话 ↗</button>` : ''}
+        </div>
+      </div>
+      <div class="q-main">${mainBody}</div>
+    </div>
+    <div class="q-foot">
+      <span>${next ? `下一条 · ${esc(next.projectName)} · ${esc(next.kindLabel)}` : '队列最后一条，处理完即清空'}</span>
+      <div class="shortcuts">
+        ${!cur.grillWaiting ? '<span><span class="kbd">1-9</span>选</span>' : ''}
+        ${cur.kind === 'decide' && !cur.grillWaiting ? '<span><span class="kbd">G</span>盘一盘</span>' : ''}
+        ${s.activeCount > 1 ? '<span><span class="kbd">S</span>跳过</span>' : ''}
+        ${!cur.grillWaiting ? '<span><span class="kbd">/</span>输入</span>' : ''}
+      </div>
+    </div>`;
+}
+
+function render() {
+  const root = document.getElementById('app');
+  const s = ui.view;
+  const activeEl = document.activeElement;
+  const focusId = activeEl && (activeEl.id || activeEl.getAttribute('data-draft') || activeEl.getAttribute('data-stage-input'));
+  const selStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+
+  const activeTotal = s && s.projectCounts ? s.projectCounts.total : 0;
+  const pageTitle = ui.tab === 'projects' ? '项目总账' : '待处理队列';
+  const pageSub = ui.tab === 'projects'
+    ? '管理全部活跃项目、随时一行入队与结项归档'
+    : '一次只处理队头 1 条，拿不准时用 Grill me 盘清再执行';
+
+  const banners = [
+    ui.error ? `<div class="banner err"><span>${esc(ui.error)}</span></div>` : '',
+    ui.notice ? `<div class="banner ok"><span>${esc(ui.notice)}</span></div>` : '',
+    ...(s && s.warnings ? s.warnings.map(w => `<div class="banner warn"><span>${esc(w)}</span></div>`) : [])
+  ].filter(Boolean).join('');
+
+  let body = `<div class="empty-block"><div class="empty-sub">正在读取项目队列…</div></div>`;
+  if (s) body = ui.tab === 'projects' ? renderProjectsView(s) : renderQueueView(s);
+
+  root.innerHTML = `
+    <header class="page-head">
+      <div class="head-left">
+        <h1 class="page-title">${pageTitle}</h1>
+        <p class="page-sub">${pageSub}</p>
+      </div>
+      <div class="head-right">
+        <nav class="seg" aria-label="视图切换">
+          <button class="seg-btn ${ui.tab === 'queue' ? 'active' : ''}" data-tab="queue">
+            <span>队列</span>
+            ${s && s.activeCount ? `<span class="seg-cnt warn">${s.activeCount}</span>` : ''}
+          </button>
+          <button class="seg-btn ${ui.tab === 'projects' ? 'active' : ''}" data-tab="projects">
+            <span>项目总账</span>
+            ${s ? `<span class="seg-cnt">${activeTotal}</span>` : ''}
+          </button>
+        </nav>
+        <button class="btn icon-btn" data-act="refresh" title="立即同步 (R)" ${ui.busy ? 'disabled' : ''}>${REFRESH}</button>
+      </div>
+    </header>
+    ${banners ? `<div class="banners">${banners}</div>` : ''}
+    ${body}`;
+
+  const composer = document.getElementById('queue-composer');
+  if (composer) autosize(composer);
+
+  if (focusId) {
+    const nextEl = document.getElementById(focusId)
+      || document.querySelector(`[data-draft="${CSS.escape(focusId)}"]`)
+      || document.querySelector(`[data-stage-input="${CSS.escape(focusId)}"]`);
+    if (nextEl) {
+      nextEl.focus();
+      if (selStart !== null && typeof nextEl.setSelectionRange === 'function') {
+        try { nextEl.setSelectionRange(selStart, selStart); } catch {}
+      }
+    }
+  }
+}
+
 document.addEventListener('click', (e) => {
+  const actBtn = e.target.closest('[data-act]');
+  if (actBtn) {
+    const act = actBtn.dataset.act;
+    if (act === 'refresh') {
+      void runAction(async () => {
+        await acceptUpdate(await window.orca.plugin.request('queue.refresh', undefined, { timeoutMs: 120000 }));
+        showNotice('已同步最新状态');
+      });
+    } else if (act === 'defer') {
+      const num = Number(actBtn.dataset.num);
+      void runAction(async () => {
+        await acceptUpdate(await window.orca.plugin.request('queue.defer', { itemNumber: num }));
+        showNotice('已移到队尾');
+      });
+    } else if (act === 'open-chat') {
+      const chatId = actBtn.dataset.chat;
+      if (chatId) void runAction(async () => { await window.orca.plugin.request('queue.openChat', { chatId }); });
+    } else if (act === 'choose') {
+      const c = findCard(Number(actBtn.dataset.num));
+      const opt = c && c.replies[Number(actBtn.dataset.opt)];
+      if (!c || !opt) return;
+      const isApprove = c.kind === 'review' && c.decisionCount === 1 &&
+        /^(?:满意(?:[，,、 ]*(?:标为完成|确认完成))?|确认满意|验收通过|通过验收|标为完成|确认完成)[。！!]?$/.test(opt.label);
+      void runAction(async () => {
+        const upd = await window.orca.plugin.request('queue.respond', {
+          itemNumber: c.number, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
+          chatId: c.chatId, responseText: opt.label, isApproveComplete: isApprove
+        });
+        await acceptUpdate(upd);
+        showNotice(c.kind === 'grill' ? '已回复，正在梳理下一问…' : '已发给项目负责人执行');
+      });
+    } else if (act === 'not-done') {
+      const c = findCard(Number(actBtn.dataset.num));
+      if (!c) return;
+      void runAction(async () => {
+        const upd = await window.orca.plugin.request('queue.respond', {
+          itemNumber: c.number, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
+          chatId: c.chatId, responseText: '这条其实还没有彻底做完，请不要关闭，继续排查未收尾部分并推进。', isNotDone: true
+        });
+        await acceptUpdate(upd);
+        showNotice('已退回负责人继续跟进（不关闭）');
+      });
+    } else if (act === 'send-draft') {
+      const composer = document.getElementById('queue-composer');
+      submitDraft(Number(actBtn.dataset.num), actBtn.dataset.key, composer ? composer.value : undefined);
+    } else if (act === 'grill-item') {
+      const c = findCard(Number(actBtn.dataset.num));
+      if (!c) return;
+      void runAction(async () => {
+        const upd = await window.orca.plugin.request('queue.grillItem', {
+          itemNumber: c.number, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title, chatId: c.chatId
+        });
+        await acceptUpdate(upd);
+      });
+    } else if (act === 'cancel-grill') {
+      const num = Number(actBtn.dataset.num);
+      void runAction(async () => {
+        await acceptUpdate(await window.orca.plugin.request('queue.cancelGrill', { itemNumber: num }));
+      });
+    } else if (act === 'quick-add') {
+      const p = findProject(ui.quickProject);
+      const text = ui.quickTask.trim();
+      if (!p || !text) return;
+      void runAction(async () => {
+        const res = await window.orca.plugin.request('queue.addTask', {
+          projectName: p.name, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId, taskText: text
+        });
+        ui.quickTask = '';
+        showNotice(res.message);
+      });
+    } else if (act === 'grill-proj') {
+      const p = findProject(actBtn.dataset.proj);
+      if (!p) return;
+      void runAction(async () => {
+        const res = await window.orca.plugin.request('queue.grill', {
+          projectName: p.name, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId
+        });
+        showNotice(res.message);
+      });
+    } else if (act === 'review-status') {
+      const p = findProject(actBtn.dataset.proj);
+      if (!p) return;
+      void runAction(async () => {
+        const res = await window.orca.plugin.request('queue.reviewStatus', {
+          projectName: p.name, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId
+        });
+        showNotice(res.message);
+      });
+    } else if (act === 'edit-stage') {
+      ui.editingStage = actBtn.dataset.proj;
+      ui.stageDraft = actBtn.dataset.stage || '';
+      ui.openRows[actBtn.dataset.proj] = true;
+      render();
+    } else if (act === 'cancel-stage') {
+      ui.editingStage = null;
+      ui.stageDraft = '';
+      render();
+    } else if (act === 'save-stage') {
+      const name = actBtn.dataset.proj;
+      void runAction(async () => {
+        const upd = await window.orca.plugin.request('queue.setStage', { projectName: name, stage: ui.stageDraft });
+        ui.editingStage = null;
+        ui.stageDraft = '';
+        await acceptUpdate(upd);
+        showNotice('已保存阶段备忘');
+      });
+    } else if (act === 'set-archived') {
+      const name = actBtn.dataset.proj;
+      const archived = actBtn.dataset.arch === '1';
+      void runAction(async () => {
+        const upd = await window.orca.plugin.request('queue.setArchived', { projectName: name, archived });
+        await acceptUpdate(upd);
+        showNotice(archived ? `已将「${name}」归档到底部` : `已恢复「${name}」到活跃列表`);
+      });
+    } else if (act === 'toggle-archived') {
+      ui.showArchived = !ui.showArchived;
+      render();
+    }
+    return;
+  }
+
+  const rowToggle = e.target.closest('[data-toggle-row]');
+  if (rowToggle) {
+    const name = rowToggle.dataset.toggleRow;
+    ui.openRows[name] = !ui.openRows[name];
+    render();
+    return;
+  }
+
   const tabBtn = e.target.closest('[data-tab]');
   if (tabBtn) {
     ui.tab = tabBtn.dataset.tab;
@@ -1224,132 +1326,8 @@ document.addEventListener('click', (e) => {
   if (pageBtn) {
     ui.page = Number(pageBtn.dataset.page);
     void loadView(false).catch(err => { ui.error = String(err); render(); });
-    return;
-  }
-
-  const actBtn = e.target.closest('[data-act]');
-  if (!actBtn) return;
-  const act = actBtn.dataset.act;
-
-  if (act === 'refresh') {
-    void runAction(async () => {
-      await acceptUpdate(await window.orca.plugin.request('queue.refresh', undefined, { timeoutMs: 120000 }));
-      showNotice('已同步最新状态');
-    });
-  } else if (act === 'defer') {
-    const num = Number(actBtn.dataset.num);
-    void runAction(async () => {
-      await acceptUpdate(await window.orca.plugin.request('queue.defer', { itemNumber: num }));
-      showNotice('已移到队尾');
-    });
-  } else if (act === 'open-chat') {
-    const chatId = actBtn.dataset.chat;
-    if (chatId) void runAction(async () => { await window.orca.plugin.request('queue.openChat', { chatId }); });
-  } else if (act === 'choose') {
-    const c = findCard(Number(actBtn.dataset.num));
-    const opt = c && c.replies[Number(actBtn.dataset.opt)];
-    if (!c || !opt) return;
-    const isApprove = c.kind === 'review' && c.decisionCount === 1 &&
-      /^(?:满意(?:[，,、 ]*(?:标为完成|确认完成))?|确认满意|验收通过|通过验收|标为完成|确认完成)[。！!]?$/.test(opt.label);
-    void runAction(async () => {
-      const upd = await window.orca.plugin.request('queue.respond', {
-        itemNumber: c.number, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
-        chatId: c.chatId, responseText: opt.label, isApproveComplete: isApprove
-      });
-      await acceptUpdate(upd);
-      showNotice(c.kind === 'grill' ? '已回复，正在梳理下一问…' : '已发给项目负责人执行');
-    });
-  } else if (act === 'not-done') {
-    const c = findCard(Number(actBtn.dataset.num));
-    if (!c) return;
-    void runAction(async () => {
-      const upd = await window.orca.plugin.request('queue.respond', {
-        itemNumber: c.number, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
-        chatId: c.chatId, responseText: '这条其实还没有彻底做完，请不要关闭，继续排查未收尾部分并推进。', isNotDone: true
-      });
-      await acceptUpdate(upd);
-      showNotice('已退回负责人继续跟进（不关闭）');
-    });
-  } else if (act === 'send-draft') {
-    const composer = document.getElementById('queue-composer');
-    submitDraft(Number(actBtn.dataset.num), actBtn.dataset.key, composer ? composer.value : undefined);
-  } else if (act === 'grill-item') {
-    const c = findCard(Number(actBtn.dataset.num));
-    if (!c) return;
-    void runAction(async () => {
-      const upd = await window.orca.plugin.request('queue.grillItem', {
-        itemNumber: c.number, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title, chatId: c.chatId
-      });
-      await acceptUpdate(upd);
-    });
-  } else if (act === 'cancel-grill') {
-    const num = Number(actBtn.dataset.num);
-    void runAction(async () => {
-      await acceptUpdate(await window.orca.plugin.request('queue.cancelGrill', { itemNumber: num }));
-    });
-  } else if (act === 'quick-add') {
-    const p = findProject(ui.quickProject);
-    const text = ui.quickTask.trim();
-    if (!p || !text) return;
-    void runAction(async () => {
-      const res = await window.orca.plugin.request('queue.addTask', {
-        projectName: p.name, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId, taskText: text
-      });
-      ui.quickTask = '';
-      showNotice(res.message);
-    });
-  } else if (act === 'grill-proj') {
-    const p = findProject(actBtn.dataset.proj);
-    if (!p) return;
-    void runAction(async () => {
-      const res = await window.orca.plugin.request('queue.grill', {
-        projectName: p.name, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId
-      });
-      showNotice(res.message);
-    });
-  } else if (act === 'review-status') {
-    const p = findProject(actBtn.dataset.proj);
-    if (!p) return;
-    void runAction(async () => {
-      const res = await window.orca.plugin.request('queue.reviewStatus', {
-        projectName: p.name, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId
-      });
-      showNotice(res.message);
-    });
-  } else if (act === 'edit-stage') {
-    ui.editingStage = actBtn.dataset.proj;
-    ui.stageDraft = actBtn.dataset.stage || '';
-    render();
-  } else if (act === 'cancel-stage') {
-    ui.editingStage = null;
-    ui.stageDraft = '';
-    render();
-  } else if (act === 'save-stage') {
-    const name = actBtn.dataset.proj;
-    void runAction(async () => {
-      const upd = await window.orca.plugin.request('queue.setStage', { projectName: name, stage: ui.stageDraft });
-      ui.editingStage = null;
-      ui.stageDraft = '';
-      await acceptUpdate(upd);
-      showNotice('已保存阶段备忘');
-    });
-  } else if (act === 'set-archived') {
-    const name = actBtn.dataset.proj;
-    const archived = actBtn.dataset.arch === '1';
-    void runAction(async () => {
-      const upd = await window.orca.plugin.request('queue.setArchived', { projectName: name, archived });
-      await acceptUpdate(upd);
-      showNotice(archived ? `已将「${name}」归档到底部` : `已恢复「${name}」到活跃列表`);
-    });
   }
 });
-
-document.addEventListener('toggle', (e) => {
-  const det = e.target;
-  if (det && det.tagName === 'DETAILS' && det.dataset.det) {
-    ui.openDetails[det.dataset.det] = det.open;
-  }
-}, true);
 
 document.addEventListener('input', (e) => {
   const t = e.target;
