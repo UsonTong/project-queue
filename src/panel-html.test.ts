@@ -39,5 +39,8 @@ test('HTML 面板接入卡内 Grill me、键盘快捷键、结项归档与 XSS �
   assert.match(html, /isNotDone:\s*true/)
   assert.match(html, /拿不准？Grill me 帮我想清楚/)
   assert.match(html, /已结项归档/)
+  assert.match(html, /<textarea class="composer-inp"/)
+  assert.match(html, /e\.isComposing/)
+  assert.match(html, /function submitDraft\(/)
   assert.match(html, /window\.orca\.on\('theme'/)
 })

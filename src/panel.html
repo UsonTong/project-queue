@@ -368,8 +368,14 @@ html.light {
   outline: none;
   background: transparent;
   font-size: 13px;
+  line-height: 1.5;
   color: var(--fg);
   padding: 2px 2px;
+  resize: none;
+  min-height: 24px;
+  max-height: 160px;
+  overflow-y: auto;
+  display: block;
 }
 .composer-inp::placeholder { color: var(--muted) }
 .composer-foot {
@@ -886,10 +892,10 @@ function renderQueueView(s) {
 
     const canGrill = cur.kind === 'decide';
     const placeholder = isGrill
-      ? '选项都不贴切？直接用大白话回一句，回车继续盘…'
+      ? '选项都不贴切？直接用大白话回一句（Enter 发送，Shift+Enter 换行）…'
       : isConfirm
-        ? '想微调一句再执行？直接输入并回车…'
-        : '或者直接说你的想法，回车发给负责人…';
+        ? '想微调一句再执行？直接输入（Enter 发送，Shift+Enter 换行）…'
+        : '或者直接说你的想法（Enter 发送，Shift+Enter 换行）…';
 
     innerBody = `
       <div class="q-body">
@@ -900,12 +906,12 @@ function renderQueueView(s) {
       </div>
       <div class="opt-stack">${optsHtml}${notDoneRow}</div>
       <div class="composer">
-        <input class="composer-inp" id="queue-composer" data-draft="${esc(key)}" data-num="${cur.number}" value="${esc(draft)}" placeholder="${esc(placeholder)}" ${ui.busy ? 'disabled' : ''}>
+        <textarea class="composer-inp" id="queue-composer" rows="1" data-draft="${esc(key)}" data-num="${cur.number}" placeholder="${esc(placeholder)}" ${ui.busy ? 'disabled' : ''}>${esc(draft)}</textarea>
         <div class="composer-foot">
           <div class="composer-foot-l">
             ${canGrill ? `<button class="btn grill-trigger xs" data-act="grill-item" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>${SPARK}<span>拿不准？Grill me 帮我想清楚</span><span class="kbd">G</span></button>` : ''}
           </div>
-          <button class="btn solid xs" data-act="send-draft" data-num="${cur.number}" data-key="${esc(key)}" ${ui.busy || !draft.trim() ? 'disabled' : ''}>发送 ↵</button>
+          <button class="btn solid xs" id="queue-send-btn" data-act="send-draft" data-num="${cur.number}" data-key="${esc(key)}" ${ui.busy || !draft.trim() ? 'disabled' : ''}>发送 ↵</button>
         </div>
       </div>`;
   }
@@ -929,10 +935,10 @@ function renderQueueView(s) {
     <div class="queue-foot">
       <span>${next ? `下一条 · <strong>${esc(next.projectName)}</strong> · ${esc(next.kindLabel)}` : '队列最后一条，处理完即清空'}</span>
       <div class="shortcuts">
-        <span><span class="kbd">1-9</span>选</span>
+        ${!cur.grillWaiting ? '<span><span class="kbd">1-9</span>选</span>' : ''}
         ${cur.kind === 'decide' && !cur.grillWaiting ? '<span><span class="kbd">G</span>盘一盘</span>' : ''}
         ${s.activeCount > 1 ? '<span><span class="kbd">S</span>跳过</span>' : ''}
-        <span><span class="kbd">/</span>输入</span>
+        ${!cur.grillWaiting ? '<span><span class="kbd">/</span>输入</span>' : ''}
       </div>
     </div>
   </div>`;
@@ -1150,6 +1156,9 @@ function render() {
     ${banners ? `<div class="banners">${banners}</div>` : ''}
     ${body}`;
 
+  const composer = document.getElementById('queue-composer');
+  if (composer) autosize(composer);
+
   if (focusId) {
     const nextEl = document.getElementById(focusId)
       || document.querySelector(`[data-draft="${CSS.escape(focusId)}"]`)
@@ -1161,6 +1170,26 @@ function render() {
       }
     }
   }
+}
+
+function autosize(el) {
+  el.style.height = 'auto';
+  el.style.height = Math.min(160, Math.max(24, el.scrollHeight)) + 'px';
+}
+
+function submitDraft(num, key, rawText) {
+  const c = findCard(num);
+  const text = String(rawText != null ? rawText : (ui.drafts[key] || '')).trim();
+  if (!c || !text || ui.busy) return;
+  void runAction(async () => {
+    const upd = await window.orca.plugin.request('queue.respond', {
+      itemNumber: c.number, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
+      chatId: c.chatId, responseText: text
+    });
+    delete ui.drafts[key];
+    await acceptUpdate(upd);
+    showNotice(c.kind === 'grill' ? '已补充，正在继续盘点…' : '已把你的想法发给负责人');
+  });
 }
 
 function findCard(num) {
@@ -1242,19 +1271,8 @@ document.addEventListener('click', (e) => {
       showNotice('已退回负责人继续跟进（不关闭）');
     });
   } else if (act === 'send-draft') {
-    const c = findCard(Number(actBtn.dataset.num));
-    const key = actBtn.dataset.key;
-    const text = (ui.drafts[key] || '').trim();
-    if (!c || !text) return;
-    void runAction(async () => {
-      const upd = await window.orca.plugin.request('queue.respond', {
-        itemNumber: c.number, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
-        chatId: c.chatId, responseText: text
-      });
-      delete ui.drafts[key];
-      await acceptUpdate(upd);
-      showNotice(c.kind === 'grill' ? '已补充，正在继续盘点…' : '已把你的想法发给负责人');
-    });
+    const composer = document.getElementById('queue-composer');
+    submitDraft(Number(actBtn.dataset.num), actBtn.dataset.key, composer ? composer.value : undefined);
   } else if (act === 'grill-item') {
     const c = findCard(Number(actBtn.dataset.num));
     if (!c) return;
@@ -1345,7 +1363,8 @@ document.addEventListener('input', (e) => {
     if (btn) btn.disabled = ui.busy || !ui.quickTask.trim();
   } else if (t.dataset.draft) {
     ui.drafts[t.dataset.draft] = t.value;
-    const btn = document.querySelector(`[data-act="send-draft"][data-key="${CSS.escape(t.dataset.draft)}"]`);
+    autosize(t);
+    const btn = document.getElementById('queue-send-btn');
     if (btn) btn.disabled = ui.busy || !t.value.trim();
   } else if (t.dataset.stageInput) {
     ui.stageDraft = t.value;
@@ -1369,10 +1388,13 @@ document.addEventListener('keydown', (e) => {
   }
 
   if (e.key === 'Enter') {
-    if (t && t.dataset && t.dataset.draft && !e.shiftKey) {
-      e.preventDefault();
-      const btn = document.querySelector(`[data-act="send-draft"][data-key="${CSS.escape(t.dataset.draft)}"]`);
-      if (btn && !btn.disabled) btn.click();
+    if (e.isComposing || e.keyCode === 229) return;
+    if (t && t.dataset && t.dataset.draft) {
+      if (!e.shiftKey) {
+        e.preventDefault();
+        ui.drafts[t.dataset.draft] = t.value;
+        submitDraft(Number(t.dataset.num), t.dataset.draft, t.value);
+      }
     } else if (t && t.id === 'quick-task') {
       e.preventDefault();
       const btn = document.querySelector('[data-act="quick-add"]');
@@ -1417,7 +1439,11 @@ document.addEventListener('keydown', (e) => {
 
 window.orca.plugin.on('queue.updated', (upd) => { void acceptUpdate(upd); });
 window.orca.on('theme', () => { render(); });
-setInterval(() => { if (ui.view && !ui.editingStage) render(); }, 30000);
+setInterval(() => {
+  const el = document.activeElement;
+  const isTyping = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
+  if (ui.view && !ui.editingStage && !isTyping) render();
+}, 30000);
 void loadView(true).catch(err => { ui.error = String(err); render(); });
 </script>
 </body>
