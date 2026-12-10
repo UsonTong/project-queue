@@ -403,3 +403,22 @@ test('卡内 Grill me 等待、跳过后新题自动回队头、多轮连续盘�
     } finally { await w.deactivate() }
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
+
+test('主会话已 done 但仅剩 monitoring 监控子命令时不误判为运行中', () => {
+  const s = aggregate({
+    repos: [{ id: 'r1', kind: 'git', displayName: 'hotel-booking', path: '/p/hotel-booking' }],
+    items: [],
+    chats: [],
+    worktrees: [{
+      workspaceKind: 'git', worktreeId: 'w1', repoId: 'r1', repo: 'hotel-booking', displayName: 'main',
+      agents: [{
+        agentType: 'codex', state: 'working', taskTitle: '旧发布任务',
+        mainAgent: { state: 'done', outcome: 'success' },
+        activity: { status: 'monitoring', title: '旧发布任务' }
+      }]
+    }]
+  }, localState(), Date.now(), () => true).snapshot
+  const p = s.projects.find(x => x.name === 'hotel-booking')!
+  assert.equal(p.activeWorkers.length, 0)
+  assert.notEqual(p.status, 'running')
+})

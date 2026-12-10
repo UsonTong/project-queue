@@ -173,7 +173,9 @@ export function aggregate(
     for (const id of [str(tree.id), str(tree.worktreeId)]) if (id) trees.set(id, p)
     for (const agent of rows(tree.agents)) {
       const a = object(agent.activity)
-      if (agent.state === 'working' || a.status === 'working') p.activeWorkers.push({
+      const main = object(agent.mainAgent)
+      const monitoringDone = main.state === 'done' && a.status === 'monitoring'
+      if (!monitoringDone && (agent.state === 'working' || a.status === 'working')) p.activeWorkers.push({
         title: str(agent.taskTitle) || str(a.title) || '正在处理项目任务', agent: str(agent.agentType) || '负责人',
         workspace: str(tree.displayName) || str(tree.branch)
       })
