@@ -5,7 +5,11 @@ import { execFile } from 'node:child_process'
 // @ts-ignore Node built-in
 import { existsSync } from 'node:fs'
 // @ts-ignore Node built-in
-import { env } from 'node:process'
+import { tmpdir } from 'node:os'
+// @ts-ignore Node built-in
+import { dirname, join } from 'node:path'
+// @ts-ignore Node built-in
+import { env, execPath, platform } from 'node:process'
 import { aggregate, counts, currentView, deferItem, emptySources, localState, object, rows, str, until } from './queue-core.ts'
 import type { Row, Sources } from './queue-core'
 import type { Snapshot, QueueLocalState, AddTask, Respond, Preset, TabId, ViewMode } from './protocol'
@@ -16,8 +20,31 @@ function commandError(raw: unknown, fallback: string) {
   return Object.assign(new Error(str(detail.message) || fallback), { code: str(detail.code) })
 }
 
+export function resolveOrcaCli(
+  environment: Record<string, string | undefined> = env,
+  hostExecPath: string = execPath,
+  osPlatform: string = platform,
+  hasFile: (file: string) => boolean = existsSync
+): string {
+  const override = str(environment.ORCA_CLI_COMMAND)
+  if (override) return override
+  if (osPlatform === 'win32') {
+    const bundled = join(dirname(hostExecPath), 'resources', 'bin', 'orca.exe')
+    if (hasFile(bundled)) return bundled
+    const entries = (environment.PATH || environment.Path || '').split(';').map(item => item.trim()).filter(Boolean)
+    for (const dir of entries) {
+      if (hasFile(join(dir, 'resources', 'bin', 'orca.exe'))) continue
+      const candidate = join(dir, 'orca.exe')
+      if (hasFile(candidate)) return candidate
+    }
+  }
+  return 'orca'
+}
+
 export const execute: Execute = args => new Promise((resolve, reject) => {
-  execFile(env.ORCA_CLI_COMMAND || 'orca', args, { windowsHide: true, shell: false, encoding: 'utf8', timeout: 15000, maxBuffer: 12 * 1024 * 1024 },
+  const childEnv = { ...env }
+  delete childEnv.ELECTRON_RUN_AS_NODE
+  execFile(resolveOrcaCli(), args, { cwd: tmpdir(), env: childEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout: 15000, maxBuffer: 12 * 1024 * 1024 },
     (failure: Error | null, stdout: string) => {
       let raw
       try { raw = JSON.parse(stdout) } catch { return reject(failure || new Error('Orca 没有返回有效数据')) }
@@ -112,9 +139,13 @@ export function createWorker(run: Execute = execute, clock = Date.now) {
         }
       }
       const active = next.activeQueue.length, snoozed = next.snoozedQueue.length
-      const badge = { id: 'queue-status', icon: active ? 'bell' as const : 'check' as const,
-        text: active ? '待处理 ' + active : snoozed ? '已清空 · ' + snoozed + ' 搁置' : '已清空',
-        tone: active ? 'warning' as const : snoozed ? 'neutral' as const : 'success' as const }
+      const hasWarnings = next.warnings.length > 0
+      const badge = {
+        id: 'queue-status',
+        icon: active ? 'bell' as const : hasWarnings ? 'warning' as const : 'check' as const,
+        text: active ? '待处理 ' + active : hasWarnings ? '同步异常' : snoozed ? '已清空 · ' + snoozed + ' 搁置' : '已清空',
+        tone: active ? 'warning' as const : hasWarnings ? 'warning' as const : snoozed ? 'neutral' as const : 'success' as const
+      }
       if (badge.text !== lastBadge) {
         try {
           await orca.host.call('statusBar.update', badge)

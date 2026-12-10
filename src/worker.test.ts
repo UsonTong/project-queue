@@ -1,7 +1,7 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { aggregate, currentView, deferItem, emptySources, localState, parseQuestion, until } from './queue-core'
 import type { Row } from './queue-core'
-import { createWorker } from './worker'
+import { createWorker, resolveOrcaCli } from './worker'
 import scenarios, { fixture } from './panel.check.ts'
 
 test('提取首个有效问题、推荐理由、简短背景和纯文本的最后一个问题', () => {
@@ -208,4 +208,23 @@ test('状态事件合并刷新，定时刷新生效，停用时取消尚未触�
   } finally { await w.deactivate() }
   await delay(1650)
   assert.equal(reads, 3)
+})
+
+test('Windows 下优先定位 resources/bin/orca.exe 且同步失败时底栏不误报已清空', async () => {
+  const bundled = 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe'
+  assert.equal(
+    resolveOrcaCli({}, 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\Orca.exe', 'win32', f => f === bundled),
+    bundled
+  )
+  assert.equal(
+    resolveOrcaCli({ PATH: 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca;C:\\cli' }, 'C:\\node\\node.exe', 'win32',
+      f => f === bundled || f === 'C:\\cli\\orca.exe'),
+    'C:\\cli\\orca.exe'
+  )
+  const w = await mountWorker(createWorker(async () => { throw new Error('网络中断') }))
+  try {
+    assert.deepEqual(w.host.callsOf('statusBar.update').at(-1), {
+      id: 'queue-status', text: '同步异常', icon: 'warning', tone: 'warning'
+    })
+  } finally { await w.deactivate() }
 })
