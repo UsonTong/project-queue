@@ -103,41 +103,22 @@ html.light {
 .page-sub { font-size: 12.5px; color: var(--muted) }
 .head-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0 }
 
-/* Orca-style dark segmented control */
-.seg {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 7px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-}
-.seg-btn {
+/* Orca-style status pill in header (zero tabs: queue auto-takes over when activeCount > 0) */
+.mode-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 500;
   padding: 4px 10px;
-  border-radius: 5px;
-  transition: background .12s ease, color .12s ease;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
   white-space: nowrap;
 }
-.seg-btn:hover { color: var(--fg) }
-.seg-btn.active {
-  background: var(--surface-2);
-  color: var(--fg);
-}
-.seg-cnt {
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  color: var(--muted);
-}
-.seg-cnt.warn { color: var(--amber-fg); font-weight: 600 }
+.mode-pill strong { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums }
+.mode-pill.warn { border-color: color-mix(in srgb, var(--amber) 35%, transparent); color: var(--amber-fg) }
+.mode-pill.warn strong { color: var(--amber-fg) }
 
 /* Orca Monochrome Buttons */
 .btn {
@@ -283,6 +264,15 @@ html.light {
 }
 
 /* ==================== PROJECTS VIEW (Orca Native Grouped Accordion) ==================== */
+.quick-box {
+  position: relative;
+  z-index: 30;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: visible;
+  min-width: 0;
+}
 .quick-row {
   display: flex;
   align-items: center;
@@ -290,19 +280,87 @@ html.light {
   padding: 7px 10px;
   min-width: 0;
 }
-.quick-sel {
-  background: var(--surface-2);
-  border: 1px solid var(--line-soft);
-  border-radius: 6px;
-  padding: 4px 8px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--fg);
-  outline: none;
-  max-width: 180px;
+/* Orca-native custom dark popover dropdown (replaces ugly OS <select>) */
+.dd-wrap {
+  position: relative;
   flex-shrink: 0;
 }
-.quick-sel option { background: var(--bg); color: var(--fg) }
+.dd-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 136px;
+  max-width: 210px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background .12s ease, border-color .12s ease;
+}
+.dd-trigger:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong) }
+.dd-trigger.open { border-color: var(--line-strong); background: var(--hover) }
+.dd-trigger-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dd-caret { color: var(--muted); flex-shrink: 0; transition: transform .14s ease }
+.dd-trigger.open .dd-caret { transform: rotate(180deg) }
+.dd-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 240px;
+  max-width: 320px;
+  max-height: 290px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--orca-popover, #1b1b1e);
+  border: 1px solid var(--line);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .48);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  z-index: 60;
+}
+.dd-opt {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  padding: 6px 9px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  transition: background .1s ease;
+}
+.dd-opt:hover { background: var(--hover) }
+.dd-opt.selected { background: var(--surface-2); font-weight: 500 }
+.dd-opt-l {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+.dd-opt-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.dd-check { color: var(--fg); flex-shrink: 0 }
+
 .quick-inp {
   flex: 1;
   min-width: 0;
@@ -645,7 +703,9 @@ html.light {
   .shell { padding: 14px 14px 28px; gap: 14px }
   .search-box { width: 100% }
   .quick-row { flex-wrap: wrap }
-  .quick-sel { max-width: none; width: 100% }
+  .dd-wrap { width: 100% }
+  .dd-trigger { width: 100%; max-width: none }
+  .dd-menu { width: 100%; max-width: none }
   .kv-row { grid-template-columns: minmax(0, 1fr); gap: 3px }
   .prow-body { padding: 11px 12px 13px 16px }
   .prow-right .rel { display: none }
@@ -661,10 +721,12 @@ const SEARCH = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><cir
 const SPARK = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M8 1.8L9.5 6.5L14.2 8L9.5 9.5L8 14.2L6.5 9.5L1.8 8L6.5 6.5L8 1.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
 const CHECK_CIRCLE = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6" stroke="var(--green-fg)" stroke-width="1.4"/><path d="M5.5 8.2L7.2 9.9L10.6 6.3" stroke="var(--green-fg)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const IDLE_CIRCLE = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.6" stroke="var(--faint)" stroke-width="1.3"/></svg>';
+const CARET = '<svg class="dd-caret" width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M4.2 6.2L8 10L11.8 6.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const CHECK_MARK = '<svg class="dd-check" width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.3L6.6 11.4L12.6 5.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 const ui = {
   view: null,
-  tab: 'queue',
+  tab: 'projects',
   filter: 'all',
   query: '',
   page: 0,
@@ -674,6 +736,7 @@ const ui = {
   drafts: {},
   quickProject: '',
   quickTask: '',
+  ddOpen: false,
   editingStage: null,
   stageDraft: '',
   openRows: {},
@@ -723,15 +786,20 @@ async function runAction(fn) {
   }
 }
 
-async function loadView(initial) {
+async function loadView() {
   const id = ++ui.loadId;
   const payload = { page: ui.page, query: ui.query, status: ui.filter };
-  if (!initial) payload.tab = ui.tab;
   const res = await window.orca.plugin.request('queue.getState', payload);
   if (id !== ui.loadId) return;
+  const prevCount = ui.view ? ui.view.activeCount : 0;
   ui.view = res;
   ui.page = res.page;
-  if (initial) ui.tab = res.tab || 'queue';
+  ui.tab = res.activeCount > 0 ? 'queue' : 'projects';
+  if (ui.tab === 'queue') ui.ddOpen = false;
+  if (prevCount > 0 && res.activeCount === 0 && !ui.notice) {
+    showNotice('待处理已全部清空，回到项目总账');
+    return;
+  }
   if (ui.tab === 'projects' && res.projects && res.projects.length) {
     const reg = res.projects.filter(p => p.repos && p.repos.length);
     if (reg.length && !reg.some(p => p.name === ui.quickProject)) ui.quickProject = reg[0].name;
@@ -741,7 +809,7 @@ async function loadView(initial) {
 
 async function acceptUpdate(upd) {
   if (ui.view && upd && ui.view.revision === upd.revision) return;
-  await loadView(!ui.view);
+  await loadView();
 }
 
 function draftKey(c) {
@@ -950,12 +1018,28 @@ function renderProjectsView(s) {
         ${ui.showArchived ? `<div class="group-box">${archived.map(p => renderProjectRow(p, true)).join('')}</div>` : ''}
       </section>` : '';
 
+  const ddMenu = ui.ddOpen && activeReg.length
+    ? `<div class="dd-menu" role="listbox">
+        ${activeReg.map(p => {
+          const sel = currentQuick && p.name === currentQuick.name;
+          const dot = p.status === 'running' ? 'blue' : p.status === 'paused' ? 'violet' : p.isStale ? 'coral' : p.status === 'idle' ? 'green' : 'muted';
+          return `<button type="button" class="dd-opt ${sel ? 'selected' : ''}" role="option" aria-selected="${sel}" data-act="pick-proj" data-proj="${esc(p.name)}">
+            <span class="dd-opt-l"><span class="dot ${dot}"></span><span class="dd-opt-name">${esc(p.name)}</span></span>
+            ${sel ? CHECK_MARK : ''}
+          </button>`;
+        }).join('')}
+      </div>` : '';
+
   return `
-    <div class="group-box">
+    <div class="quick-box">
       <div class="quick-row">
-        <select class="quick-sel" id="quick-proj" ${!activeReg.length || ui.busy ? 'disabled' : ''}>
-          ${activeReg.map(p => `<option value="${esc(p.name)}" ${currentQuick && p.name === currentQuick.name ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
-        </select>
+        <div class="dd-wrap">
+          <button type="button" class="dd-trigger ${ui.ddOpen ? 'open' : ''}" data-act="toggle-dd" aria-haspopup="listbox" aria-expanded="${ui.ddOpen}" ${!activeReg.length || ui.busy ? 'disabled' : ''}>
+            <span class="dd-trigger-lbl">${esc(currentQuick ? currentQuick.name : '暂无项目')}</span>
+            ${CARET}
+          </button>
+          ${ddMenu}
+        </div>
         <input class="quick-inp" id="quick-task" value="${esc(ui.quickTask)}" placeholder="一句话给所选项目派活，回车入队…" ${ui.busy || !currentQuick ? 'disabled' : ''}>
         <button class="btn xs" data-act="quick-add" ${ui.busy || !currentQuick || !ui.quickTask.trim() ? 'disabled' : ''}>入队 ↵</button>
       </div>
@@ -992,7 +1076,6 @@ function renderQueueView(s) {
     return `<div class="empty-block">
       <div class="empty-title">${CHECK_CIRCLE}<span>暂无事项需要你</span></div>
       <div class="empty-sub">${esc(sub)}</div>
-      <button class="btn xs" data-tab="projects" style="margin-top:4px">查看项目总账 (${pc.total}) →</button>
     </div>`;
   }
 
@@ -1121,10 +1204,17 @@ function render() {
   const selStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
 
   const activeTotal = s && s.projectCounts ? s.projectCounts.total : 0;
-  const pageTitle = ui.tab === 'projects' ? '项目总账' : '待处理队列';
-  const pageSub = ui.tab === 'projects'
-    ? '管理全部活跃项目、随时一行入队与结项归档'
-    : '一次只处理队头 1 条，拿不准时用 Grill me 盘清再执行';
+  const inQueue = Boolean(s && s.activeCount > 0);
+  const pageTitle = inQueue ? '待处理队列' : '项目总账';
+  const pageSub = inQueue
+    ? '清完当前待处理后自动回到项目总账，拿不准点 Grill me 盘清再执行'
+    : '队列已清空 · 管理全部项目、随时一行入队与结项归档';
+
+  const statusPill = s
+    ? (inQueue
+      ? `<span class="mode-pill warn"><span class="dot amber"></span><span>待处理 <strong>${s.activeCount}</strong> 条</span></span>`
+      : `<span class="mode-pill"><span class="dot green"></span><span>活跃 <strong>${activeTotal}</strong></span></span>`)
+    : '';
 
   const banners = [
     ui.error ? `<div class="banner err"><span>${esc(ui.error)}</span></div>` : '',
@@ -1133,7 +1223,7 @@ function render() {
   ].filter(Boolean).join('');
 
   let body = `<div class="empty-block"><div class="empty-sub">正在读取项目队列…</div></div>`;
-  if (s) body = ui.tab === 'projects' ? renderProjectsView(s) : renderQueueView(s);
+  if (s) body = inQueue ? renderQueueView(s) : renderProjectsView(s);
 
   root.innerHTML = `
     <header class="page-head">
@@ -1142,16 +1232,7 @@ function render() {
         <p class="page-sub">${pageSub}</p>
       </div>
       <div class="head-right">
-        <nav class="seg" aria-label="视图切换">
-          <button class="seg-btn ${ui.tab === 'queue' ? 'active' : ''}" data-tab="queue">
-            <span>队列</span>
-            ${s && s.activeCount ? `<span class="seg-cnt warn">${s.activeCount}</span>` : ''}
-          </button>
-          <button class="seg-btn ${ui.tab === 'projects' ? 'active' : ''}" data-tab="projects">
-            <span>项目总账</span>
-            ${s ? `<span class="seg-cnt">${activeTotal}</span>` : ''}
-          </button>
-        </nav>
+        ${statusPill}
         <button class="btn icon-btn" data-act="refresh" title="立即同步 (R)" ${ui.busy ? 'disabled' : ''}>${REFRESH}</button>
       </div>
     </header>
@@ -1292,7 +1373,22 @@ document.addEventListener('click', (e) => {
     } else if (act === 'toggle-archived') {
       ui.showArchived = !ui.showArchived;
       render();
+    } else if (act === 'toggle-dd') {
+      ui.ddOpen = !ui.ddOpen;
+      render();
+    } else if (act === 'pick-proj') {
+      ui.quickProject = actBtn.dataset.proj || '';
+      ui.ddOpen = false;
+      render();
+      const inp = document.getElementById('quick-task');
+      if (inp) inp.focus();
     }
+    return;
+  }
+
+  if (ui.ddOpen && !e.target.closest('.dd-wrap')) {
+    ui.ddOpen = false;
+    render();
     return;
   }
 
@@ -1304,28 +1400,19 @@ document.addEventListener('click', (e) => {
     return;
   }
 
-  const tabBtn = e.target.closest('[data-tab]');
-  if (tabBtn) {
-    ui.tab = tabBtn.dataset.tab;
-    ui.page = 0;
-    ui.error = '';
-    void loadView(false).catch(err => { ui.error = String(err); render(); });
-    return;
-  }
-
   const filterBtn = e.target.closest('[data-filter]');
   if (filterBtn) {
     const next = filterBtn.dataset.filter;
     ui.filter = (ui.filter === next && next !== 'all') ? 'all' : next;
     ui.page = 0;
-    void loadView(false).catch(err => { ui.error = String(err); render(); });
+    void loadView().catch(err => { ui.error = String(err); render(); });
     return;
   }
 
   const pageBtn = e.target.closest('[data-page]');
   if (pageBtn) {
     ui.page = Number(pageBtn.dataset.page);
-    void loadView(false).catch(err => { ui.error = String(err); render(); });
+    void loadView().catch(err => { ui.error = String(err); render(); });
   }
 });
 
@@ -1334,7 +1421,7 @@ document.addEventListener('input', (e) => {
   if (t.id === 'proj-search') {
     ui.query = t.value;
     ui.page = 0;
-    void loadView(false);
+    void loadView();
   } else if (t.id === 'quick-task') {
     ui.quickTask = t.value;
     const btn = document.querySelector('[data-act="quick-add"]');
@@ -1349,17 +1436,12 @@ document.addEventListener('input', (e) => {
   }
 });
 
-document.addEventListener('change', (e) => {
-  if (e.target.id === 'quick-proj') {
-    ui.quickProject = e.target.value;
-  }
-});
-
 document.addEventListener('keydown', (e) => {
   const t = e.target;
   const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT');
 
   if (e.key === 'Escape') {
+    if (ui.ddOpen) { ui.ddOpen = false; render(); return; }
     if (ui.editingStage) { ui.editingStage = null; ui.stageDraft = ''; render(); return; }
     if (typing) t.blur();
     return;
@@ -1420,9 +1502,9 @@ window.orca.on('theme', () => { render(); });
 setInterval(() => {
   const el = document.activeElement;
   const isTyping = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
-  if (ui.view && !ui.editingStage && !isTyping) render();
+  if (ui.view && !ui.editingStage && !ui.ddOpen && !isTyping) render();
 }, 30000);
-void loadView(true).catch(err => { ui.error = String(err); render(); });
+void loadView().catch(err => { ui.error = String(err); render(); });
 </script>
 </body>
 </html>

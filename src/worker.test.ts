@@ -68,16 +68,21 @@ test('纯单卡强制流：移到队尾、超时恢复、新问题立即现身�
   assert.equal(build(now).snapshot.activeQueue.some(c => c.number === 24), true)
 })
 
-test('队列视图永远只返前两条（队头 + 下条预告），项目页按活跃与归档分开筛选', () => {
+test('无 tab 参数时有待处理强制进入队列，清空后自动返回项目总账', () => {
   const items = Array.from({ length: 50 }, (_, i) => ({ ...fixture.items[0], number: i + 1, createdAt: i + 1 }))
   const s = aggregate({ ...fixture, items }, localState(), Date.now(), () => false, '项目', true, DEFAULT_GROUPS, {}, 2, ['工作笔记']).snapshot
-  const qv = currentView(s, { tab: 'queue' })
-  assert.equal(qv.activeCount, 50)
-  assert.equal(qv.activeQueue.length, 2)
-  const pv = currentView(s, { tab: 'projects' })
-  assert.equal(pv.projectCounts.archived, 1)
-  assert.equal(pv.archivedProjects.map(p => p.name).join(','), '工作笔记')
-  assert.equal(pv.projects.some(p => p.name === '工作笔记'), false)
+  const autoQ = currentView(s)
+  assert.equal(autoQ.tab, 'queue')
+  assert.equal(autoQ.activeCount, 50)
+  assert.equal(autoQ.activeQueue.length, 2)
+
+  const emptyS = aggregate({ ...fixture, items: fixture.items.filter(i => i.status !== 'needs_you') }, localState(), Date.now(), () => false, '项目', true, DEFAULT_GROUPS, {}, 2, ['工作笔记']).snapshot
+  const autoP = currentView(emptyS)
+  assert.equal(autoP.tab, 'projects')
+  assert.equal(autoP.activeCount, 0)
+  assert.equal(autoP.projectCounts.archived, 1)
+  assert.equal(autoP.archivedProjects.map(p => p.name).join(','), '工作笔记')
+  assert.equal(autoP.projects.some(p => p.name === '工作笔记'), false)
   assert.equal(currentView(s, { tab: 'projects', query: 'psd-' }).projects.length, 1)
 })
 

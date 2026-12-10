@@ -8,7 +8,7 @@ import { assert, test } from 'orca/testing'
 
 const htmlPath = join(fileURLToPath(new URL('.', import.meta.url)), 'panel.html')
 
-test('Linear/Raycast HTML 面板复用 Orca 主题变量、2 页签结构且无外链', () => {
+test('Orca 原生单流 HTML 面板无页签、无系统原生 select 且无外链', () => {
   const html = readFileSync(htmlPath, 'utf8')
   assert.ok(html.startsWith('<!doctype html>'))
   assert.match(html, /--orca-background/)
@@ -17,9 +17,10 @@ test('Linear/Raycast HTML 面板复用 Orca 主题变量、2 页签结构且无�
   assert.match(html, /--orca-foreground/)
   assert.match(html, /html\.dark/)
   assert.match(html, /html\.light/)
-  assert.match(html, /data-tab="queue"/)
-  assert.match(html, /data-tab="projects"/)
-  assert.doesNotMatch(html, /data-tab="add"/)
+  assert.doesNotMatch(html, /data-tab=/)
+  assert.doesNotMatch(html, /<select\b/i)
+  assert.match(html, /data-act="toggle-dd"/)
+  assert.match(html, /data-act="pick-proj"/)
   assert.doesNotMatch(html, /queue\.snooze/)
   assert.doesNotMatch(html, /queue\.setViewMode/)
   assert.doesNotMatch(html, /https?:\/\//i)
@@ -27,9 +28,10 @@ test('Linear/Raycast HTML 面板复用 Orca 主题变量、2 页签结构且无�
   assert.doesNotMatch(html, /<link[^>]+href=/i)
 })
 
-test('HTML 面板接入卡内 Grill me、键盘快捷键、结项归档与 XSS 转义', () => {
+test('HTML 面板接入强制队列、卡内 Grill me、多行输入与结项归档', () => {
   const html = readFileSync(htmlPath, 'utf8')
   assert.match(html, /function esc\(/)
+  assert.match(html, /res\.activeCount > 0 \? 'queue' : 'projects'/)
   assert.match(html, /window\.orca\.plugin\.request\('queue\.getState'/)
   assert.match(html, /window\.orca\.plugin\.request\('queue\.grillItem'/)
   assert.match(html, /window\.orca\.plugin\.request\('queue\.cancelGrill'/)

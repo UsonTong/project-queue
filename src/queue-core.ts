@@ -298,7 +298,8 @@ function pageIndex(index: number | undefined, length: number) {
 }
 
 export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
-  const tab = (input.tab ?? s.initialTab) === 'projects' ? 'projects' : 'queue'
+  const autoTab: TabId = s.activeQueue.length > 0 ? 'queue' : 'projects'
+  const tab: TabId = input.tab === 'projects' || input.tab === 'queue' ? input.tab : autoTab
   const query = str(input.query).toLowerCase(), status = input.status
   const activeAll = s.projects.filter(p => !p.archived)
   const archivedAll = s.projects.filter(p => p.archived)
