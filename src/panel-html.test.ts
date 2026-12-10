@@ -8,7 +8,7 @@ import { assert, test } from 'orca/testing'
 
 const htmlPath = join(fileURLToPath(new URL('.', import.meta.url)), 'panel.html')
 
-test('Orca 原生单流 HTML 面板无页签、无系统原生 select 且无外链', () => {
+test('Orca 原生无框极简 HTML 面板无页签、无常驻派活栏且无外链', () => {
   const html = readFileSync(htmlPath, 'utf8')
   assert.ok(html.startsWith('<!doctype html>'))
   assert.match(html, /--orca-background/)
@@ -19,8 +19,10 @@ test('Orca 原生单流 HTML 面板无页签、无系统原生 select 且无外�
   assert.match(html, /html\.light/)
   assert.doesNotMatch(html, /data-tab=/)
   assert.doesNotMatch(html, /<select\b/i)
-  assert.match(html, /data-act="toggle-dd"/)
-  assert.match(html, /data-act="pick-proj"/)
+  assert.doesNotMatch(html, /quick-box/)
+  assert.doesNotMatch(html, /group-box/)
+  assert.match(html, /data-act="toggle-filter"/)
+  assert.match(html, /data-act="start-task"/)
   assert.doesNotMatch(html, /queue\.snooze/)
   assert.doesNotMatch(html, /queue\.setViewMode/)
   assert.doesNotMatch(html, /https?:\/\//i)
@@ -37,6 +39,7 @@ test('HTML 面板接入强制队列、卡内 Grill me、多行输入与结项归
   assert.match(html, /window\.orca\.plugin\.request\('queue\.cancelGrill'/)
   assert.match(html, /window\.orca\.plugin\.request\('queue\.setArchived'/)
   assert.match(html, /window\.orca\.plugin\.request\('queue\.setStage'/)
+  assert.match(html, /window\.orca\.plugin\.request\('queue\.addTask'/)
   assert.match(html, /window\.orca\.plugin\.request\('queue\.defer'/)
   assert.match(html, /isNotDone:\s*true/)
   assert.match(html, /拿不准？Grill me 帮我想清楚/)
