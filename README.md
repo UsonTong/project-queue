@@ -1,14 +1,27 @@
 # 项目待处理队列
 
-A right-sidebar panel (`src/panel.tsx`) and the plugin's own worker (`src/worker.ts`). The panel asks with `plugin.request`, the worker answers with `orca.panels.handle`, keeps the total in `orca.storage` and tells every open panel with `orca.panels.post`; `src/protocol.ts` types both sides. Orca transpiles both files when they load, so there is no build step: save and the panel or worker reloads (a worker reload drops its in-memory state, so keep what must last in storage). `orca plugin test .` runs `src/panel.test.tsx` and `src/worker.test.ts` in Node with `orca/testing`, and `orca plugin check .` renders the panel with the worker in each `src/panel.check.ts` scenario; `npx tsc -p .` type-checks against the typings `orca plugin types .` writes to `.orca/types/`. With the folder loaded, `orca plugin dev request . counter.add --data '{"by":1}'` calls the worker as the panel does.
+点 Orca 底栏的铃铛，或按 `Ctrl+Shift+Q`（macOS 用 `⌘⇧Q`），查看各项目等你回复的事。默认监听「项目」Bot。
 
-## Develop
+## 处理一条待办
 
-```sh
-orca plugin validate .
-orca plugin dev watch .    # loads this folder into Orca and prints its logs and reloads; Ctrl-C unloads it
+- **待处理**默认从最早的一条开始。点选项、输入一句话后回车，或点「发送」，回复就会发给项目负责人。负责人收到消息后，面板切到下一条。对仍在处理的同一问题，插件最多暂时隐藏 10 分钟；负责人提出新问题后，下次同步就会重新显示。
+- 「丢到队尾」保留原任务，把它放到所有待处理事项之后。「搁置 2 小时」与「明天再看」会暂时收起任务，后者在本地时间次日 09:00 到期。可以从「已暂时搁置」提前恢复。这些选择和视图模式会随 Orca 重启保留。
+- 点「切列表」可一次浏览多条。超过 20 条时可以翻页，底栏数字始终显示整个队列的待处理数量。
+- **全部项目**可以按名称、仓库或状态筛选，展开后可看负责人正在做什么、排队任务和最近完成的事项。
+- **+ 加任务**把要求发给所选项目的负责人。新仓库还没有负责人时，会请项目 Bot 安排专属对话。成功提示表示消息已送达，任务建立和后续推进由负责人执行。
+
+## 同步与权限
+
+插件使用 Orca 1.4.248 及以上版本。默认每 15 秒通过本机 Orca CLI 读取仓库、待办、对话和工作区，最多读取五页待办。负责人状态变化也会触发同步。部分数据读取失败时，面板提示原因并保留上次读到的数据。轮询只读，不会调用模型或弹出桌面通知。
+
+插件采用 `trusted-worker`。批准后，Node 进程以当前系统账户运行，可以读取已登记仓库里的 `AGENTS.md` 是否存在，并调用本机 Orca CLI。回复、打开对话和加任务由用户在面板触发。清单中的三项宿主权限分别为 `storage:own`（保存队列状态）、`settings:own`（读取插件设置）和 `agent:read`（接收负责人状态变化）。在 Orca 的插件设置中可更改 Bot 名称和刷新间隔（5 至 120 秒）。
+
+## 本地检查
+
+从插件目录运行以下命令。测试使用模拟数据与注入的命令执行器。五个面板场景为 `focus`、`list`、`empty`、`projects` 和 `add`。
+
+```powershell
+orca plugin validate . --json
+orca plugin test . --json
+orca plugin check . --json
 ```
-
-Orca names the publisher after where the plugin is installed from: the GitHub or GitLab owner of
-its repository, or `local` for a folder. See
-https://github.com/stablyai/orca/blob/main/docs/reference/plugin-authoring.md.

@@ -3,27 +3,85 @@
   "id": "project-queue",
   "name": "项目待处理队列",
   "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "description": "集中查看各项目等你回复的事，给项目负责人发决定和新任务。",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.248"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ],
   "contributes": {
     "panels": [
       {
         "id": "project-queue",
         "title": "项目待处理队列",
-        "icon": "blocks",
+        "icon": "bell",
         "entry": "src/panel.tsx",
         "ui": "components"
       }
+    ],
+    "commands": [
+      {
+        "id": "project-queue.open",
+        "title": "打开项目待处理队列",
+        "when": "global"
+      },
+      {
+        "id": "project-queue.refresh",
+        "title": "刷新项目待处理队列",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "project-queue.open",
+        "key": "Mod+Shift+Q",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "queue-status",
+        "text": "待处理…",
+        "icon": "bell",
+        "tone": "neutral",
+        "tooltip": "点击打开项目待处理队列 (Ctrl+Shift+Q)",
+        "command": "project-queue.open"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "botName",
+        "type": "string",
+        "default": "项目",
+        "title": "监听的 Bot 名称",
+        "description": "第一版默认只盯「项目」Bot；后续可改名扩展。"
+      },
+      {
+        "key": "refreshSeconds",
+        "type": "integer",
+        "default": 15,
+        "minimum": 5,
+        "maximum": 120,
+        "title": "自动刷新间隔（秒）",
+        "description": "后台静默同步间隔，不消耗 AI 额度。"
+      }
     ]
-  },
-  "capabilities": [
-    {
-      "kind": "storage:own"
-    }
-  ]
+  }
 }

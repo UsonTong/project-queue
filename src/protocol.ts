@@ -1,15 +1,71 @@
-// The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
-export {}
-
+export type ViewMode = 'focus' | 'list'
+export type TabId = 'queue' | 'projects' | 'add'
+export type Preset = '2h' | 'tomorrow'
+export type ProjectStatus = 'needs_you' | 'running' | 'paused' | 'idle' | 'dormant'
+export type QueueLocalState = {
+  tailOrder: Record<string, number>
+  snoozedUntil: Record<string, number>
+  pendingHandled: Record<string, { eventId: string; at: number; summary: string }>
+  viewMode: ViewMode
+}
+export type Reply = { label: string; detail: string; recommended: boolean }
+export type ItemSummary = { number: number; title: string; at: number }
+export type QueueCard = ItemSummary & {
+  eventId: string
+  projectName: string
+  chatId: string | null
+  question: string
+  summary: string
+  replies: Reply[]
+  decisionCount: number
+  kind: 'review' | 'decide'
+  kindLabel: string
+  snoozedUntil: number
+}
+export type Project = {
+  name: string
+  status: ProjectStatus
+  primaryChatId: string | null
+  activeNeedsYouCount: number
+  repos: { name: string; hasAgentsMd: boolean }[]
+  runningItems: ItemSummary[]
+  plannedItems: ItemSummary[]
+  recentClosed: ItemSummary[]
+  activeWorkers: { title: string; agent: string; workspace: string }[]
+}
+export type Snapshot = {
+  botName: string
+  viewMode: ViewMode
+  activeQueue: QueueCard[]
+  snoozedQueue: QueueCard[]
+  projects: Project[]
+  warnings: string[]
+  homeChatId: string | null
+  initialTab: TabId
+  revision: number
+}
+export type Respond = {
+  itemNumber: number; eventId: string; chatId: string | null; projectName: string
+  itemTitle: string; responseText: string; isApproveComplete?: boolean
+}
+export type AddTask = { projectName: string; repoName?: string; chatId?: string | null; taskText: string }
+export type QueueUpdate = { revision: number; activeCount: number; snoozedCount: number }
+export type ViewRequest = { tab?: TabId; page?: number; snoozedPage?: number; query?: string; status?: string }
+export type QueueView = Snapshot & QueueUpdate & { tab: TabId; page: number; snoozedPage: number; projectCount: number }
+type Change<T> = { input: T; output: QueueUpdate }
 declare module 'orca' {
   interface PluginRequests {
-    /** The total the worker keeps in storage. */
-    'counter.get': { output: { total: number } }
-    /** Adds `by` to the stored total and answers the new total. */
-    'counter.add': { input: { by: number }; output: { total: number } }
+    'queue.getState': { input: ViewRequest | undefined; output: QueueView }
+    'queue.refresh': { output: QueueUpdate }
+    'queue.setViewMode': Change<{ viewMode: ViewMode }>
+    'queue.defer': Change<{ itemNumber: number }>
+    'queue.snooze': Change<{ itemNumber: number; preset: Preset }>
+    'queue.unsnooze': Change<{ itemNumber: number }>
+    'queue.respond': Change<Respond>
+    'queue.openChat': { input: { chatId: string }; output: { message: string } }
+    'queue.addTask': { input: AddTask; output: { message: string } }
   }
   interface PluginPanelEvents {
-    /** Posted to every open panel after the total changes. */
-    'counter.changed': { total: number }
+    'queue.updated': QueueUpdate
   }
 }
