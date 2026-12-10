@@ -39,16 +39,14 @@ export const fixture: Fixture = {
   ]
 }
 
-function scenario(viewMode = 'focus', initialTab = 'queue', empty = false) {
-  const items = empty ? fixture.items.filter(i => i.status !== 'needs_you' || i.number === 24) : fixture.items
+function scenario(initialTab = 'queue', empty = false) {
+  const items = empty ? fixture.items.filter(i => i.status !== 'needs_you') : fixture.items
   return { storage: { __mockSnapshot: { ...fixture, items }, __initialTab: initialTab,
-    queueState: { viewMode, snoozedUntil: { '24': now + 7200000 }, tailOrder: {}, pendingHandled: {} } } }
+    queueState: { tailOrder: {}, pendingHandled: {}, grilling: {} } } }
 }
 
 export const scenarios = {
-  focus: scenario(),
-  list: scenario('list'),
-  empty: scenario('focus', 'queue', true),
-  projects: scenario('focus', 'projects'),
-  add: scenario('focus', 'add')
+  focus: scenario('queue', false),
+  empty: scenario('queue', true),
+  projects: scenario('projects', false)
 }

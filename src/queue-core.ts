@@ -1,4 +1,4 @@
-import type { ItemSummary, Preset, Project, QueueCard, QueueLocalState, Reply, QueueView, ViewRequest, Snapshot } from './protocol'
+import type { CardKind, ItemSummary, Project, QueueCard, QueueLocalState, Reply, QueueView, ViewRequest, Snapshot } from './protocol'
 
 export type Row = Record<string, unknown>
 export type Sources = { repos: Row[]; items: Row[]; chats: Row[]; worktrees: Row[] }
@@ -9,7 +9,7 @@ export const rows = (value: unknown): Row[] => Array.isArray(value) ? value.map(
 export const str = (value: unknown): string => typeof value === 'string' ? value.trim() : ''
 const time = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : 0
 const activity = (r: Row) => Math.max(time(r.updatedAt), time(r.lastActivityAt), time(r.closedAt))
-const short = (s: string, n: number) => [...s].length <= n ? s : [...s].slice(0, n - 1).join('').trimEnd() + '…'
+export const short = (s: string, n: number) => [...s].length <= n ? s : [...s].slice(0, n - 1).join('').trimEnd() + '…'
 const plain = (s: string) => s.replace(/^\s*(?:#{1,6}\s+|>\s*)+/gm, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
   .replace(/(?:\*\*|__|~~|\x60+)/g, '').trim()
 const brief = (s: string) => short(plain(s).replace(/^\s*[-*+]\s+/gm, '').replace(/\s+/g, ' '), 120)
@@ -21,7 +21,7 @@ export function parseQuestion(value: unknown, title: string, description = '') {
   let questionLine = -1
   lines.forEach((line, i) => { if (!line.startsWith('- ') && /[?？]$/.test(line)) questionLine = i })
   const first = decisions[0]
-  const question = first ? plain(str(first.question)) : lines[questionLine] || short(lines[0] || title, 120)
+  const rawQuestion = first ? plain(str(first.question)) : lines[questionLine] || short(lines[0] || title, 120)
   let options: unknown[] = []
   if (first) options = Array.isArray(first.replies) ? first.replies : []
   else if (Array.isArray(q.options)) options = q.options
@@ -38,48 +38,59 @@ export function parseQuestion(value: unknown, title: string, description = '') {
     const label = text.replace(/\s*[(（](?:推荐|recommended)[)）]\s*$/i, '').trim()
     return label ? [{ label, detail: plain(str(data.detail)), recommended: data.recommended === true || label !== text }] : []
   })
-  const review = /满意|验收|试用|做好|标为完成|已上线|已修复|已更新|预览/.test(
-    [title, question, ...replies.map(r => r.label + r.detail)].join(' '))
-  if (!replies.length) replies.push({ label: review ? '满意，标为完成' : '按推荐方案继续', recommended: true, detail: '' })
+  const probe = [title, rawQuestion].join(' ')
+  const grillConfirm = /【盘清确认】|盘清确认|最终方案确认/.test(probe)
+  const grillStep = !grillConfirm && /【盘一盘】|Grill\s*me|盘一盘/i.test(probe)
+  const review = !grillConfirm && !grillStep && /满意|验收|试用|做好|标为完成|已上线|已修复|已更新|预览/.test(
+    [title, rawQuestion, ...replies.map(r => r.label + r.detail)].join(' '))
+  const kind: CardKind = grillConfirm ? 'grill_confirm' : grillStep ? 'grill' : review ? 'review' : 'decide'
+  const kindLabel = kind === 'grill_confirm' ? '盘清确认' : kind === 'grill' ? 'Grill me 盘点中' : kind === 'review' ? '等你验收' : '等你决策'
+  const question = rawQuestion.replace(/^(?:【(?:盘一盘|盘清确认)】\s*)+/, '').trim() || rawQuestion
+  if (!replies.length) {
+    replies.push({
+      label: kind === 'grill_confirm' ? '确认，立刻开始执行' : kind === 'review' ? '满意，标为完成' : '按推荐方案继续',
+      recommended: true,
+      detail: ''
+    })
+  }
   const context = str(q.gist) || lines.slice(0, Math.max(0, questionLine)).join(' ') || description
-  return { question, replies, decisionCount: Math.max(1, decisions.length), summary: brief(context),
-    kind: review ? 'review' as const : 'decide' as const, kindLabel: review ? '新功能做好，等你点满意' : '等你选方案' }
+  return { question, replies, decisionCount: Math.max(1, decisions.length), summary: brief(context), kind, kindLabel }
 }
 
 export function localState(value?: unknown): QueueLocalState {
   const data = object(value)
   const numbers = (map: unknown) => Object.fromEntries(Object.entries(object(map)).filter(([id, v]) => /^\d+$/.test(id) && time(v) > 0)) as Record<string, number>
   const pendingHandled: QueueLocalState['pendingHandled'] = {}
-  for (const [id, value] of Object.entries(object(data.pendingHandled))) {
-    const p = object(value)
+  for (const [id, v] of Object.entries(object(data.pendingHandled))) {
+    const p = object(v)
     if (/^\d+$/.test(id) && time(p.at) > 0 && typeof p.eventId === 'string')
       pendingHandled[id] = { eventId: p.eventId, at: time(p.at), summary: brief(str(p.summary)) }
   }
-  return { viewMode: data.viewMode === 'list' ? 'list' : 'focus', tailOrder: numbers(data.tailOrder),
-    snoozedUntil: numbers(data.snoozedUntil), pendingHandled }
+  const grilling: QueueLocalState['grilling'] = {}
+  for (const [id, v] of Object.entries(object(data.grilling))) {
+    const g = object(v)
+    if (/^\d+$/.test(id) && time(g.at) > 0 && typeof g.eventId === 'string')
+      grilling[id] = { eventId: g.eventId, at: time(g.at), note: brief(str(g.note)) }
+  }
+  return { tailOrder: numbers(data.tailOrder), pendingHandled, grilling }
 }
 
 export function deferItem(state: QueueLocalState, number: number, now: number) {
   state.tailOrder[number] = Math.max(now, 1 + Math.max(0, ...Object.values(state.tailOrder)))
 }
-export function until(preset: Preset, now: number) {
-  if (preset === '2h') return now + 7200000
-  const day = new Date(now)
-  day.setDate(day.getDate() + 1)
-  day.setHours(9, 0, 0, 0)
-  return day.getTime()
-}
 
 export type ProjectGroup = { name: string; members: string[]; terms: string[] }
-export type ProjectConfig = { groups: ProjectGroup[]; stages: Record<string, string>; warning?: string }
+export type ProjectConfig = { groups: ProjectGroup[]; stages: Record<string, string>; archived: string[]; warning?: string }
 export const DEFAULT_GROUPS: ProjectGroup[] = [
   { name: '小灵 ERP（erp-ai-assistant）', members: ['erp-ai-assistant'], terms: ['erp-ai-assistant', '小灵erp', '小灵 erp', 'aierp', 'ai-native erp'] },
   { name: '慧印万佳在线设计平台', members: ['huiyinwanjia', 'huiyinwanjia-design', 'psd-signage-preview'], terms: ['huiyinwanjia', '慧印万佳', 'psd-signage-preview'] }
 ]
+
 export function parseProjectGroups(raw: unknown): { groups: ProjectGroup[]; warning?: string } {
   const parsed = parseProjectConfig(raw)
   return { groups: parsed.groups, warning: parsed.warning }
 }
+
 export function parseProjectConfig(raw: unknown): ProjectConfig {
   const root = object(raw)
   const list = Array.isArray(raw) ? raw : root.groups
@@ -89,8 +100,11 @@ export function parseProjectConfig(raw: unknown): ProjectConfig {
     const key = str(k), val = str(v)
     if (key && val) stages[key] = short(val.replace(/\s+/g, ' '), 120)
   }
+  const archived = Array.isArray(root.archived)
+    ? [...new Set(root.archived.map(v => str(v)).filter(Boolean))]
+    : []
   if (!Array.isArray(list)) {
-    return { groups: DEFAULT_GROUPS, stages, warning: 'project-groups.json 缺少 groups 数组，已暂用默认归组' }
+    return { groups: DEFAULT_GROUPS, stages, archived, warning: 'project-groups.json 缺少 groups 数组，已暂用默认归组' }
   }
   const parsed: ProjectGroup[] = []
   for (const entry of list) {
@@ -102,20 +116,23 @@ export function parseProjectConfig(raw: unknown): ProjectConfig {
     const terms = [...new Set([name.toLowerCase(), ...members, ...extra])]
     parsed.push({ name, members: [...new Set(members)], terms })
   }
-  return { groups: parsed, stages }
+  return { groups: parsed, stages, archived }
 }
+
 function newProject(name: string): Project {
   return {
     name, repos: [], primaryChatId: null, status: 'dormant', activeNeedsYouCount: 0,
     activeWorkers: [], runningItems: [], plannedItems: [], recentClosed: [],
-    stage: '', lastActiveAt: 0, staleDays: -1, isStale: false
+    stage: '', lastActiveAt: 0, staleDays: -1, isStale: false, archived: false
   }
 }
+
 const needsYou = (r: Row) => r.status === 'needs_you' || r.status === 'needs-you'
+
 export function aggregate(
   data: Sources, previous: QueueLocalState, now: number, pathExists: (path: string) => boolean,
   botName = '项目', itemsComplete = true, projectGroups: ProjectGroup[] = DEFAULT_GROUPS,
-  stages: Record<string, string> = {}, staleThresholdDays = 2
+  stages: Record<string, string> = {}, staleThresholdDays = 2, archived: string[] = []
 ) {
   const state = localState(previous)
   const projects = new Map<string, Project>()
@@ -158,7 +175,8 @@ export function aggregate(
       const a = object(agent.activity)
       if (agent.state === 'working' || a.status === 'working') p.activeWorkers.push({
         title: str(agent.taskTitle) || str(a.title) || '正在处理项目任务', agent: str(agent.agentType) || '负责人',
-        workspace: str(tree.displayName) || str(tree.branch) })
+        workspace: str(tree.displayName) || str(tree.branch)
+      })
     }
   }
   const homeChatId = str(data.chats.find(c => c.home && !c.closed)?.id) || null
@@ -169,7 +187,8 @@ export function aggregate(
     const p = match(chat.title)
     if (p) { chats.set(id, p); p.primaryChatId ??= id; p.lastActiveAt = Math.max(p.lastActiveAt, activity(chat)) }
   }
-  const activeQueue: QueueCard[] = [], snoozedQueue: QueueCard[] = []
+
+  const activeQueue: QueueCard[] = []
   const live = new Set<string>(), waiting = new Set<Project>(), hasNeeds = new Set<Project>()
   for (const item of data.items) {
     const chat = object(item.chat)
@@ -194,30 +213,49 @@ export function aggregate(
     live.add(String(number))
     hasNeeds.add(p)
     const eventId = str(item.lastEventId)
+
     const pending = state.pendingHandled[number]
     if (pending && pending.eventId === eventId && now - pending.at < 600000) continue
     delete state.pendingHandled[number]
-    const until = state.snoozedUntil[number] || 0
-    if (until <= now) delete state.snoozedUntil[number]
-    const card: QueueCard = { number, title, eventId, projectName: p.name,
+
+    const grill = state.grilling[number]
+    if (grill) {
+      if (grill.eventId !== eventId) {
+        // Fresh Grill question arrived: clear waiting state and return card straight to head of queue!
+        delete state.grilling[number]
+        delete state.tailOrder[number]
+      } else if (now - grill.at >= 300000) {
+        delete state.grilling[number]
+      }
+    }
+    const grillState = state.grilling[number]
+    const card: QueueCard = {
+      number, title, eventId, projectName: p.name,
       chatId: knownChats.has(str(chat.id)) ? str(chat.id) : p.primaryChatId,
       at: time(object(item.question).at) || time(item.createdAt) || info.at,
-      snoozedUntil: state.snoozedUntil[number] || 0, ...parseQuestion(item.question, title, str(item.description)) }
-    if (card.snoozedUntil) snoozedQueue.push(card)
-    else { activeQueue.push(card); p.activeNeedsYouCount++ }
+      grillWaiting: Boolean(grillState),
+      grillNote: grillState?.note || '',
+      ...parseQuestion(item.question, title, str(item.description))
+    }
+    activeQueue.push(card)
+    p.activeNeedsYouCount++
   }
-  // A failed page cannot establish that an absent item was closed.
-  if (itemsComplete) for (const map of [state.pendingHandled, state.tailOrder, state.snoozedUntil]) {
+
+  if (itemsComplete) for (const map of [state.pendingHandled, state.tailOrder, state.grilling]) {
     for (const id of Object.keys(map)) if (!live.has(id)) delete map[id]
   }
+
+  const isLiveGrill = (c: QueueCard) => !c.grillWaiting && (c.kind === 'grill' || c.kind === 'grill_confirm')
   activeQueue.sort((a, b) => {
     const x = state.tailOrder[a.number] || 0, y = state.tailOrder[b.number] || 0
-    return Number(!!x) - Number(!!y) || x - y || a.at - b.at || a.number - b.number
+    return Number(!!x) - Number(!!y) || x - y || Number(!isLiveGrill(a)) - Number(!isLiveGrill(b)) || a.at - b.at || a.number - b.number
   })
-  snoozedQueue.sort((a, b) => a.snoozedUntil - b.snoozedUntil || a.number - b.number)
+
   const threshold = Math.max(1, Math.min(30, Math.floor(staleThresholdDays) || 2))
   const stageLookup = new Map<string, string>()
   for (const [k, v] of Object.entries(stages)) stageLookup.set(k.toLowerCase(), v)
+  const archivedLookup = new Set(archived.map(s => s.toLowerCase()))
+
   for (const p of projects.values()) {
     p.status = hasNeeds.has(p) ? 'needs_you' : p.activeWorkers.length || p.runningItems.length ? 'running'
       : waiting.has(p) || p.plannedItems.length ? 'paused' : p.recentClosed.length ? 'idle' : 'dormant'
@@ -227,8 +265,13 @@ export function aggregate(
     p.recentClosed = p.recentClosed.slice(0, 5)
     p.stage = stageLookup.get(p.name.toLowerCase()) ||
       p.repos.map(r => stageLookup.get(r.name.toLowerCase())).find(Boolean) || ''
+    p.archived = archivedLookup.has(p.name.toLowerCase()) ||
+      p.repos.some(r => archivedLookup.has(r.name.toLowerCase()))
     const inactive = p.status === 'idle' || p.status === 'dormant'
-    if (p.lastActiveAt > 0) {
+    if (p.archived) {
+      p.staleDays = p.lastActiveAt > 0 ? Math.max(0, Math.floor((now - p.lastActiveAt) / 86400000)) : -1
+      p.isStale = false
+    } else if (p.lastActiveAt > 0) {
       p.staleDays = Math.max(0, Math.floor((now - p.lastActiveAt) / 86400000))
       p.isStale = inactive && now - p.lastActiveAt >= threshold * 86400000
     } else {
@@ -237,47 +280,63 @@ export function aggregate(
     }
   }
   const rank = ['needs_you', 'running', 'paused', 'idle', 'dormant']
-  const snapshot: Snapshot = { botName, viewMode: state.viewMode, activeQueue, snoozedQueue, homeChatId,
+  const snapshot: Snapshot = {
+    botName, activeQueue, homeChatId,
     projects: [...projects.values()].sort((a, b) => rank.indexOf(a.status) - rank.indexOf(b.status) || Number(b.isStale) - Number(a.isStale) || a.name.localeCompare(b.name)),
-    warnings: [], initialTab: 'queue', revision: 0, staleThresholdDays: threshold }
+    warnings: [], initialTab: 'queue', revision: 0, staleThresholdDays: threshold
+  }
   return { state, snapshot }
 }
 
 export const PAGE_SIZE = 20
 export function counts(s: Snapshot) {
-  return { revision: s.revision, activeCount: s.activeQueue.length, snoozedCount: s.snoozedQueue.length }
+  return { revision: s.revision, activeCount: s.activeQueue.length }
 }
 function pageIndex(index: number | undefined, length: number) {
   const last = Math.max(0, Math.ceil(length / PAGE_SIZE) - 1)
   return Number.isSafeInteger(index) ? Math.min(last, Math.max(0, index!)) : 0
 }
+
 export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
-  const tab = input.tab ?? s.initialTab
+  const tab = (input.tab ?? s.initialTab) === 'projects' ? 'projects' : 'queue'
   const query = str(input.query).toLowerCase(), status = input.status
-  const projects = tab === 'queue' ? [] : s.projects.filter(p => {
-    if (tab === 'add') return p.repos.length > 0
-    const matches = !query || [p.name, ...p.repos.map(r => r.name)].some(name => name.toLowerCase().includes(query))
-    if (!matches || !status || status === 'all') return matches
+  const activeAll = s.projects.filter(p => !p.archived)
+  const archivedAll = s.projects.filter(p => p.archived)
+
+  const matchQuery = (p: Project) =>
+    !query || [p.name, p.stage, ...p.repos.map(r => r.name)].some(name => name.toLowerCase().includes(query))
+
+  const filteredActive = tab === 'queue' ? [] : activeAll.filter(p => {
+    if (!matchQuery(p)) return false
+    if (!status || status === 'all') return true
     if (status === 'planned') return p.plannedItems.length > 0
     if (status === 'stale') return p.isStale
     if (status === 'idle') return p.status === 'idle' || p.status === 'dormant'
     return p.status === status
   })
-  const list = s.viewMode === 'list'
-  const page = tab === 'queue' && !list ? 0 : pageIndex(input.page, tab === 'queue' ? s.activeQueue.length : projects.length)
-  const snoozedPage = pageIndex(input.snoozedPage, s.snoozedQueue.length)
-  const slice = <T>(items: T[], i: number) => items.slice(i * PAGE_SIZE, (i + 1) * PAGE_SIZE)
-  const visibleProjects = slice(projects, page)
+  const filteredArchived = tab === 'queue' ? [] : archivedAll.filter(matchQuery)
+  const page = tab === 'queue' ? 0 : pageIndex(input.page, filteredActive.length)
+  const visibleProjects = filteredActive.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)
+
   const projectCounts = {
-    total: s.projects.length,
-    needsYou: s.projects.filter(p => p.status === 'needs_you').length,
-    running: s.projects.filter(p => p.status === 'running').length,
-    planned: s.projects.filter(p => p.plannedItems.length > 0).length,
-    stale: s.projects.filter(p => p.isStale).length,
-    idle: s.projects.filter(p => p.status === 'idle' || p.status === 'dormant').length
+    total: activeAll.length,
+    needsYou: activeAll.filter(p => p.status === 'needs_you').length,
+    running: activeAll.filter(p => p.status === 'running').length,
+    planned: activeAll.filter(p => p.plannedItems.length > 0).length,
+    stale: activeAll.filter(p => p.isStale).length,
+    idle: activeAll.filter(p => p.status === 'idle' || p.status === 'dormant').length,
+    archived: archivedAll.length
   }
-  return { ...s, ...counts(s), tab, page, snoozedPage, projectCount: projects.length, projectCounts,
-    activeQueue: tab !== 'queue' ? [] : list ? slice(s.activeQueue, page) : s.activeQueue.slice(0, 2),
-    snoozedQueue: tab !== 'queue' ? [] : slice(s.snoozedQueue, snoozedPage),
-    projects: tab === 'add' ? visibleProjects.map(p => ({ ...newProject(p.name), primaryChatId: p.primaryChatId, repos: p.repos.slice(0, 1) })) : visibleProjects }
+
+  return {
+    ...s,
+    ...counts(s),
+    tab,
+    page,
+    projectCount: filteredActive.length,
+    projectCounts,
+    activeQueue: tab === 'queue' ? s.activeQueue.slice(0, 2) : [],
+    projects: visibleProjects,
+    archivedProjects: filteredArchived
+  }
 }
