@@ -232,7 +232,14 @@ export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
   const snoozedPage = pageIndex(input.snoozedPage, s.snoozedQueue.length)
   const slice = <T>(items: T[], i: number) => items.slice(i * PAGE_SIZE, (i + 1) * PAGE_SIZE)
   const visibleProjects = slice(projects, page)
-  return { ...s, ...counts(s), tab, page, snoozedPage, projectCount: projects.length,
+  const projectCounts = {
+    total: s.projects.length,
+    needsYou: s.projects.filter(p => p.status === 'needs_you').length,
+    running: s.projects.filter(p => p.status === 'running').length,
+    planned: s.projects.filter(p => p.plannedItems.length > 0).length,
+    idle: s.projects.filter(p => p.status === 'idle' || p.status === 'dormant').length
+  }
+  return { ...s, ...counts(s), tab, page, snoozedPage, projectCount: projects.length, projectCounts,
     activeQueue: tab !== 'queue' ? [] : list ? slice(s.activeQueue, page) : s.activeQueue.slice(0, 2),
     snoozedQueue: tab !== 'queue' ? [] : slice(s.snoozedQueue, snoozedPage),
     projects: tab === 'add' ? visibleProjects.map(p => ({ ...newProject(p.name), primaryChatId: p.primaryChatId, repos: p.repos.slice(0, 1) })) : visibleProjects }

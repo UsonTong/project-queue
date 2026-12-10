@@ -51,7 +51,10 @@ export type Respond = {
 export type AddTask = { projectName: string; repoName?: string; chatId?: string | null; taskText: string }
 export type QueueUpdate = { revision: number; activeCount: number; snoozedCount: number }
 export type ViewRequest = { tab?: TabId; page?: number; snoozedPage?: number; query?: string; status?: string }
-export type QueueView = Snapshot & QueueUpdate & { tab: TabId; page: number; snoozedPage: number; projectCount: number }
+export type ProjectCounts = { total: number; needsYou: number; running: number; planned: number; idle: number }
+export type QueueView = Snapshot & QueueUpdate & {
+  tab: TabId; page: number; snoozedPage: number; projectCount: number; projectCounts: ProjectCounts
+}
 type Change<T> = { input: T; output: QueueUpdate }
 declare module 'orca' {
   interface PluginRequests {
