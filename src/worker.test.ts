@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os'
 // @ts-ignore Node built-in
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { aggregate, currentView, DEFAULT_GROUPS, deferItem, emptySources, localState, parseProjectGroups, parseQuestion, until } from './queue-core'
+import { aggregate, currentView, DEFAULT_GROUPS, deferItem, emptySources, localState, parseProjectConfig, parseProjectGroups, parseQuestion, until } from './queue-core'
 import type { Row } from './queue-core'
-import { createWorker, loadProjectGroups, resolveOrcaCli } from './worker'
-import scenarios, { fixture } from './panel.check.ts'
+import { createWorker, loadProjectConfig, loadProjectGroups, resolveOrcaCli, saveProjectStage } from './worker'
+import { fixture, scenarios } from './test-fixture'
 
 test('提取首个有效问题、推荐理由、简短背景和纯文本的最后一个问题', () => {
   const q = parseQuestion({ gist: '**' + '背景'.repeat(100) + '**', decisions: [
@@ -269,7 +269,7 @@ test('外置 project-groups.json 支持动态合组、空组拆开、损坏降�
       ] }
       return emptySources()
     }
-    const w = await mountWorker(createWorker(run, Date.now, () => ({ groups: dynamicGroups })))
+    const w = await mountWorker(createWorker(run, Date.now, () => ({ groups: dynamicGroups, stages: {} })))
     try {
       assert.equal((await w.request('queue.getState', { tab: 'projects' })).projectCount, 2)
       dynamicGroups = custom.groups
@@ -278,6 +278,120 @@ test('外置 project-groups.json 支持动态合组、空组拆开、损坏降�
       assert.equal(merged.projectCount, 1)
       assert.equal(merged.projects[0].name, '新双仓项目')
       assert.deepEqual(merged.projects[0].repos.map(r => r.name), ['repo-a', 'repo-b'])
+    } finally { await w.deactivate() }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('盘一盘(Grill)、失联复盘、大阶段备忘持久化与防假完成按钮', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pq-v02-'))
+  try {
+    const botDir = join(root, 'bot-3')
+    mkdirSync(botDir, { recursive: true })
+    writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'b3', name: '项目' }), 'utf8')
+    writeFileSync(join(botDir, 'project-groups.json'), JSON.stringify({
+      groups: DEFAULT_GROUPS,
+      stages: { '小灵 ERP（erp-ai-assistant）': '正在补齐报价单导出' }
+    }), 'utf8')
+
+    const now = Date.now()
+    const threeDaysAgo = now - 3 * 86400000
+    const oneHourAgo = now - 3600000
+    const staleSample = {
+      repos: [
+        { id: 'r1', kind: 'git', path: '/sample/alpha', displayName: 'alpha' },
+        { id: 'r2', kind: 'git', path: '/sample/beta', displayName: 'beta' },
+        { id: 'r3', kind: 'git', path: '/sample/gamma', displayName: 'gamma' }
+      ],
+      chats: [
+        { id: 'home', title: '项目', home: true },
+        { id: 'c-alpha', title: 'alpha 项目负责人' }
+      ],
+      worktrees: [],
+      items: [
+        { number: 10, title: '[alpha] 旧任务完成', status: 'done', closedAt: threeDaysAgo, chat: { id: 'c-alpha' } },
+        { number: 11, title: '[beta] 刚完成', status: 'done', closedAt: oneHourAgo },
+        { number: 12, title: '[alpha] 验收确认', status: 'needs_you', createdAt: oneHourAgo, lastEventId: 'e12',
+          chat: { id: 'c-alpha' }, question: '已修复完成，满意吗？\n- 满意，标为完成\n- 还要改' }
+      ]
+    }
+
+    // 1. 久未跟进判定与筛选（gamma 从未开工 -> isStale，beta 1小时前刚完成 -> 非 stale，alpha 有 needs_you -> 非 stale）
+    const agg = aggregate(staleSample, localState(), now, () => false, '项目', true, [], { alpha: '准备验收阶段' }, 2)
+    const alpha = agg.snapshot.projects.find(p => p.name === 'alpha')!
+    const beta = agg.snapshot.projects.find(p => p.name === 'beta')!
+    const gamma = agg.snapshot.projects.find(p => p.name === 'gamma')!
+    assert.equal(alpha.stage, '准备验收阶段')
+    assert.equal(alpha.isStale, false)
+    assert.equal(beta.isStale, false)
+    assert.equal(gamma.isStale, true)
+    assert.equal(gamma.staleDays, -1)
+
+    // 如果 alpha 没有 needs_you 且上次活动是 3 天前，则按 2 天阈值标为 stale
+    const staleOnly = aggregate({ ...staleSample, items: staleSample.items.slice(0, 2) }, localState(), now, () => false, '项目', true, [], {}, 2)
+    const staleView = currentView(staleOnly.snapshot, { tab: 'projects', status: 'stale' })
+    assert.equal(staleView.projectCounts.stale, 2)
+    assert.deepEqual(staleView.projects.map(p => p.name).sort(), ['alpha', 'gamma'])
+    assert.equal(staleOnly.snapshot.projects.find(p => p.name === 'alpha')!.staleDays, 3)
+
+    // 2. stages 读写与清空持久化
+    const loaded0 = loadProjectConfig('项目', root)
+    assert.equal(loaded0.stages['小灵 ERP（erp-ai-assistant）'], '正在补齐报价单导出')
+    saveProjectStage('项目', 'alpha', '首版上线收尾中', root)
+    assert.equal(loadProjectConfig('项目', root).stages.alpha, '首版上线收尾中')
+    saveProjectStage('项目', 'alpha', '   ', root)
+    assert.equal(loadProjectConfig('项目', root).stages.alpha, undefined)
+
+    // 3. worker 请求：queue.grill、queue.reviewStatus、queue.setStage、isNotDone、staleDays 动态设置
+    const calls: string[][] = []
+    const run = async (args: string[]): Promise<Row> => {
+      calls.push(args)
+      if (args[0] === 'repo') return { repos: staleSample.repos }
+      if (args[0] === 'worktree') return { worktrees: [] }
+      if (args[1] === 'chats' && args[2] !== 'open') return { chats: staleSample.chats }
+      if (args[1] === 'item') return { items: staleSample.items }
+      return {}
+    }
+    const w = await mountWorker(createWorker(
+      run,
+      () => now,
+      bot => loadProjectConfig(bot, root),
+      (bot, name, stage) => saveProjectStage(bot, name, stage, root)
+    ))
+    try {
+      // Grill：已有负责人走子对话，新项目走主对话
+      const g1 = await w.request('queue.grill', { projectName: 'alpha' })
+      assert.match(g1.message, /alpha/)
+      assert.equal(calls.at(-1)![2], 'orca_session_id:c-alpha')
+      assert.match(calls.at(-1)![3], /盘一盘需求 Grill[\s\S]*grill-me/)
+
+      const g2 = await w.request('queue.grill', { projectName: 'gamma' })
+      assert.match(g2.message, /gamma/)
+      assert.equal(calls.at(-1)![2], 'orca_session_id:home')
+      assert.match(calls.at(-1)![3], /专属负责人/)
+
+      // 复盘现状
+      const r1 = await w.request('queue.reviewStatus', { projectName: 'alpha' })
+      assert.match(r1.message, /复盘/)
+      assert.equal(calls.at(-1)![2], 'orca_session_id:c-alpha')
+      assert.match(calls.at(-1)![3], /复盘现状·拉回掌控[\s\S]*半成品/)
+
+      // setStage 实时更新快照并落盘
+      await w.request('queue.setStage', { projectName: 'alpha', stage: '灰度发布中' })
+      const projView = await w.request('queue.getState', { tab: 'projects' })
+      assert.equal(projView.projects.find(p => p.name === 'alpha')!.stage, '灰度发布中')
+      assert.equal(loadProjectConfig('项目', root).stages.alpha, '灰度发布中')
+
+      // 防假完成按钮：isNotDone=true 明确要求保持开启不关闭
+      const card = (await w.request('queue.getState')).activeQueue[0]
+      await w.request('queue.respond', {
+        itemNumber: card.number, eventId: card.eventId, projectName: card.projectName,
+        itemTitle: card.title, chatId: card.chatId, responseText: '其实没做完', isNotDone: true
+      })
+      assert.match(calls.at(-1)![3], /保持待办开启、不要关闭/)
+
+      // parseProjectConfig 裁剪超长 stage
+      const parsed = parseProjectConfig({ groups: [], stages: { a: 'x'.repeat(200) } })
+      assert.equal(parsed.stages.a.length, 120)
     } finally { await w.deactivate() }
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

@@ -71,13 +71,27 @@ export function until(preset: Preset, now: number) {
 }
 
 export type ProjectGroup = { name: string; members: string[]; terms: string[] }
+export type ProjectConfig = { groups: ProjectGroup[]; stages: Record<string, string>; warning?: string }
 export const DEFAULT_GROUPS: ProjectGroup[] = [
   { name: '小灵 ERP（erp-ai-assistant）', members: ['erp-ai-assistant'], terms: ['erp-ai-assistant', '小灵erp', '小灵 erp', 'aierp', 'ai-native erp'] },
   { name: '慧印万佳在线设计平台', members: ['huiyinwanjia', 'huiyinwanjia-design', 'psd-signage-preview'], terms: ['huiyinwanjia', '慧印万佳', 'psd-signage-preview'] }
 ]
 export function parseProjectGroups(raw: unknown): { groups: ProjectGroup[]; warning?: string } {
-  const list = Array.isArray(raw) ? raw : object(raw).groups
-  if (!Array.isArray(list)) return { groups: DEFAULT_GROUPS, warning: 'project-groups.json 缺少 groups 数组，已暂用默认归组' }
+  const parsed = parseProjectConfig(raw)
+  return { groups: parsed.groups, warning: parsed.warning }
+}
+export function parseProjectConfig(raw: unknown): ProjectConfig {
+  const root = object(raw)
+  const list = Array.isArray(raw) ? raw : root.groups
+  const rawStages = object(root.stages)
+  const stages: Record<string, string> = {}
+  for (const [k, v] of Object.entries(rawStages)) {
+    const key = str(k), val = str(v)
+    if (key && val) stages[key] = short(val.replace(/\s+/g, ' '), 120)
+  }
+  if (!Array.isArray(list)) {
+    return { groups: DEFAULT_GROUPS, stages, warning: 'project-groups.json 缺少 groups 数组，已暂用默认归组' }
+  }
   const parsed: ProjectGroup[] = []
   for (const entry of list) {
     const item = object(entry)
@@ -88,15 +102,21 @@ export function parseProjectGroups(raw: unknown): { groups: ProjectGroup[]; warn
     const terms = [...new Set([name.toLowerCase(), ...members, ...extra])]
     parsed.push({ name, members: [...new Set(members)], terms })
   }
-  return { groups: parsed }
+  return { groups: parsed, stages }
 }
 function newProject(name: string): Project {
-  return { name, repos: [], primaryChatId: null, status: 'dormant', activeNeedsYouCount: 0,
-    activeWorkers: [], runningItems: [], plannedItems: [], recentClosed: [] }
+  return {
+    name, repos: [], primaryChatId: null, status: 'dormant', activeNeedsYouCount: 0,
+    activeWorkers: [], runningItems: [], plannedItems: [], recentClosed: [],
+    stage: '', lastActiveAt: 0, staleDays: -1, isStale: false
+  }
 }
 const needsYou = (r: Row) => r.status === 'needs_you' || r.status === 'needs-you'
-export function aggregate(data: Sources, previous: QueueLocalState, now: number, pathExists: (path: string) => boolean,
-  botName = '项目', itemsComplete = true, projectGroups: ProjectGroup[] = DEFAULT_GROUPS) {
+export function aggregate(
+  data: Sources, previous: QueueLocalState, now: number, pathExists: (path: string) => boolean,
+  botName = '项目', itemsComplete = true, projectGroups: ProjectGroup[] = DEFAULT_GROUPS,
+  stages: Record<string, string> = {}, staleThresholdDays = 2
+) {
   const state = localState(previous)
   const projects = new Map<string, Project>()
   const terms = new Map<string, Project>()
@@ -132,6 +152,7 @@ export function aggregate(data: Sources, previous: QueueLocalState, now: number,
     if (tree.workspaceKind !== 'git') continue
     const p = repos.get(str(tree.repoId)) || match(tree.repo)
     if (!p) continue
+    p.lastActiveAt = Math.max(p.lastActiveAt, activity(tree))
     for (const id of [str(tree.id), str(tree.worktreeId)]) if (id) trees.set(id, p)
     for (const agent of rows(tree.agents)) {
       const a = object(agent.activity)
@@ -146,7 +167,7 @@ export function aggregate(data: Sources, previous: QueueLocalState, now: number,
     if (chat.home || chat.closed || !id) continue
     knownChats.add(id)
     const p = match(chat.title)
-    if (p) { chats.set(id, p); p.primaryChatId ??= id }
+    if (p) { chats.set(id, p); p.primaryChatId ??= id; p.lastActiveAt = Math.max(p.lastActiveAt, activity(chat)) }
   }
   const activeQueue: QueueCard[] = [], snoozedQueue: QueueCard[] = []
   const live = new Set<string>(), waiting = new Set<Project>(), hasNeeds = new Set<Project>()
@@ -164,6 +185,7 @@ export function aggregate(data: Sources, previous: QueueLocalState, now: number,
     if (!Number.isSafeInteger(number) || number <= 0) continue
     const title = str(item.title) || '项目待办 ' + number
     const info: ItemSummary = { number, title, at: activity(item) }
+    p.lastActiveAt = Math.max(p.lastActiveAt, info.at)
     if (item.status === 'in_progress') p.runningItems.push(info)
     if (item.status === 'planned') p.plannedItems.push({ ...info, at: time(item.createdAt) || info.at })
     if (item.status === 'waiting') waiting.add(p)
@@ -193,6 +215,9 @@ export function aggregate(data: Sources, previous: QueueLocalState, now: number,
     return Number(!!x) - Number(!!y) || x - y || a.at - b.at || a.number - b.number
   })
   snoozedQueue.sort((a, b) => a.snoozedUntil - b.snoozedUntil || a.number - b.number)
+  const threshold = Math.max(1, Math.min(30, Math.floor(staleThresholdDays) || 2))
+  const stageLookup = new Map<string, string>()
+  for (const [k, v] of Object.entries(stages)) stageLookup.set(k.toLowerCase(), v)
   for (const p of projects.values()) {
     p.status = hasNeeds.has(p) ? 'needs_you' : p.activeWorkers.length || p.runningItems.length ? 'running'
       : waiting.has(p) || p.plannedItems.length ? 'paused' : p.recentClosed.length ? 'idle' : 'dormant'
@@ -200,11 +225,21 @@ export function aggregate(data: Sources, previous: QueueLocalState, now: number,
     p.runningItems.sort((a, b) => b.at - a.at)
     p.recentClosed.sort((a, b) => b.at - a.at)
     p.recentClosed = p.recentClosed.slice(0, 5)
+    p.stage = stageLookup.get(p.name.toLowerCase()) ||
+      p.repos.map(r => stageLookup.get(r.name.toLowerCase())).find(Boolean) || ''
+    const inactive = p.status === 'idle' || p.status === 'dormant'
+    if (p.lastActiveAt > 0) {
+      p.staleDays = Math.max(0, Math.floor((now - p.lastActiveAt) / 86400000))
+      p.isStale = inactive && now - p.lastActiveAt >= threshold * 86400000
+    } else {
+      p.staleDays = -1
+      p.isStale = inactive && p.repos.length > 0
+    }
   }
   const rank = ['needs_you', 'running', 'paused', 'idle', 'dormant']
   const snapshot: Snapshot = { botName, viewMode: state.viewMode, activeQueue, snoozedQueue, homeChatId,
-    projects: [...projects.values()].sort((a, b) => rank.indexOf(a.status) - rank.indexOf(b.status) || a.name.localeCompare(b.name)),
-    warnings: [], initialTab: 'queue', revision: 0 }
+    projects: [...projects.values()].sort((a, b) => rank.indexOf(a.status) - rank.indexOf(b.status) || Number(b.isStale) - Number(a.isStale) || a.name.localeCompare(b.name)),
+    warnings: [], initialTab: 'queue', revision: 0, staleThresholdDays: threshold }
   return { state, snapshot }
 }
 
@@ -224,6 +259,7 @@ export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
     const matches = !query || [p.name, ...p.repos.map(r => r.name)].some(name => name.toLowerCase().includes(query))
     if (!matches || !status || status === 'all') return matches
     if (status === 'planned') return p.plannedItems.length > 0
+    if (status === 'stale') return p.isStale
     if (status === 'idle') return p.status === 'idle' || p.status === 'dormant'
     return p.status === status
   })
@@ -237,6 +273,7 @@ export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
     needsYou: s.projects.filter(p => p.status === 'needs_you').length,
     running: s.projects.filter(p => p.status === 'running').length,
     planned: s.projects.filter(p => p.plannedItems.length > 0).length,
+    stale: s.projects.filter(p => p.isStale).length,
     idle: s.projects.filter(p => p.status === 'idle' || p.status === 'dormant').length
   }
   return { ...s, ...counts(s), tab, page, snoozedPage, projectCount: projects.length, projectCounts,

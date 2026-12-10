@@ -3,47 +3,88 @@ import type { OrcaWorkerApi, Disposable } from 'orca/worker'
 // @ts-ignore Node built-in
 import { execFile } from 'node:child_process'
 // @ts-ignore Node built-in
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 // @ts-ignore Node built-in
 import { homedir, tmpdir } from 'node:os'
 // @ts-ignore Node built-in
 import { dirname, join } from 'node:path'
 // @ts-ignore Node built-in
 import { env, execPath, platform } from 'node:process'
-import { aggregate, counts, currentView, DEFAULT_GROUPS, deferItem, emptySources, localState, object, parseProjectGroups, rows, str, until } from './queue-core.ts'
-import type { ProjectGroup, Row, Sources } from './queue-core'
-import type { Snapshot, QueueLocalState, AddTask, Respond, Preset, TabId, ViewMode } from './protocol'
+import {
+  aggregate, counts, currentView, DEFAULT_GROUPS, deferItem, emptySources, localState,
+  object, parseProjectConfig, rows, str, until
+} from './queue-core.ts'
+import type { ProjectConfig, ProjectGroup, Row, Sources } from './queue-core'
+import type { Snapshot, QueueLocalState, AddTask, ProjectAction, Respond, Preset, SetStage, TabId, ViewMode } from './protocol'
 
 type Execute = (args: string[]) => Promise<Row>
-type GroupLoader = (botName: string) => { groups: ProjectGroup[]; warning?: string }
+type ConfigLoader = (botName: string) => ProjectConfig
+type StageSaver = (botName: string, projectName: string, stage: string) => void
+
 function commandError(raw: unknown, fallback: string) {
   const detail = object(object(raw).error)
   return Object.assign(new Error(str(detail.message) || fallback), { code: str(detail.code) })
 }
 
-export function loadProjectGroups(botName: string, botsRoot = join(homedir(), '.orca', 'bots')): { groups: ProjectGroup[]; warning?: string } {
-  try {
-    if (!existsSync(botsRoot)) return { groups: DEFAULT_GROUPS }
-    let botDir = ''
-    for (const entry of readdirSync(botsRoot, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue
-      const dir = join(botsRoot, entry.name)
-      const metaPath = join(dir, 'bot.json')
-      if (existsSync(metaPath)) {
-        try {
-          const meta = object(JSON.parse(readFileSync(metaPath, 'utf8')))
-          if (str(meta.name) === botName) { botDir = dir; break }
-        } catch { /* skip unreadable bot.json */ }
-      }
-      if (!botDir && entry.name.toLowerCase() === botName.toLowerCase()) botDir = dir
+function findBotDir(botName: string, botsRoot = join(homedir(), '.orca', 'bots')): string {
+  if (!existsSync(botsRoot)) return ''
+  let fallback = ''
+  for (const entry of readdirSync(botsRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const dir = join(botsRoot, entry.name)
+    const metaPath = join(dir, 'bot.json')
+    if (existsSync(metaPath)) {
+      try {
+        const meta = object(JSON.parse(readFileSync(metaPath, 'utf8')))
+        if (str(meta.name) === botName) return dir
+      } catch { /* skip unreadable bot.json */ }
     }
-    if (!botDir) return { groups: DEFAULT_GROUPS }
-    const file = join(botDir, 'project-groups.json')
-    if (!existsSync(file)) return { groups: DEFAULT_GROUPS }
-    return parseProjectGroups(JSON.parse(readFileSync(file, 'utf8')))
-  } catch (error) {
-    return { groups: DEFAULT_GROUPS, warning: 'project-groups.json 读取失败（' + (error instanceof Error ? error.message : '格式错误') + '），已暂用默认归组' }
+    if (!fallback && entry.name.toLowerCase() === botName.toLowerCase()) fallback = dir
   }
+  return fallback
+}
+
+export function loadProjectConfig(botName: string, botsRoot = join(homedir(), '.orca', 'bots')): ProjectConfig {
+  try {
+    const botDir = findBotDir(botName, botsRoot)
+    if (!botDir) return { groups: DEFAULT_GROUPS, stages: {} }
+    const file = join(botDir, 'project-groups.json')
+    if (!existsSync(file)) return { groups: DEFAULT_GROUPS, stages: {} }
+    return parseProjectConfig(JSON.parse(readFileSync(file, 'utf8')))
+  } catch (error) {
+    return {
+      groups: DEFAULT_GROUPS,
+      stages: {},
+      warning: 'project-groups.json 读取失败（' + (error instanceof Error ? error.message : '格式错误') + '），已暂用默认归组'
+    }
+  }
+}
+
+export function loadProjectGroups(botName: string, botsRoot = join(homedir(), '.orca', 'bots')): { groups: ProjectGroup[]; warning?: string } {
+  const cfg = loadProjectConfig(botName, botsRoot)
+  return { groups: cfg.groups, warning: cfg.warning }
+}
+
+export function saveProjectStage(botName: string, projectName: string, stage: string, botsRoot = join(homedir(), '.orca', 'bots')): void {
+  const botDir = findBotDir(botName, botsRoot)
+  if (!botDir) throw new Error('未找到 Bot 目录，无法保存阶段备忘')
+  const file = join(botDir, 'project-groups.json')
+  let raw: Record<string, unknown> = { groups: DEFAULT_GROUPS, stages: {} }
+  if (existsSync(file)) {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) raw = { ...parsed }
+  }
+  const stages: Record<string, string> = {}
+  for (const [k, v] of Object.entries(object(raw.stages))) {
+    const key = str(k), val = str(v)
+    if (key && val) stages[key] = val
+  }
+  const nextStage = str(stage)
+  if (nextStage) stages[projectName] = nextStage
+  else delete stages[projectName]
+  raw.stages = stages
+  if (!Array.isArray(raw.groups)) raw.groups = DEFAULT_GROUPS
+  writeFileSync(file, JSON.stringify(raw, null, 2) + '\n', 'utf8')
 }
 
 export function resolveOrcaCli(
@@ -78,6 +119,7 @@ export const execute: Execute = args => new Promise((resolve, reject) => {
       resolve(object(raw.result))
     })
 })
+
 async function loadSources(run: Execute, bot: string, previous: Sources) {
   const data = emptySources(), warnings: string[] = []
   let itemsComplete = true
@@ -114,7 +156,12 @@ async function loadSources(run: Execute, bot: string, previous: Sources) {
   return { data, warnings, itemsComplete }
 }
 
-export function createWorker(run: Execute = execute, clock = Date.now, readGroups: GroupLoader = loadProjectGroups) {
+export function createWorker(
+  run: Execute = execute,
+  clock = Date.now,
+  readConfig: ConfigLoader = loadProjectConfig,
+  writeStage: StageSaver = saveProjectStage
+) {
   const subscriptions: Disposable[] = []
   let poll: ReturnType<typeof setInterval> | undefined, debounce: ReturnType<typeof setTimeout> | undefined
   let stopped = false, chain: Promise<unknown> = Promise.resolve()
@@ -136,8 +183,10 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
     const firstTab = await orca.storage.get('__initialTab')
     const initialTab: TabId = firstTab === 'projects' || firstTab === 'add' ? firstTab : 'queue'
     const prefs = await orca.settings.get()
-    let bot = str(prefs.botName) || '项目', revision = 0, warnings: string[] = [], itemsComplete = true
+    let bot = str(prefs.botName) || '项目', staleDays = Math.min(30, Math.max(1, Number(prefs.staleDays) || 2))
+    let revision = 0, warnings: string[] = [], itemsComplete = true
     let projectGroups: ProjectGroup[] = DEFAULT_GROUPS
+    let projectStages: Record<string, string> = {}
     let source = emptySources()
     let state: QueueLocalState, snapshot: Snapshot
     let refreshing: Promise<Snapshot> | undefined
@@ -148,9 +197,13 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
     if (previousBot && previousBot !== bot && stored) await orca.storage.set(archiveKey(previousBot), stored)
     state = localState(previousBot && previousBot !== bot ? await orca.storage.get(archiveKey(bot)) : stored)
     let lastStored = JSON.stringify(stored), lastBadge = ''
+
     async function publish() {
-      const { snapshot: next, state: cleaned } = aggregate(source, state, clock(),
-        simulated ? path => Array.isArray(fixture.rules) && fixture.rules.includes(path) : existsSync, bot, itemsComplete, projectGroups)
+      const { snapshot: next, state: cleaned } = aggregate(
+        source, state, clock(),
+        simulated ? path => Array.isArray(fixture.rules) && fixture.rules.includes(path) : existsSync,
+        bot, itemsComplete, projectGroups, projectStages, staleDays
+      )
       state = cleaned
       const record = { ...state, botName: bot }, encoded = JSON.stringify(record)
       next.initialTab = initialTab
@@ -160,8 +213,6 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
           await orca.storage.set(storageKey, record)
           lastStored = encoded
         } catch {
-          // A reply may already have reached its owner. Keep it handled in memory
-          // and retry the local save on the next refresh.
           next.warnings.push('队列状态暂未保存，当前窗口已记住你的操作，下次同步会重试。')
         }
       }
@@ -188,23 +239,27 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
       orca.panels.post('queue.updated', counts(next))
       return next
     }
+
     function refresh() {
       if (!refreshing) refreshing = serialize(async () => {
         if (simulated) {
           for (const key of Object.keys(source) as (keyof Sources)[]) source[key] = rows(fixture[key])
           projectGroups = DEFAULT_GROUPS
+          projectStages = {}
         } else {
           const loaded = await loadSources(run, bot, source)
-          const groupCfg = readGroups(bot)
+          const cfg = readConfig(bot)
           source = loaded.data
-          projectGroups = groupCfg.groups
-          warnings = groupCfg.warning ? [...loaded.warnings, groupCfg.warning] : loaded.warnings
+          projectGroups = cfg.groups
+          projectStages = cfg.stages || {}
+          warnings = cfg.warning ? [...loaded.warnings, cfg.warning] : loaded.warnings
           itemsComplete = loaded.itemsComplete
         }
         return publish()
       }).finally(() => { refreshing = undefined })
       return refreshing
     }
+
     const background = () => { void refresh().catch(e => { if (!stopped) orca.log(String(e)) }) }
     function schedule(seconds: unknown) {
       clearInterval(poll)
@@ -214,6 +269,11 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
       const card = [...snapshot.activeQueue, ...snapshot.snoozedQueue].find(c => c.number === number)
       if (!card) throw new Error('这条待办已更新，请查看当前队列')
       return card
+    }
+    const projectFor = (name: string) => {
+      const project = snapshot.projects.find(p => p.name === name && p.repos.length)
+      if (!project) throw new Error('找不到这个项目，请刷新项目列表')
+      return project
     }
     async function send(chatId: string | null, message: string) {
       if (!chatId) throw new Error('没有找到负责人的对话，请刷新后重试')
@@ -230,6 +290,7 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
       if (!text) throw new Error('请先填写内容')
       return text
     }
+
     function respond(input: Respond) {
       return serialize(async () => {
         const card = cardFor(input.itemNumber)
@@ -237,8 +298,11 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
           throw new Error('问题已更新，请先看看最新内容')
         const response = nonempty(input.responseText)
         const complete = input.isApproveComplete === true && card.kind === 'review' && card.decisionCount === 1
-        const action = complete ? '主人已确认满意，请关闭这条待办。' :
-          '请按这条回复处理当前问题，若还有其他问题请继续请主人选择。'
+        const action = input.isNotDone
+          ? '主人认为这条其实还没有彻底做完，请保持待办开启、不要关闭，核对未收尾的缺口并继续跟进，有分叉时继续推选择题。'
+          : complete
+            ? '主人已确认满意，请关闭这条待办，同时把 project-groups.json 中本项目的当前大阶段更新为最新状态。'
+            : '请按这条回复处理当前问题，若还有其他问题请继续请主人选择。'
         await send(card.chatId || snapshot.homeChatId,
           '项目「' + card.projectName + '」的待办 #' + card.number + '「' + card.title + '」。问题：' + card.question +
           '\n主人的回复：' + response + '\n' + action + '当前任务完成后，请检查本项目排队列表，自动开始下一条明确任务。')
@@ -247,10 +311,10 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
         return counts(await publish())
       })
     }
+
     function addTask(input: AddTask) {
       return serialize(async () => {
-        const project = snapshot.projects.find(p => p.name === input.projectName && p.repos.length)
-        if (!project) throw new Error('找不到这个项目，请刷新项目列表')
+        const project = projectFor(input.projectName)
         const task = nonempty(input.taskText)
         const owner = project.primaryChatId
         await send(owner || snapshot.homeChatId, '项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') +
@@ -259,6 +323,51 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
         return { message: '已将任务发给' + (owner ? '项目负责人' : '项目 Bot，请它安排负责人') }
       })
     }
+
+    function grill(input: ProjectAction) {
+      return serialize(async () => {
+        const project = projectFor(input.projectName)
+        const owner = project.primaryChatId
+        await send(owner || snapshot.homeChatId,
+          '【盘一盘需求 Grill】项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') + '）。' +
+          (owner ? '' : '请先找到或创建这个项目的专属负责人子对话，将此需求盘点交由它接手。') +
+          '主人目前对这个项目下一步想干什么还比较模糊，请你先用只读方式快速摸清仓库现状、最近提交和未完事项（不要擅自改代码），' +
+          '然后像 grill-me 一样建立待办单，通过「需要你（Needs you）」卡片每次只问 1 个最关键的选择题（附 2~3 个带推荐标记的选项），' +
+          '花 2~3 轮帮主人盘清方向后拆成清晰的排队任务（Planned），并顺手更新 project-groups.json 中本项目的当前大阶段。')
+        return { message: '已让负责人摸排「' + project.name + '」现状，第一题会直接发到你的「待处理」队列' }
+      })
+    }
+
+    function reviewStatus(input: ProjectAction) {
+      return serialize(async () => {
+        const project = projectFor(input.projectName)
+        const owner = project.primaryChatId
+        await send(owner || snapshot.homeChatId,
+          '【复盘现状·拉回掌控】项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') + '）。' +
+          (owner ? '' : '请先找到或创建这个项目的专属负责人子对话来接手复盘。') +
+          '主人一段时间没盯这个项目，担心之前有些小任务被标了完成但实际大目标还没收尾。请你用只读方式快速核查仓库最新提交、未合并分支、本地未提交改动与近期待办，' +
+          '把最新一句话进度写入 project-groups.json 的 stages，然后往「需要你（Needs you）」推送一张简洁的现状复盘卡，说清三件事：' +
+          '1）上次实际做到哪一步；2）有没有其实没收尾的半成品或漏项；3）接下来最值得推进的 2~3 个方向选项（供主人一键选定入队）。')
+        return { message: '已派负责人复盘「' + project.name + '」，复盘卡稍后会出现在你的「待处理」队列' }
+      })
+    }
+
+    function setStage(input: SetStage) {
+      return serialize(async () => {
+        const project = snapshot.projects.find(p => p.name === input.projectName)
+        if (!project) throw new Error('找不到这个项目')
+        const nextStage = str(input.stage)
+        if (!simulated) writeStage(bot, project.name, nextStage)
+        if (nextStage) projectStages = { ...projectStages, [project.name]: nextStage }
+        else {
+          const rest = { ...projectStages }
+          delete rest[project.name]
+          projectStages = rest
+        }
+        return counts(await publish())
+      })
+    }
+
     await refresh()
     if (stopped) return
     subscriptions.push(
@@ -287,6 +396,9 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
       })),
       orca.panels.handle('queue.respond', respond),
       orca.panels.handle('queue.addTask', addTask),
+      orca.panels.handle('queue.grill', grill),
+      orca.panels.handle('queue.reviewStatus', reviewStatus),
+      orca.panels.handle('queue.setStage', setStage),
       orca.panels.handle('queue.openChat', ({ chatId }) => serialize(async () => {
         if (!source.chats.some(c => c.id === chatId && !c.closed)) throw new Error('对话已关闭或不在这个 Bot 中')
         if (!simulated) await run(['bot', 'chats', 'open', chatId, '--bot', bot, '--focus', '--json'])
@@ -308,6 +420,10 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
       orca.settings.onDidChange(({ key }) => {
         void serialize(async () => {
           if (key === 'refreshSeconds') schedule(await orca.settings.get(key))
+          if (key === 'staleDays') {
+            staleDays = Math.min(30, Math.max(1, Number(await orca.settings.get(key)) || 2))
+            await publish()
+          }
           if (key === 'botName') {
             const nextBot = str(await orca.settings.get(key)) || '项目'
             if (bot === nextBot) return
@@ -317,9 +433,9 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
             source = emptySources()
             if (!simulated) {
               const loaded = await loadSources(run, bot, source)
-              const groupCfg = readGroups(bot)
-              source = loaded.data; projectGroups = groupCfg.groups
-              warnings = groupCfg.warning ? [...loaded.warnings, groupCfg.warning] : loaded.warnings
+              const cfg = readConfig(bot)
+              source = loaded.data; projectGroups = cfg.groups; projectStages = cfg.stages || {}
+              warnings = cfg.warning ? [...loaded.warnings, cfg.warning] : loaded.warnings
               itemsComplete = loaded.itemsComplete
             }
             await publish()
@@ -331,6 +447,7 @@ export function createWorker(run: Execute = execute, clock = Date.now, readGroup
   }
   return { default: activate, deactivate }
 }
+
 let live: ReturnType<typeof createWorker> | undefined
 export default function activate(orca: OrcaWorkerApi) {
   live = createWorker()

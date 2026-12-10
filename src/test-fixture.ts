@@ -1,8 +1,8 @@
-import { defineCheck } from 'orca/testing'
 import type { JsonValue } from 'orca'
 
 const now = Date.now()
 type Fixture = { rules: string[] } & Record<'repos' | 'items' | 'chats' | 'worktrees', Record<string, JsonValue>[]>
+
 export const fixture: Fixture = {
   rules: ['/sample/erp-ai-assistant/AGENTS.md', '/sample/huiyinwanjia/AGENTS.md'],
   repos: [
@@ -38,10 +38,17 @@ export const fixture: Fixture = {
     { number: 28, title: '核对导出分辨率', status: 'in_progress', chat: { id: 'c-design' } }
   ]
 }
+
 function scenario(viewMode = 'focus', initialTab = 'queue', empty = false) {
   const items = empty ? fixture.items.filter(i => i.status !== 'needs_you' || i.number === 24) : fixture.items
   return { storage: { __mockSnapshot: { ...fixture, items }, __initialTab: initialTab,
     queueState: { viewMode, snoozedUntil: { '24': now + 7200000 }, tailOrder: {}, pendingHandled: {} } } }
 }
-export default defineCheck({ focus: scenario(), list: scenario('list'), empty: scenario('focus', 'queue', true),
-  projects: scenario('focus', 'projects'), add: scenario('focus', 'add') })
+
+export const scenarios = {
+  focus: scenario(),
+  list: scenario('list'),
+  empty: scenario('focus', 'queue', true),
+  projects: scenario('focus', 'projects'),
+  add: scenario('focus', 'add')
+}

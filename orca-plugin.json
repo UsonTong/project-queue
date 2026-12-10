@@ -2,10 +2,10 @@
   "manifestVersion": 2,
   "id": "project-queue",
   "name": "项目待处理队列",
-  "version": "0.1.0",
-  "description": "集中查看各项目等你回复的事，给项目负责人发决定和新任务。",
+  "version": "0.2.0",
+  "description": "集中查看各项目等你回复的事、盘一盘需求、防失联复盘，并给项目负责人发决定和新任务。",
   "engines": {
-    "orca": ">=1.4.248"
+    "orca": ">=1.4.291"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -27,8 +27,9 @@
         "id": "project-queue",
         "title": "项目待处理队列",
         "icon": "bell",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
       }
     ],
     "commands": [
@@ -81,6 +82,15 @@
         "maximum": 120,
         "title": "自动刷新间隔（秒）",
         "description": "后台静默同步间隔，不消耗 AI 额度。"
+      },
+      {
+        "key": "staleDays",
+        "type": "integer",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 30,
+        "title": "久未跟进提醒天数",
+        "description": "项目既无进行中也无排队任务且静默超过该天数时，自动标为久未跟进。"
       }
     ]
   }
