@@ -4,9 +4,52 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 // @ts-ignore Node built-in
 import { fileURLToPath } from 'node:url'
+// @ts-ignore Node built-in
+import { runInNewContext } from 'node:vm'
 import { assert, test } from 'orca/testing'
 
 const htmlPath = join(fileURLToPath(new URL('.', import.meta.url)), 'panel.html')
+
+test('面板首屏省略未选中的 tab，IPC 清理嵌套字段并保留可选参数', async () => {
+  const html = readFileSync(htmlPath, 'utf8')
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  assert.doesNotMatch(script, /\btab:\s*ui\.selectedTab\s*\|\|\s*undefined\b/)
+  assert.equal([...script.matchAll(/window\.orca\.plugin\.request\(/g)].length, 1)
+  const calls: unknown[][] = []
+  const root = { innerHTML: '' }
+  const request = (...args: unknown[]) => {
+    calls.push(structuredClone(args))
+    return Promise.resolve({ activeCount: 0, tab: 'projects', page: 0, projects: [] })
+  }
+  const panel = runInNewContext(script + '\n({ loadView, request, ui });', {
+    document: { addEventListener() {}, getElementById: (id: string) => id === 'app' ? root : null },
+    window: { orca: { on() {}, plugin: { on() {}, request } } },
+    setInterval() {}
+  })
+  panel.ui.selectedTab = 'projects'
+  await panel.loadView()
+  await panel.request('queue.addTask', { projectName: 'alpha', repoName: undefined, chatId: null, taskText: 'test' })
+  await panel.request('queue.openChat', { chatId: 'c-alpha', botName: undefined })
+  await panel.request('queue.saveModelConfig', {
+    projectOverrides: { alpha: { backend: { model: 'test', effort: undefined }, frontend: undefined } },
+    roles: { council: [{ id: 'chair', extra: undefined }] }
+  })
+  await panel.request('queue.resetModelConfig')
+  await panel.request('queue.refresh', undefined, { timeoutMs: 120000 })
+  assert.deepEqual(calls, [
+    ['queue.getState', { page: 0, query: '', status: 'all' }],
+    ['queue.getState', { tab: 'projects', page: 0, query: '', status: 'all' }],
+    ['queue.addTask', { projectName: 'alpha', chatId: null, taskText: 'test' }],
+    ['queue.openChat', { chatId: 'c-alpha' }],
+    ['queue.saveModelConfig', {
+      projectOverrides: { alpha: { backend: { model: 'test' } } }, roles: { council: [{ id: 'chair' }] }
+    }],
+    ['queue.resetModelConfig'],
+    ['queue.refresh', undefined, { timeoutMs: 120000 }]
+  ])
+  assert.match(root.innerHTML, /没有匹配的项目/)
+})
 
 test('Orca 原生无框极简 HTML 面板无页签、无常驻派活栏且无外链', () => {
   const html = readFileSync(htmlPath, 'utf8')
@@ -34,13 +77,13 @@ test('HTML 面板接入强制队列、卡内 Grill me、多行输入与结项归
   const html = readFileSync(htmlPath, 'utf8')
   assert.match(html, /function esc\(/)
   assert.match(html, /res\.activeCount > 0 \? 'queue' : 'projects'/)
-  assert.match(html, /window\.orca\.plugin\.request\('queue\.getState'/)
-  assert.match(html, /window\.orca\.plugin\.request\('queue\.grillItem'/)
-  assert.match(html, /window\.orca\.plugin\.request\('queue\.cancelGrill'/)
-  assert.match(html, /window\.orca\.plugin\.request\('queue\.setArchived'/)
-  assert.match(html, /window\.orca\.plugin\.request\('queue\.setStage'/)
-  assert.match(html, /window\.orca\.plugin\.request\('queue\.addTask'/)
-  assert.match(html, /window\.orca\.plugin\.request\('queue\.defer'/)
+  assert.match(html, /\brequest\('queue\.getState'/)
+  assert.match(html, /\brequest\('queue\.grillItem'/)
+  assert.match(html, /\brequest\('queue\.cancelGrill'/)
+  assert.match(html, /\brequest\('queue\.setArchived'/)
+  assert.match(html, /\brequest\('queue\.setStage'/)
+  assert.match(html, /\brequest\('queue\.addTask'/)
+  assert.match(html, /\brequest\('queue\.defer'/)
   assert.match(html, /isNotDone:\s*true/)
   assert.match(html, /拿不准？Grill me 帮我想清楚/)
   assert.match(html, /已结项归档/)
@@ -64,8 +107,8 @@ test('第 3 个页签展示只读 Bot 层、施工与议会设置、项目覆写
   assert.match(html, /第 3 层施工队与议会[\s\S]*?roleRow\('backend'[\s\S]*?roleRow\('frontend'[\s\S]*?cfg\.roles\.council\.map/)
   assert.match(html, /modelPicker\(slot, 'agent'[\s\S]*?<input[^>]*data-model-slot[\s\S]*?modelPicker\(slot, 'effort'/)
   assert.match(html, /data-act="save-models"[\s\S]*?data-act="reset-models"/)
-  assert.match(html, /window\.orca\.plugin\.request\('queue\.saveModelConfig', next\)/)
-  assert.match(html, /window\.orca\.plugin\.request\('queue\.resetModelConfig'\)/)
+  assert.match(html, /\brequest\('queue\.saveModelConfig', next\)/)
+  assert.match(html, /\brequest\('queue\.resetModelConfig'\)/)
 
   assert.match(html, /modelPicker\('override', 'project'[\s\S]*?modelPicker\('override', 'role'/)
   assert.match(html, /按项目单独覆写[\s\S]*?\$\{overrideRows\}[\s\S]*?modelControls\('override'[\s\S]*?projectPicker \+ rolePicker, addButton/)
