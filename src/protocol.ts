@@ -1,4 +1,4 @@
-export type TabId = 'queue' | 'projects'
+export type TabId = 'queue' | 'projects' | 'models'
 export type CardKind = 'decide' | 'review' | 'grill' | 'grill_confirm'
 export type ProjectStatus = 'needs_you' | 'running' | 'paused' | 'idle' | 'dormant'
 
@@ -6,6 +6,9 @@ export type QueueLocalState = {
   tailOrder: Record<string, number>
   pendingHandled: Record<string, { eventId: string; at: number; summary: string }>
   grilling: Record<string, { eventId: string; at: number; note: string }>
+  doneSeeded?: boolean
+  reportedDone?: Record<string, number>
+  watchdogTriggeredCount?: number
 }
 
 export type Reply = { label: string; detail: string; recommended: boolean }
@@ -13,6 +16,7 @@ export type ItemSummary = { number: number; title: string; at: number }
 
 export type QueueCard = ItemSummary & {
   eventId: string
+  botName: string
   projectName: string
   chatId: string | null
   question: string
@@ -29,6 +33,7 @@ export type Project = {
   name: string
   status: ProjectStatus
   primaryChatId: string | null
+  primaryBotName: string
   activeNeedsYouCount: number
   repos: { name: string; hasAgentsMd: boolean }[]
   runningItems: ItemSummary[]
@@ -42,8 +47,25 @@ export type Project = {
   archived: boolean
 }
 
+export type ModelSpec = { agent: string; model: string; effort: string }
+export type CouncilMember = ModelSpec & { id: string; role: string }
+export type ProjectModelOverride = { backend?: ModelSpec; frontend?: ModelSpec }
+export type ModelConfig = {
+  version: 1
+  roles: { backend: ModelSpec; frontend: ModelSpec; council: CouncilMember[] }
+  projectOverrides: Record<string, ProjectModelOverride>
+}
+export type BotLayerInfo = { name: string; exists: boolean; agent: string }
+export type WatchdogStats = { running: boolean; triggeredCount: number }
+
 export type Snapshot = {
   botName: string
+  managerBotName: string
+  managerBotExists: boolean
+  managerHomeChatId: string | null
+  botLayers: BotLayerInfo[]
+  modelConfig: ModelConfig
+  watchdogStats: WatchdogStats
   activeQueue: QueueCard[]
   projects: Project[]
   warnings: string[]
@@ -53,8 +75,9 @@ export type Snapshot = {
   staleThresholdDays: number
 }
 
-export type Respond = {
-  itemNumber: number
+type ItemReference = { itemNumber: number; botName?: string }
+
+export type Respond = ItemReference & {
   eventId: string
   chatId: string | null
   projectName: string
@@ -64,8 +87,7 @@ export type Respond = {
   isNotDone?: boolean
 }
 
-export type GrillItem = {
-  itemNumber: number
+export type GrillItem = ItemReference & {
   eventId: string
   chatId: string | null
   projectName: string
@@ -103,16 +125,18 @@ declare module 'orca' {
   interface PluginRequests {
     'queue.getState': { input: ViewRequest | undefined; output: QueueView }
     'queue.refresh': { output: QueueUpdate }
-    'queue.defer': Change<{ itemNumber: number }>
+    'queue.defer': Change<ItemReference>
     'queue.respond': Change<Respond>
     'queue.grillItem': Change<GrillItem>
-    'queue.cancelGrill': Change<{ itemNumber: number }>
-    'queue.openChat': { input: { chatId: string }; output: { message: string } }
+    'queue.cancelGrill': Change<ItemReference>
+    'queue.openChat': { input: { chatId: string; botName?: string }; output: { message: string } }
     'queue.addTask': { input: AddTask; output: { message: string } }
     'queue.grill': { input: ProjectAction; output: { message: string } }
     'queue.reviewStatus': { input: ProjectAction; output: { message: string } }
     'queue.setStage': { input: SetStage; output: QueueUpdate }
     'queue.setArchived': Change<SetArchived>
+    'queue.saveModelConfig': Change<ModelConfig>
+    'queue.resetModelConfig': { output: QueueUpdate }
   }
   interface PluginPanelEvents {
     'queue.updated': QueueUpdate

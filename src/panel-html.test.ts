@@ -49,3 +49,26 @@ test('HTML 面板接入强制队列、卡内 Grill me、多行输入与结项归
   assert.match(html, /function submitDraft\(/)
   assert.match(html, /window\.orca\.on\('theme'/)
 })
+
+test('第 3 个页签展示只读 Bot 层、施工与议会设置、项目覆写和防漏回传状态', () => {
+  const html = readFileSync(htmlPath, 'utf8')
+  assert.match(html, /VIEW_TABS = \[\['queue', '队列'\], \['projects', '项目总账'\], \['models', '模型设置'\]\]/)
+  assert.match(html, /ui\.tab === 'models' \? renderModelsView\(s\)/)
+
+  const layerRows = html.match(/const layerRows = s\.botLayers\.map\([\s\S]*?\.join\(''\);/)?.[0] ?? ''
+  assert.match(layerRows, /第 \$\{i \+ 1\} 层[\s\S]*layer\.name[\s\S]*唯一前台[\s\S]*隐身后台/)
+  assert.match(layerRows, /layer\.exists \? layer\.agent[\s\S]*待创建/)
+  assert.doesNotMatch(layerRows, /<input\b|<button\b|model(?:Controls|Picker)\(/)
+  assert.match(html, /对话与编排层（Orca Bot 设置）[\s\S]*?\$\{layerRows\}/)
+
+  assert.match(html, /第 3 层施工队与议会[\s\S]*?roleRow\('backend'[\s\S]*?roleRow\('frontend'[\s\S]*?cfg\.roles\.council\.map/)
+  assert.match(html, /modelPicker\(slot, 'agent'[\s\S]*?<input[^>]*data-model-slot[\s\S]*?modelPicker\(slot, 'effort'/)
+  assert.match(html, /data-act="save-models"[\s\S]*?data-act="reset-models"/)
+  assert.match(html, /window\.orca\.plugin\.request\('queue\.saveModelConfig', next\)/)
+  assert.match(html, /window\.orca\.plugin\.request\('queue\.resetModelConfig'\)/)
+
+  assert.match(html, /modelPicker\('override', 'project'[\s\S]*?modelPicker\('override', 'role'/)
+  assert.match(html, /按项目单独覆写[\s\S]*?\$\{overrideRows\}[\s\S]*?modelControls\('override'[\s\S]*?projectPicker \+ rolePicker, addButton/)
+  assert.match(html, /data-act="remove-model-override"[\s\S]*?data-act="add-model-override"/)
+  assert.match(html, /<footer[^>]*class="model-footer[^>]*>防漏回传兜底：[^\n]*watchdogStats\.running[^\n]*watchdogStats\.triggeredCount/)
+})

@@ -1,4 +1,4 @@
-import type { CardKind, ItemSummary, Project, QueueCard, QueueLocalState, Reply, QueueView, ViewRequest, Snapshot } from './protocol'
+import type { BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueLocalState, Reply, QueueView, ViewRequest, Snapshot } from './protocol'
 
 export type Row = Record<string, unknown>
 export type Sources = { repos: Row[]; items: Row[]; chats: Row[]; worktrees: Row[] }
@@ -59,24 +59,82 @@ export function parseQuestion(value: unknown, title: string, description = '') {
 
 export function localState(value?: unknown): QueueLocalState {
   const data = object(value)
-  const numbers = (map: unknown) => Object.fromEntries(Object.entries(object(map)).filter(([id, v]) => /^\d+$/.test(id) && time(v) > 0)) as Record<string, number>
+  const queueKey = /^(?:.+:)?\d+$/
+  const numbers = (map: unknown) => Object.fromEntries(Object.entries(object(map)).filter(([id, v]) => queueKey.test(id) && time(v) > 0)) as Record<string, number>
   const pendingHandled: QueueLocalState['pendingHandled'] = {}
   for (const [id, v] of Object.entries(object(data.pendingHandled))) {
     const p = object(v)
-    if (/^\d+$/.test(id) && time(p.at) > 0 && typeof p.eventId === 'string')
+    if (queueKey.test(id) && time(p.at) > 0 && typeof p.eventId === 'string')
       pendingHandled[id] = { eventId: p.eventId, at: time(p.at), summary: brief(str(p.summary)) }
   }
   const grilling: QueueLocalState['grilling'] = {}
   for (const [id, v] of Object.entries(object(data.grilling))) {
     const g = object(v)
-    if (/^\d+$/.test(id) && time(g.at) > 0 && typeof g.eventId === 'string')
+    if (queueKey.test(id) && time(g.at) > 0 && typeof g.eventId === 'string')
       grilling[id] = { eventId: g.eventId, at: time(g.at), note: brief(str(g.note)) }
   }
-  return { tailOrder: numbers(data.tailOrder), pendingHandled, grilling }
+  const reportedDone = Object.fromEntries(Object.entries(object(data.reportedDone)).filter(
+    ([id, at]) => /^.+:\d+$/.test(id) && typeof at === 'number' && Number.isFinite(at) && at >= 0
+  )) as Record<string, number>
+  return {
+    tailOrder: numbers(data.tailOrder), pendingHandled, grilling,
+    doneSeeded: data.doneSeeded === true, reportedDone,
+    watchdogTriggeredCount: Math.max(0, Math.floor(time(data.watchdogTriggeredCount)))
+  }
 }
 
-export function deferItem(state: QueueLocalState, number: number, now: number) {
-  state.tailOrder[number] = Math.max(now, 1 + Math.max(0, ...Object.values(state.tailOrder)))
+export const belongsTo = (r: Row, frontBot: string) => str(r.__botName) || frontBot
+export const itemKey = (number: number, botName: string, frontBot: string) =>
+  botName === frontBot ? String(number) : botName + ':' + number
+
+export function deferItem(state: QueueLocalState, key: string | number, now: number) {
+  state.tailOrder[key] = Math.max(now, 1 + Math.max(0, ...Object.values(state.tailOrder)))
+}
+
+export function defaultModelConfig(): ModelConfig {
+  const backend = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }
+  const frontend = { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }
+  return {
+    version: 1,
+    roles: { backend, frontend, council: [
+      { id: 'chair', role: '主裁与架构', ...frontend },
+      { id: 'coder', role: '工程实施派', ...backend },
+      { id: 'redteam', role: '红队与情报', agent: 'grok', model: 'grok-4.7', effort: 'default' }
+    ] },
+    projectOverrides: {}
+  }
+}
+
+export function parseModelConfig(raw: unknown): ModelConfig {
+  const root = object(raw), roles = object(root.roles)
+  if (root.version !== 1 || !root.projectOverrides || typeof root.projectOverrides !== 'object' || Array.isArray(root.projectOverrides))
+    throw new Error('模型配置必须包含版本 1 和项目覆写对象')
+  const parseSpec = (value: unknown, label: string): ModelSpec => {
+    const spec = object(value)
+    const agent = str(spec.agent), model = str(spec.model), effort = str(spec.effort)
+    if (!agent || !model || !effort) throw new Error(label + '的 Agent、Model 和 Effort 均需填写')
+    return { agent, model, effort }
+  }
+  if (!Array.isArray(roles.council) || roles.council.length !== 3) throw new Error('议会需要 3 个席位')
+  const council = rows(roles.council).map(value => {
+    const id = str(value.id), role = str(value.role)
+    if (!id || !role) throw new Error('议会席位缺少 ID 或角色')
+    return { id, role, ...parseSpec(value, role) }
+  })
+  if (new Set(council.map(c => c.id)).size !== council.length) throw new Error('议会席位 ID 重复')
+  const projectOverrides = Object.fromEntries(Object.entries(object(root.projectOverrides)).map(([name, value]) => {
+    const overrides = object(value)
+    const project: ProjectModelOverride = {}
+    if (overrides.backend !== undefined) project.backend = parseSpec(overrides.backend, name + ' · 后端实施')
+    if (overrides.frontend !== undefined) project.frontend = parseSpec(overrides.frontend, name + ' · 前端与调研')
+    if (!str(name) || (!project.backend && !project.frontend)) throw new Error('项目覆写需要项目名称和至少一个角色配置')
+    return [name, project]
+  }))
+  return {
+    version: 1,
+    roles: { backend: parseSpec(roles.backend, '后端实施'), frontend: parseSpec(roles.frontend, '前端与调研'), council },
+    projectOverrides
+  }
 }
 
 export type ProjectGroup = { name: string; members: string[]; terms: string[] }
@@ -119,30 +177,40 @@ export function parseProjectConfig(raw: unknown): ProjectConfig {
   return { groups: parsed, stages, archived }
 }
 
-function newProject(name: string): Project {
+function newProject(name: string, primaryBotName: string): Project {
   return {
-    name, repos: [], primaryChatId: null, status: 'dormant', activeNeedsYouCount: 0,
+    name, repos: [], primaryChatId: null, primaryBotName, status: 'dormant', activeNeedsYouCount: 0,
     activeWorkers: [], runningItems: [], plannedItems: [], recentClosed: [],
     stage: '', lastActiveAt: 0, staleDays: -1, isStale: false, archived: false
   }
 }
 
 const needsYou = (r: Row) => r.status === 'needs_you' || r.status === 'needs-you'
+export const homeChatFor = (chats: Row[], targetBot: string, frontBot: string) =>
+  str(chats.find(c => c.home && !c.closed && belongsTo(c, frontBot) === targetBot)?.id) || null
 
 export function aggregate(
   data: Sources, previous: QueueLocalState, now: number, pathExists: (path: string) => boolean,
   botName = '项目', itemsComplete = true, projectGroups: ProjectGroup[] = DEFAULT_GROUPS,
-  stages: Record<string, string> = {}, staleThresholdDays = 2, archived: string[] = []
+  stages: Record<string, string> = {}, staleThresholdDays = 2, archived: string[] = [],
+  layers: { botLayers?: BotLayerInfo[]; modelConfig?: ModelConfig; watchdogRunning?: boolean } = {}
 ) {
   const state = localState(previous)
+  const botLayers = layers.botLayers ?? [
+    { name: botName, exists: false, agent: '' }, { name: '项目经理', exists: false, agent: '' }
+  ]
+  const { name: managerBotName, exists: managerBotExists } = botLayers[1]
+  const defaultOwner = managerBotExists ? managerBotName : botName
   const projects = new Map<string, Project>()
   const terms = new Map<string, Project>()
   const repos = new Map<string, Project>()
   const trees = new Map<string, Project>()
   const chats = new Map<string, Project>()
   const knownChats = new Set<string>()
+  const projectChats = new Map<Project, Map<string, string>>()
+  const chatKey = (owner: string, id: string) => JSON.stringify([owner, id])
   const getProject = (name: string) => {
-    if (!projects.has(name)) projects.set(name, newProject(name))
+    if (!projects.has(name)) projects.set(name, newProject(name, defaultOwner))
     return projects.get(name)!
   }
   for (const repo of data.repos) {
@@ -181,19 +249,32 @@ export function aggregate(
       })
     }
   }
-  const homeChatId = str(data.chats.find(c => c.home && !c.closed)?.id) || null
+  const homeChatId = homeChatFor(data.chats, botName, botName)
+  const managerHomeChatId = managerBotExists ? homeChatFor(data.chats, managerBotName, botName) : null
   for (const chat of [...data.chats].sort((a, b) => activity(b) - activity(a))) {
     const id = str(chat.id)
     if (chat.home || chat.closed || !id) continue
-    knownChats.add(id)
+    const owner = belongsTo(chat, botName), key = chatKey(owner, id)
+    knownChats.add(key)
     const p = match(chat.title)
-    if (p) { chats.set(id, p); p.primaryChatId ??= id; p.lastActiveAt = Math.max(p.lastActiveAt, activity(chat)) }
+    if (!p) continue
+    chats.set(key, p)
+    const byBot = projectChats.get(p) ?? new Map<string, string>()
+    if (!byBot.has(owner)) byBot.set(owner, id)
+    projectChats.set(p, byBot)
+    p.lastActiveAt = Math.max(p.lastActiveAt, activity(chat))
+  }
+  for (const [project, byBot] of projectChats) {
+    if (byBot.has(botName) && !byBot.has(defaultOwner)) project.primaryBotName = botName
+    project.primaryChatId = byBot.get(project.primaryBotName) ?? null
   }
 
   const activeQueue: QueueCard[] = []
   const live = new Set<string>(), waiting = new Set<Project>(), hasNeeds = new Set<Project>()
   for (const item of data.items) {
     const chat = object(item.chat)
+    const owner = belongsTo(item, botName), chatId = str(chat.id)
+    const ownerChatKey = chatKey(owner, chatId)
     let p: Project | undefined
     for (const link of rows(item.links)) {
       const pr = object(link.pr)
@@ -201,7 +282,7 @@ export function aggregate(
       p = trees.get(tree) || match(pr.url, tree)
       if (p) break
     }
-    p ??= chats.get(str(chat.id)) || match(item.title, chat.title) || getProject('其他 / 未归类')
+    p ??= chats.get(ownerChatKey) || match(item.title, chat.title) || getProject('其他 / 未归类')
     const number = Number(item.number)
     if (!Number.isSafeInteger(number) || number <= 0) continue
     const title = str(item.title) || '项目待办 ' + number
@@ -212,28 +293,29 @@ export function aggregate(
     if (item.status === 'waiting') waiting.add(p)
     if (['done', 'canceled', 'cancelled'].includes(str(item.status))) p.recentClosed.push({ ...info, at: time(item.closedAt) || info.at })
     if (!needsYou(item)) continue
-    live.add(String(number))
+    const key = itemKey(number, owner, botName)
+    live.add(key)
     hasNeeds.add(p)
     const eventId = str(item.lastEventId)
 
-    const pending = state.pendingHandled[number]
+    const pending = state.pendingHandled[key]
     if (pending && pending.eventId === eventId && now - pending.at < 600000) continue
-    delete state.pendingHandled[number]
+    delete state.pendingHandled[key]
 
-    const grill = state.grilling[number]
+    const grill = state.grilling[key]
     if (grill) {
       if (grill.eventId !== eventId) {
         // Fresh Grill question arrived: clear waiting state and return card straight to head of queue!
-        delete state.grilling[number]
-        delete state.tailOrder[number]
+        delete state.grilling[key]
+        delete state.tailOrder[key]
       } else if (now - grill.at >= 300000) {
-        delete state.grilling[number]
+        delete state.grilling[key]
       }
     }
-    const grillState = state.grilling[number]
+    const grillState = state.grilling[key]
     const card: QueueCard = {
-      number, title, eventId, projectName: p.name,
-      chatId: knownChats.has(str(chat.id)) ? str(chat.id) : p.primaryChatId,
+      number, title, eventId, projectName: p.name, botName: owner,
+      chatId: knownChats.has(ownerChatKey) ? chatId : projectChats.get(p)?.get(owner) ?? null,
       at: time(object(item.question).at) || time(item.createdAt) || info.at,
       grillWaiting: Boolean(grillState),
       grillNote: grillState?.note || '',
@@ -249,7 +331,8 @@ export function aggregate(
 
   const isLiveGrill = (c: QueueCard) => !c.grillWaiting && (c.kind === 'grill' || c.kind === 'grill_confirm')
   activeQueue.sort((a, b) => {
-    const x = state.tailOrder[a.number] || 0, y = state.tailOrder[b.number] || 0
+    const x = state.tailOrder[itemKey(a.number, a.botName, botName)] || 0
+    const y = state.tailOrder[itemKey(b.number, b.botName, botName)] || 0
     return Number(!!x) - Number(!!y) || x - y || Number(!isLiveGrill(a)) - Number(!isLiveGrill(b)) || a.at - b.at || a.number - b.number
   })
 
@@ -283,7 +366,9 @@ export function aggregate(
   }
   const rank = ['needs_you', 'running', 'paused', 'idle', 'dormant']
   const snapshot: Snapshot = {
-    botName, activeQueue, homeChatId,
+    botName, managerBotName, managerBotExists, managerHomeChatId, botLayers, activeQueue, homeChatId,
+    modelConfig: layers.modelConfig ?? defaultModelConfig(),
+    watchdogStats: { running: layers.watchdogRunning === true, triggeredCount: state.watchdogTriggeredCount ?? 0 },
     projects: [...projects.values()].sort((a, b) => rank.indexOf(a.status) - rank.indexOf(b.status) || Number(b.isStale) - Number(a.isStale) || a.name.localeCompare(b.name)),
     warnings: [], initialTab: 'queue', revision: 0, staleThresholdDays: threshold
   }
@@ -300,8 +385,8 @@ function pageIndex(index: number | undefined, length: number) {
 }
 
 export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
-  const autoTab: TabId = s.activeQueue.length > 0 ? 'queue' : 'projects'
-  const tab: TabId = input.tab === 'projects' || input.tab === 'queue' ? input.tab : autoTab
+  const autoTab: TabId = s.initialTab === 'models' ? 'models' : s.activeQueue.length > 0 ? 'queue' : 'projects'
+  const tab: TabId = input.tab === 'projects' || input.tab === 'queue' || input.tab === 'models' ? input.tab : autoTab
   const query = str(input.query).toLowerCase(), status = input.status
   const activeAll = s.projects.filter(p => !p.archived)
   const archivedAll = s.projects.filter(p => p.archived)
@@ -309,7 +394,7 @@ export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
   const matchQuery = (p: Project) =>
     !query || [p.name, p.stage, ...p.repos.map(r => r.name)].some(name => name.toLowerCase().includes(query))
 
-  const filteredActive = tab === 'queue' ? [] : activeAll.filter(p => {
+  const filteredActive = tab !== 'projects' ? [] : activeAll.filter(p => {
     if (!matchQuery(p)) return false
     if (!status || status === 'all') return true
     if (status === 'planned') return p.plannedItems.length > 0
@@ -317,9 +402,9 @@ export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
     if (status === 'idle') return p.status === 'idle' || p.status === 'dormant'
     return p.status === status
   })
-  const filteredArchived = tab === 'queue' ? [] : archivedAll.filter(matchQuery)
-  const page = tab === 'queue' ? 0 : pageIndex(input.page, filteredActive.length)
-  const visibleProjects = filteredActive.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)
+  const filteredArchived = tab === 'projects' ? archivedAll.filter(matchQuery) : []
+  const page = tab === 'projects' ? pageIndex(input.page, filteredActive.length) : 0
+  const visibleProjects = tab === 'models' ? s.projects : filteredActive.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)
 
   const projectCounts = {
     total: activeAll.length,

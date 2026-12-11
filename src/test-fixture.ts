@@ -48,5 +48,12 @@ function scenario(initialTab = 'queue', empty = false) {
 export const scenarios = {
   focus: scenario('queue', false),
   empty: scenario('queue', true),
-  projects: scenario('projects', false)
+  projects: scenario('projects', false),
+  models: { storage: {
+    ...scenario('models').storage,
+    __mockSnapshot: { ...fixture, botLayers: [
+      { name: '项目', agent: 'antigravity', exists: true },
+      { name: '项目经理', agent: 'claude', exists: true }
+    ] }
+  } }
 }
