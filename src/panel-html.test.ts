@@ -61,10 +61,15 @@ test('Orca 原生无框极简 HTML 面板无页签、无常驻派活栏且无外
   assert.match(html, /html\.dark/)
   assert.match(html, /html\.light/)
   assert.doesNotMatch(html, /data-tab=/)
+  assert.doesNotMatch(html, /role="tablist"/)
+  assert.doesNotMatch(html, /VIEW_TABS/)
   assert.doesNotMatch(html, /<select\b/i)
   assert.doesNotMatch(html, /quick-box/)
   assert.doesNotMatch(html, /group-box/)
+  assert.match(html, /button, summary, input, textarea \{ outline: none \}/)
+  assert.match(html, /:focus-visible[\s\S]*?box-shadow:\s*0 0 0 1\.5px var\(--line-strong\)/)
   assert.match(html, /data-act="toggle-filter"/)
+  assert.match(html, /data-act="toggle-models"/)
   assert.match(html, /data-act="start-task"/)
   assert.doesNotMatch(html, /queue\.snooze/)
   assert.doesNotMatch(html, /queue\.setViewMode/)
@@ -93,9 +98,14 @@ test('HTML 面板接入强制队列、卡内 Grill me、多行输入与结项归
   assert.match(html, /window\.orca\.on\('theme'/)
 })
 
-test('第 3 个页签展示只读 Bot 层、施工与议会设置、项目覆写和防漏回传状态', () => {
+test('右上角齿轮进入模型设置，展示只读 Bot 层、施工与议会设置、项目覆写和防漏回传状态', () => {
   const html = readFileSync(htmlPath, 'utf8')
-  assert.match(html, /VIEW_TABS = \[\['queue', '队列'\], \['projects', '项目总账'\], \['models', '模型设置'\]\]/)
+  assert.doesNotMatch(html, /VIEW_TABS/)
+  assert.doesNotMatch(html, /role="tab"/)
+  assert.match(html, /data-act="toggle-models"[^>]*aria-pressed="\$\{ui\.tab === 'models'\}"/)
+  assert.match(html, /topbar-back[^>]*data-act="toggle-models"[\s\S]*?←[\s\S]*?模型设置/)
+  assert.match(html, /topbar-pill[^>]*data-act="switch-view" data-view="queue"[\s\S]*?待处理 \$\{s\.activeCount\}/)
+  assert.match(html, /topbar-title">待处理<\/h1>[\s\S]*?data-act="switch-view" data-view="projects"[^>]*>项目总账/)
   assert.match(html, /ui\.tab === 'models' \? renderModelsView\(s\)/)
 
   const layerRows = html.match(/const layerRows = s\.botLayers\.map\([\s\S]*?\.join\(''\);/)?.[0] ?? ''
@@ -114,4 +124,53 @@ test('第 3 个页签展示只读 Bot 层、施工与议会设置、项目覆写
   assert.match(html, /按项目单独覆写[\s\S]*?\$\{overrideRows\}[\s\S]*?modelControls\('override'[\s\S]*?projectPicker \+ rolePicker, addButton/)
   assert.match(html, /data-act="remove-model-override"[\s\S]*?data-act="add-model-override"/)
   assert.match(html, /<footer[^>]*class="model-footer[^>]*>防漏回传兜底：[^\n]*watchdogStats\.running[^\n]*watchdogStats\.triggeredCount/)
+})
+
+test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
+  const html = readFileSync(htmlPath, 'utf8')
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  let state: Record<string, unknown> = { activeCount: 0, tab: 'projects', page: 0, projects: [] }
+  const panel = runInNewContext(script + '\n({ loadView, render, ui });', {
+    document: { addEventListener() {}, getElementById: (id: string) => id === 'app' ? root : null },
+    window: { orca: { on() {}, plugin: { on() {}, request: () => Promise.resolve(state) } } },
+    setInterval() {}
+  })
+  await panel.loadView()
+  assert.match(root.innerHTML, /<h1 class="topbar-title">项目总账<\/h1>/)
+  assert.doesNotMatch(root.innerHTML, /待处理 \d+/)
+  assert.match(root.innerHTML, /data-act="toggle-filter"/)
+  assert.match(root.innerHTML, /data-act="toggle-models"/)
+
+  state = { activeCount: 2, tab: 'projects', page: 0, projects: [] }
+  panel.ui.selectedTab = 'projects'
+  panel.ui.showFilter = true
+  await panel.loadView()
+  assert.match(root.innerHTML, /topbar-pill[^>]*data-view="queue"[\s\S]*?待处理 2/)
+  assert.match(root.innerHTML, /class="filter-drawer"[\s\S]*?id="proj-search"[\s\S]*?class="filter-tabs"/)
+
+  state = {
+    activeCount: 2,
+    tab: 'models',
+    page: 0,
+    botName: '项目',
+    botLayers: [{ name: '项目', exists: true, agent: 'antigravity' }, { name: '项目经理', exists: true, agent: 'claude' }],
+    modelConfig: {
+      version: 1,
+      roles: {
+        backend: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
+        frontend: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'default' },
+        council: [{ id: 'chair', role: '主席', agent: 'antigravity', model: 'gemini-4-neon', effort: 'default' }]
+      },
+      projectOverrides: {}
+    },
+    watchdogStats: { running: true, triggeredCount: 1 },
+    projects: []
+  }
+  panel.ui.selectedTab = 'models'
+  await panel.loadView()
+  assert.match(root.innerHTML, /topbar-back[^>]*data-act="toggle-models"[\s\S]*?←[\s\S]*?模型设置/)
+  assert.match(root.innerHTML, /icon-btn on" data-act="toggle-models"/)
+  assert.doesNotMatch(root.innerHTML, /data-act="toggle-filter"/)
 })
