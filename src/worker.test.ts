@@ -4,11 +4,14 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 // @ts-ignore Node built-in
 import { join } from 'node:path'
+// @ts-ignore Node built-in
+import { randomUUID } from 'node:crypto'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { aggregate, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources, localState, parseProjectConfig, parseProjectGroups, parseQuestion } from './queue-core'
 import type { Row } from './queue-core'
 import { createWorker, loadBotMeta, loadModelConfig, loadProjectConfig, loadProjectGroups, resolveOrcaCli, saveModelConfig, saveProjectArchived, saveProjectStage } from './worker'
 import { fixture, scenarios } from './test-fixture'
+import { KernelClient } from './kernel-client'
 
 type WorkerArgs = Parameters<typeof createWorker>
 type TestWorkerOptions = NonNullable<WorkerArgs[5]> & {
@@ -22,15 +25,278 @@ const dualBotMeta: NonNullable<TestWorkerOptions['botMetaLoader']> = name => ({
   name, exists: name === '项目' || name === '项目经理', agent: name === '项目' ? 'antigravity' : 'claude'
 })
 
+function fakeKernel() {
+  const root = mkdtempSync(join(tmpdir(), 'project-queue-kernel-'))
+  const kernelConfigPath = join(root, 'client.json')
+  const token = randomUUID()
+  const url = 'http://127.0.0.1:7420'
+  writeFileSync(kernelConfigPath, JSON.stringify({ url, token }), 'utf8')
+  const project = (id: string, name: string, repoPath: string, status = 'active') =>
+    ({ id, name, repoPath, status, createdAt: 10, updatedAt: 20 })
+  const task = (id: string, status: string, priority = 0, queueOrder = 1) =>
+    ({ id, projectId: 'k-alpha', title: id, status, priority, queueOrder, createdAt: 10, updatedAt: 20 })
+  const decision = (id: string, taskId: string | null, createdAt: number) => ({
+    id, projectId: 'k-alpha', taskId, kind: 'decide', title: id, question: id + '？',
+    contextMd: '账本背景', options: [{ id: 'a', label: '采用 A', detail: '先试点' }, '采用 B'],
+    recommendedOption: 'a', status: 'open', answerText: null as string | null, answeredAt: null, createdAt
+  })
+  const projects = [project('k-alpha', 'alpha', '/repos/alpha'), project('k-empty', '无任务', '/repos/empty'),
+    project('k-archived', '已结项', '/repos/closed', 'archived')]
+  const tasks = [task('普通排队', 'queued'), task('高优先级', 'rework_queued', 2, 2),
+    task('另一条排队', 'queued', 0, 3), task('正在施工', 'running'), task('等待合并', 'ready_to_merge'),
+    task('失败任务', 'failed')]
+  const decisions = [decision('先确认/方案', '普通排队', 100), decision('再确认', '正在施工', 200), decision('独立问题', null, 300)]
+  const seen: { route: string; body: Record<string, unknown>; authenticated: boolean; format: string | null; redirect?: string }[] = []
+  const settings = { kernelConfigPath }
+  const controls = { offline: false, unauthorized: false, invalidResponse: false, conflict: false }
+  const fetcher: typeof fetch = async (input, init) => {
+    const address = new URL(String(input))
+    const route = (init?.method ?? 'GET') + ' ' + address.pathname
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    const headers = new Headers(init?.headers)
+    const authenticated = headers.get('Authorization') === 'Bearer ' + token
+    seen.push({ route, body, authenticated, format: headers.get('Content-Type'), redirect: init?.redirect })
+    if (controls.offline) throw new Error('网络异常 ' + token)
+    if (!authenticated || controls.unauthorized) return Response.json({ error: token }, { status: 401 })
+    if (controls.invalidResponse) return new Response('损坏的响应 ' + token)
+    const status = { status: 'ok', now: new Date().toISOString(),
+      activeTasks: tasks.filter(task => task.status === 'running').length,
+      pendingDecisions: decisions.filter(card => card.status === 'open').length }
+    switch (route) {
+      case 'GET /health': return Response.json(status)
+      case 'GET /api/projects': return Response.json(projects)
+      case 'GET /api/tasks': return Response.json({ tasks })
+      case 'GET /api/decisions': return Response.json(decisions.filter(card => card.status === 'open'))
+      case 'POST /api/tasks': {
+        const row = { ...task('new-' + tasks.length, 'queued', Number(body.priority ?? 0), tasks.length + 1),
+          projectId: body.projectId as string, title: body.title as string }
+        tasks.push(row)
+        return Response.json(row, { status: 201 })
+      }
+    }
+    const parts = address.pathname.split('/')
+    const id = decodeURIComponent(parts[3] ?? '')
+    if (parts[4] === 'answer') {
+      const card = decisions.find(card => card.id === id)
+      if (!card || typeof body.answer !== 'string') return Response.json({ error: token }, { status: 400 })
+      card.status = 'answered'
+      card.answerText = body.answer
+      return Response.json(card)
+    }
+    if (parts[4] === 'defer') {
+      const row = tasks.find(task => task.id === id)
+      if (!row || controls.conflict) return Response.json({ error: token }, { status: 409 })
+      row.queueOrder = Math.max(...tasks.map(task => task.queueOrder)) + 1
+      return Response.json({ queueOrder: row.queueOrder, deferCount: 1 })
+    }
+    return Response.json({ error: token }, { status: 404 })
+  }
+  const cleanup = () => rmSync(root, { recursive: true, force: true })
+  return { seen, token, url, kernelConfigPath, settings, controls, fetcher, projects, tasks, decisions, project, cleanup }
+}
+
+test('内核 HTTP 客户端携带授权，读取原始和包装列表，按真实协议答卡、入队和延后', async () => {
+  const kernel = fakeKernel()
+  try {
+    const api = await KernelClient.fromFile(kernel.kernelConfigPath, kernel.fetcher)
+    const { health, ledger } = await api.readLedger()
+    assert.equal(health.activeTasks, 1)
+    assert.equal(health.pendingDecisions, 3)
+    assert.deepEqual(ledger, { projects: kernel.projects, tasks: kernel.tasks, decisions: kernel.decisions })
+    await api.answerDecision('先确认/方案', '采用 A')
+    const task = { projectId: 'k-alpha', title: '新任务', spec: { description: '完整任务说明' }, priority: 2 }
+    const saved = await api.addTask(task)
+    assert.equal(saved.priority, 2)
+    const deferred = await api.deferTask('普通排队')
+    assert.ok(deferred.queueOrder > saved.queueOrder)
+    assert.deepEqual(kernel.seen.map(call => call.route), [
+      'GET /health', 'GET /api/projects', 'GET /api/tasks', 'GET /api/decisions',
+      'POST /api/decisions/' + encodeURIComponent('先确认/方案') + '/answer', 'POST /api/tasks',
+      'POST /api/tasks/' + encodeURIComponent('普通排队') + '/defer'
+    ])
+    assert.ok(kernel.seen.every(call => call.authenticated && call.redirect === 'error'))
+    assert.ok(kernel.seen.slice(4).every(call => call.format === 'application/json'))
+    assert.deepEqual(kernel.seen[4].body, { answer: '采用 A' })
+    assert.deepEqual(kernel.seen[5].body, task)
+    assert.deepEqual(kernel.seen[6].body, {})
+
+    kernel.controls.unauthorized = true
+    await assert.rejects(api.health(), /^Error: 内核请求未完成（HTTP 401）$/)
+    kernel.controls.unauthorized = false
+    kernel.controls.invalidResponse = true
+    await assert.rejects(api.listProjects(), /^Error: 内核返回的数据格式异常$/)
+    kernel.controls.offline = true
+    await assert.rejects(api.listDecisions(), /^Error: 暂时连不上编排内核$/)
+    writeFileSync(kernel.kernelConfigPath, '{"token": "' + kernel.token + '", "url": ', 'utf8')
+    await assert.rejects(KernelClient.fromFile(kernel.kernelConfigPath, kernel.fetcher), /^Error: 内核客户端配置格式无效$/)
+  } finally { kernel.cleanup() }
+})
+
+test('仅内核模式账本读写零 CLI，跳过按任务状态处理，回答后队头立即更新', async () => {
+  const kernel = fakeKernel()
+  const cli: string[][] = []
+  const w = await mountWorker(createTestWorker(async args => {
+    cli.push(args)
+    if (args[0] === 'bot') return { chats: [{ id: 'kernel-front', home: true }] }
+    return {}
+  }, { kernelFetch: kernel.fetcher }), { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    const queue = () => w.request('queue.getState')
+    const ledger = () => w.request('queue.getState', { tab: 'projects' })
+    const initial = await ledger()
+    assert.deepEqual(initial.kernelStatus, { mode: 'kernel', connected: true, url: kernel.url, activeTasks: 1, pendingDecisions: 3 })
+    assert.deepEqual(initial.projects.map(p => p.projectId), ['k-alpha', 'k-empty'])
+    assert.deepEqual(initial.archivedProjects.map(p => p.projectId), ['k-archived'])
+    const alpha = initial.projects[0]
+    assert.equal(alpha.source, 'kernel')
+    assert.deepEqual(alpha.plannedItems.map(t => t.title), ['高优先级', '普通排队', '另一条排队'])
+    assert.deepEqual(alpha.runningItems.map(t => t.title), ['正在施工'])
+    assert.deepEqual(alpha.waitingItems?.map(t => t.title), ['等待合并'])
+    assert.equal(alpha.recentClosed[0]?.status, 'failed')
+
+    const first = (await queue()).activeQueue[0]
+    const ref = (card: typeof first) => ({ itemNumber: card.number, botName: card.botName, decisionId: card.decisionId,
+      eventId: card.eventId, projectName: card.projectName, itemTitle: card.title, chatId: card.chatId })
+    assert.equal(first.decisionId, '先确认/方案')
+    assert.equal(first.projectId, 'k-alpha')
+    assert.equal(first.summary, '账本背景')
+    assert.deepEqual(first.replies.map(r => [r.label, r.recommended]), [['采用 A', true], ['采用 B', false]])
+    await w.request('queue.defer', ref(first))
+    const second = (await queue()).activeQueue[0]
+    assert.equal(second.decisionId, '再确认')
+    assert.deepEqual((await ledger()).projects[0].plannedItems.map(t => t.title), ['高优先级', '另一条排队', '普通排队'])
+    await w.request('queue.defer', ref(second))
+    const third = (await queue()).activeQueue[0]
+    assert.equal(third.decisionId, '独立问题')
+    assert.equal(kernel.seen.filter(call => call.route.endsWith('/defer')).length, 1)
+    await w.request('queue.respond', { ...ref(third), responseText: '直接执行' })
+    assert.equal(kernel.decisions[2].answerText, '直接执行')
+    assert.deepEqual((await queue()).activeQueue.map(c => c.decisionId), ['先确认/方案', '再确认'])
+    assert.equal((await queue()).kernelStatus?.pendingDecisions, 2)
+    assert.equal((await ledger()).projects[0].activeNeedsYouCount, 2)
+    await assert.rejects(w.request('queue.respond', { ...ref(third), responseText: '重复答案' }), /待办已更新/)
+
+    const added = await w.request('queue.addTask', { projectName: 'alpha', projectId: 'k-alpha', taskText: '回归验证' })
+    assert.match(added.message, /内核任务队列/)
+    assert.equal((await ledger()).projects[0].plannedItems.at(-1)?.title, '回归验证')
+    await w.request('queue.refresh')
+    assert.deepEqual((await queue()).activeQueue.map(c => c.decisionId), ['先确认/方案', '再确认'])
+    kernel.controls.conflict = true
+    await w.request('queue.defer', ref(first))
+    assert.equal((await queue()).activeQueue[0].decisionId, '再确认')
+    const longTask = '📌'.repeat(300)
+    await w.request('queue.addTask', { projectName: 'alpha', projectId: 'k-alpha', taskText: longTask })
+    const body = kernel.seen.at(-1)?.body
+    assert.equal(String(body?.title).length, 499)
+    assert.deepEqual(body?.spec, { description: longTask })
+    assert.deepEqual(cli, [])
+
+    await w.request('queue.grillItem', ref(first))
+    await w.request('queue.grill', { projectName: 'alpha', projectId: 'k-alpha' })
+    await w.request('queue.openChat', { source: 'kernel' })
+    assert.equal(cli.filter(args => args[0] === 'agent' && args[2] === 'orca_session_id:kernel-front').length, 2)
+    assert.ok(cli.some(args => args.includes('--focus')))
+    assert.equal((await queue()).activeCount, 2)
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
+function parallelBotCommands() {
+  let active = 0, peak = 0
+  const commands: string[][] = []
+  const run = async (args: string[]) => {
+    commands.push(args)
+    peak = Math.max(peak, ++active)
+    try {
+      await new Promise(resolve => setTimeout(resolve, 8))
+      const manager = args.includes('项目经理')
+      if (args[0] === 'repo') return { repos: [
+        { kind: 'git', path: '/repos/alpha', displayName: 'alpha Bot' },
+        { kind: 'git', path: '/repos/beta', displayName: '双 Bot 项目' }
+      ] }
+      if (args[0] === 'worktree') return { worktrees: [] }
+      if (args[1] === 'chats') return { chats: [{ home: true, id: manager ? 'manager-home' : 'front-home' }] }
+      return { items: [{
+        number: 1, title: manager ? 'alpha Bot 镜像卡' : '双 Bot 项目待办', status: 'needs_you', createdAt: 15,
+        decisionId: manager ? '先确认/方案' : undefined, lastEventId: manager ? 'manager-event' : 'front-event'
+      }] }
+    } finally { active-- }
+  }
+  return { commands, run, peak: () => peak }
+}
+
+test('默认混合模式按仓库合并、按 ID 去重，内核离线时保留双 Bot，CLI 最多两路', async () => {
+  const kernel = fakeKernel()
+  const cli = parallelBotCommands()
+  kernel.projects.push(kernel.project('k-same-name', '双 Bot 项目', '/repos/unrelated'))
+  const w = await mountWorker(createTestWorker(cli.run, { botMetaLoader: dualBotMeta, kernelFetch: kernel.fetcher }),
+    { host: mockHost({ settings: kernel.settings }) })
+  try {
+    const projects = await w.request('queue.getState', { tab: 'projects' })
+    assert.equal(projects.kernelStatus?.mode, 'hybrid')
+    assert.equal(projects.projects.filter(p => p.name === 'alpha Bot').length, 0)
+    assert.equal(projects.projects.find(p => p.projectId === 'k-alpha')?.botProjectName, 'alpha Bot')
+    assert.equal(projects.projects.filter(p => p.name === '双 Bot 项目').length, 2)
+    const online = await w.request('queue.getState')
+    assert.equal(online.activeCount, 4)
+    assert.deepEqual(online.activeQueue.map(card => card.source), ['bot', 'kernel'])
+    assert.equal(cli.commands.length, 6)
+    assert.equal(cli.peak(), 2)
+
+    await w.request('queue.addTask', { projectName: '双 Bot 项目', projectId: 'k-same-name', taskText: '指定内核项目' })
+    assert.equal(kernel.tasks.at(-1)?.projectId, 'k-same-name')
+    assert.equal(cli.commands.length, 6)
+    kernel.controls.offline = true
+    await w.request('queue.refresh')
+    const fallback = await w.request('queue.getState')
+    assert.equal(fallback.kernelStatus?.connected, false)
+    assert.match(fallback.kernelStatus?.error ?? '', /暂时连不上编排内核/)
+    assert.equal(fallback.activeCount, 2)
+    assert.ok(fallback.activeQueue.every(card => card.source === 'bot'))
+    assert.equal((await w.request('queue.getState', { tab: 'projects' })).projects.length, 2)
+    assert.ok(!JSON.stringify(fallback).includes(kernel.token))
+    assert.equal(cli.commands.length, 12)
+    assert.equal(cli.peak(), 2)
+
+    kernel.controls.offline = false
+    await w.request('queue.refresh')
+    assert.equal((await w.request('queue.getState')).activeCount, 4)
+    assert.equal((await w.request('queue.getState')).kernelStatus?.connected, true)
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
+test('仅双 Bot 模式保持旧读取路径，六条 CLI 最多两路且无内核请求', async () => {
+  const cli = parallelBotCommands()
+  const kernel = fakeKernel()
+  const w = await mountWorker(createTestWorker(cli.run, { botMetaLoader: dualBotMeta, kernelFetch: kernel.fetcher }),
+    { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'bots' } }) })
+  try {
+    assert.equal((await w.request('queue.getState')).activeCount, 2)
+    assert.equal((await w.request('queue.getState')).kernelStatus, undefined)
+    assert.equal(cli.commands.length, 6)
+    assert.equal(cli.peak(), 2)
+    assert.deepEqual(kernel.seen, [])
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
 function createTestWorker(run: NonNullable<WorkerArgs[0]>, {
   clock, readConfig = () => ({ groups: DEFAULT_GROUPS, stages: {}, archived: [] }),
   writeStage = () => { throw new Error('测试需要注入阶段写入器') },
   writeArchived = () => { throw new Error('测试需要注入归档写入器') },
   botMetaLoader = name => ({ name, exists: name === '项目', agent: 'antigravity' }),
   modelConfigLoader = () => ({ config: defaultModelConfig() }),
-  modelConfigSaver = () => { throw new Error('测试需要注入模型配置写入器') }
+  modelConfigSaver = () => { throw new Error('测试需要注入模型配置写入器') },
+  kernelFetch = async () => { throw new Error('测试需要注入内核连接') }
 }: TestWorkerOptions = {}) {
-  return createWorker(run, clock, readConfig, writeStage, writeArchived, { botMetaLoader, modelConfigLoader, modelConfigSaver })
+  return createWorker(run, clock, readConfig, writeStage, writeArchived, { botMetaLoader, modelConfigLoader, modelConfigSaver, kernelFetch })
 }
 
 test('识别决策、验收、Grill 盘点与盘清确认四类卡片并提取推荐项', () => {

@@ -1,4 +1,5 @@
 import type { BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueLocalState, Reply, QueueView, ViewRequest, Snapshot } from './protocol'
+import type { KernelDecision, KernelLedger } from './kernel-client'
 
 export type Row = Record<string, unknown>
 export type Sources = { repos: Row[]; items: Row[]; chats: Row[]; worktrees: Row[] }
@@ -59,7 +60,7 @@ export function parseQuestion(value: unknown, title: string, description = '') {
 
 export function localState(value?: unknown): QueueLocalState {
   const data = object(value)
-  const queueKey = /^(?:.+:)?\d+$/
+  const queueKey = /^(?:(?:.+:)?\d+|kernel\/[\s\S]+)$/
   const numbers = (map: unknown) => Object.fromEntries(Object.entries(object(map)).filter(([id, v]) => queueKey.test(id) && time(v) > 0)) as Record<string, number>
   const pendingHandled: QueueLocalState['pendingHandled'] = {}
   for (const [id, v] of Object.entries(object(data.pendingHandled))) {
@@ -86,6 +87,9 @@ export function localState(value?: unknown): QueueLocalState {
 export const belongsTo = (r: Row, frontBot: string) => str(r.__botName) || frontBot
 export const itemKey = (number: number, botName: string, frontBot: string) =>
   botName === frontBot ? String(number) : botName + ':' + number
+
+export const cardKey = (card: QueueCard, frontBot: string) =>
+  card.decisionId !== undefined ? 'kernel/' + card.decisionId : itemKey(card.number, card.botName, frontBot)
 
 export function deferItem(state: QueueLocalState, key: string | number, now: number) {
   state.tailOrder[key] = Math.max(now, 1 + Math.max(0, ...Object.values(state.tailOrder)))
@@ -185,6 +189,120 @@ function newProject(name: string, primaryBotName: string): Project {
   }
 }
 
+const projectRank: Project['status'][] = ['needs_you', 'running', 'paused', 'idle', 'dormant']
+const byProjectStatus = (a: Project, b: Project) => projectRank.indexOf(a.status) - projectRank.indexOf(b.status)
+const repoKey = (path: string) => {
+  const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '')
+  return /^(?:[a-z]:|\/\/)/i.test(normalized) ? normalized.toLowerCase() : normalized
+}
+
+const kernelKinds: Record<CardKind, string> = {
+  decide: '等你决策', review: '等你验收', grill: 'Grill me 盘点中', grill_confirm: '盘清确认'
+}
+
+function kernelQuestion(decision: KernelDecision) {
+  const options: unknown[] = Array.isArray(decision.options) ? decision.options : []
+  const replies: Reply[] = options.flatMap(option => {
+    const row = object(option)
+    const label = typeof option === 'string' ? option : str(row.label) || str(row.text) || str(row.value)
+    return label ? [{ label, detail: str(row.detail) || str(row.description),
+      recommended: row.recommended === true || (decision.recommendedOption != null &&
+        [label, row.id, row.value].includes(decision.recommendedOption)) }] : []
+  })
+  const kind = Object.hasOwn(kernelKinds, decision.kind) ? decision.kind as CardKind : 'decide'
+  return { kind, kindLabel: kernelKinds[kind], replies, question: decision.question, summary: decision.contextMd }
+}
+
+type KernelSource = { ledger: KernelLedger; numberFor: (id: string) => number; complete: boolean }
+
+function mergeKernel(
+  snapshot: Snapshot, state: QueueLocalState, { ledger, numberFor, complete }: KernelSource, now: number,
+  pathExists: (path: string) => boolean, botPaths: Map<string, Set<Project>>
+) {
+  const kernelProjects = new Map<string, Project>()
+  const merged = new Map<Project, Project>()
+  const pathCounts = new Map<string, number>()
+  for (const project of ledger.projects) {
+    const key = repoKey(project.repoPath)
+    pathCounts.set(key, (pathCounts.get(key) ?? 0) + 1)
+  }
+  const botStatuses = new Map<Project, Project['status']>()
+  for (const row of ledger.projects) {
+    if (kernelProjects.has(row.id)) continue
+    const path = row.repoPath.replace(/[/\\]+$/, '')
+    const key = repoKey(row.repoPath)
+    const candidates = botPaths.get(key)
+    const bot = path && pathCounts.get(key) === 1 && candidates?.size === 1 ? [...candidates][0] : undefined
+    // One Bot group can contain multiple repositories. Keep it intact when it could match multiple kernel projects.
+    const matched = bot && bot.repos.length === 1 ? bot : undefined
+    const project: Project = {
+      ...(matched ?? newProject(row.name, snapshot.botName)), name: row.name, source: 'kernel', projectId: row.id,
+      botProjectName: matched?.name,
+      runningItems: [...(matched?.runningItems ?? [])], plannedItems: [...(matched?.plannedItems ?? [])],
+      recentClosed: [...(matched?.recentClosed ?? [])],
+      repos: matched?.repos ?? (path ? [{ name: path.split(/[/\\]/).pop() || path, hasAgentsMd: pathExists(path + '/AGENTS.md') }] : []),
+      lastActiveAt: Math.max(row.createdAt, row.updatedAt, matched?.lastActiveAt ?? 0),
+      archived: row.status === 'archived' || matched?.archived === true,
+      ledgerArchived: row.status === 'archived'
+    }
+    kernelProjects.set(row.id, project)
+    if (matched) {
+      merged.set(matched, project)
+      botStatuses.set(project, matched.status)
+    }
+  }
+
+  const decisionIds = new Set<string>(), taskIds = new Set<string>()
+  for (const decision of ledger.decisions) {
+    const project = kernelProjects.get(decision.projectId)
+    if (!project || decision.status !== 'open' || decisionIds.has(decision.id)) continue
+    decisionIds.add(decision.id)
+    project.activeNeedsYouCount++
+    project.lastActiveAt = Math.max(project.lastActiveAt, decision.createdAt)
+    snapshot.activeQueue.push({
+      source: 'kernel', decisionId: decision.id, projectId: project.projectId, taskId: decision.taskId ?? undefined,
+      number: numberFor(decision.id), eventId: decision.id, botName: snapshot.botName,
+      title: decision.title, projectName: project.name, chatId: snapshot.homeChatId, at: decision.createdAt,
+      decisionCount: 1, grillWaiting: false, grillNote: '', ...kernelQuestion(decision)
+    })
+  }
+  if (complete) for (const id of Object.keys(state.tailOrder)) {
+    if (id.startsWith('kernel/') && !decisionIds.has(id.slice(7))) delete state.tailOrder[id]
+  }
+  const tasks = [...ledger.tasks].sort((a, b) =>
+    b.priority - a.priority || a.queueOrder - b.queueOrder || a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+  for (const [index, task] of tasks.entries()) {
+    const project = kernelProjects.get(task.projectId)
+    if (!project || taskIds.has(task.id)) continue
+    taskIds.add(task.id)
+    const item: ItemSummary = {
+      source: 'kernel', number: index + 1, title: task.title, status: task.status,
+      at: Math.max(task.createdAt, task.updatedAt)
+    }
+    project.lastActiveAt = Math.max(project.lastActiveAt, item.at)
+    if (['claimed', 'running', 'verifying', 'merging'].includes(task.status)) project.runningItems.push(item)
+    else if (['queued', 'rework_queued'].includes(task.status)) project.plannedItems.push(item)
+    else if (['done', 'failed', 'cancelled'].includes(task.status)) project.recentClosed.push(item)
+    else (project.waitingItems ??= []).push(item)
+  }
+
+  for (const project of kernelProjects.values()) {
+    project.status = project.activeNeedsYouCount ? 'needs_you'
+      : project.runningItems.length || project.activeWorkers.length ? 'running'
+      : project.plannedItems.length || project.waitingItems?.length ? 'paused' : 'dormant'
+    const botStatus = botStatuses.get(project)
+    if (botStatus && projectRank.indexOf(botStatus) < projectRank.indexOf(project.status))
+      project.status = botStatus
+    if (project.status === 'dormant' && project.recentClosed.length) project.status = 'idle'
+    project.runningItems.sort((a, b) => b.at - a.at)
+    project.recentClosed = project.recentClosed.sort((a, b) => b.at - a.at).slice(0, 5)
+    project.staleDays = project.lastActiveAt > 0 ? Math.max(0, Math.floor((now - project.lastActiveAt) / 86400000)) : -1
+    project.isStale = !project.archived && (project.status === 'idle' || project.status === 'dormant') &&
+      (project.staleDays < 0 || project.staleDays >= snapshot.staleThresholdDays)
+  }
+  snapshot.projects = [...snapshot.projects.filter(project => !merged.has(project)), ...kernelProjects.values()]
+}
+
 const needsYou = (r: Row) => r.status === 'needs_you' || r.status === 'needs-you'
 export const homeChatFor = (chats: Row[], targetBot: string, frontBot: string) =>
   str(chats.find(c => c.home && !c.closed && belongsTo(c, frontBot) === targetBot)?.id) || null
@@ -193,7 +311,8 @@ export function aggregate(
   data: Sources, previous: QueueLocalState, now: number, pathExists: (path: string) => boolean,
   botName = '项目', itemsComplete = true, projectGroups: ProjectGroup[] = DEFAULT_GROUPS,
   stages: Record<string, string> = {}, staleThresholdDays = 2, archived: string[] = [],
-  layers: { botLayers?: BotLayerInfo[]; modelConfig?: ModelConfig; watchdogRunning?: boolean } = {}
+  layers: { botLayers?: BotLayerInfo[]; modelConfig?: ModelConfig; watchdogRunning?: boolean;
+    kernel?: KernelSource; useBots?: boolean } = {}
 ) {
   const state = localState(previous)
   const botLayers = layers.botLayers ?? [
@@ -204,10 +323,14 @@ export function aggregate(
   const projects = new Map<string, Project>()
   const terms = new Map<string, Project>()
   const repos = new Map<string, Project>()
+  const botPaths = new Map<string, Set<Project>>()
   const trees = new Map<string, Project>()
   const chats = new Map<string, Project>()
   const knownChats = new Set<string>()
   const projectChats = new Map<Project, Map<string, string>>()
+  const ledgerProjects = new Set(layers.kernel?.ledger.projects.map(project => project.id))
+  const ledgerDecisions = new Set(layers.kernel?.ledger.decisions
+    .filter(decision => decision.status === 'open' && ledgerProjects.has(decision.projectId)).map(decision => decision.id))
   const chatKey = (owner: string, id: string) => JSON.stringify([owner, id])
   const getProject = (name: string) => {
     if (!projects.has(name)) projects.set(name, newProject(name, defaultOwner))
@@ -222,6 +345,9 @@ export function aggregate(
     const group = projectGroups.find(g => g.members.some(member => labels.includes(member)))
     const project = getProject(group?.name || display)
     project.repos.push({ name, hasAgentsMd: pathExists(path + '/AGENTS.md') })
+    const key = repoKey(path), samePath = botPaths.get(key) ?? new Set<Project>()
+    samePath.add(project)
+    botPaths.set(key, samePath)
     if (str(repo.id)) repos.set(str(repo.id), project)
     for (const term of [...labels, ...(group?.terms ?? [])]) terms.set(term, project)
   }
@@ -295,6 +421,7 @@ export function aggregate(
     if (!needsYou(item)) continue
     const key = itemKey(number, owner, botName)
     live.add(key)
+    if (ledgerDecisions.has(str(item.decisionId))) continue
     hasNeeds.add(p)
     const eventId = str(item.lastEventId)
 
@@ -314,7 +441,7 @@ export function aggregate(
     }
     const grillState = state.grilling[key]
     const card: QueueCard = {
-      number, title, eventId, projectName: p.name, botName: owner,
+      number, title, eventId, projectName: p.name, botName: owner, source: 'bot',
       chatId: knownChats.has(ownerChatKey) ? chatId : projectChats.get(p)?.get(owner) ?? null,
       at: time(object(item.question).at) || time(item.createdAt) || info.at,
       grillWaiting: Boolean(grillState),
@@ -325,16 +452,9 @@ export function aggregate(
     p.activeNeedsYouCount++
   }
 
-  if (itemsComplete) for (const map of [state.pendingHandled, state.tailOrder, state.grilling]) {
-    for (const id of Object.keys(map)) if (!live.has(id)) delete map[id]
+  if (itemsComplete && layers.useBots !== false) for (const map of [state.pendingHandled, state.tailOrder, state.grilling]) {
+    for (const id of Object.keys(map)) if (!id.startsWith('kernel/') && !live.has(id)) delete map[id]
   }
-
-  const isLiveGrill = (c: QueueCard) => !c.grillWaiting && (c.kind === 'grill' || c.kind === 'grill_confirm')
-  activeQueue.sort((a, b) => {
-    const x = state.tailOrder[itemKey(a.number, a.botName, botName)] || 0
-    const y = state.tailOrder[itemKey(b.number, b.botName, botName)] || 0
-    return Number(!!x) - Number(!!y) || x - y || Number(!isLiveGrill(a)) - Number(!isLiveGrill(b)) || a.at - b.at || a.number - b.number
-  })
 
   const threshold = Math.max(1, Math.min(30, Math.floor(staleThresholdDays) || 2))
   const stageLookup = new Map<string, string>()
@@ -342,6 +462,7 @@ export function aggregate(
   const archivedLookup = new Set(archived.map(s => s.toLowerCase()))
 
   for (const p of projects.values()) {
+    p.source = 'bot'
     p.status = hasNeeds.has(p) ? 'needs_you' : p.activeWorkers.length || p.runningItems.length ? 'running'
       : waiting.has(p) || p.plannedItems.length ? 'paused' : p.recentClosed.length ? 'idle' : 'dormant'
     p.plannedItems.sort((a, b) => a.at - b.at || a.number - b.number)
@@ -364,14 +485,22 @@ export function aggregate(
       p.isStale = inactive && p.repos.length > 0
     }
   }
-  const rank = ['needs_you', 'running', 'paused', 'idle', 'dormant']
   const snapshot: Snapshot = {
     botName, managerBotName, managerBotExists, managerHomeChatId, botLayers, activeQueue, homeChatId,
     modelConfig: layers.modelConfig ?? defaultModelConfig(),
     watchdogStats: { running: layers.watchdogRunning === true, triggeredCount: state.watchdogTriggeredCount ?? 0 },
-    projects: [...projects.values()].sort((a, b) => rank.indexOf(a.status) - rank.indexOf(b.status) || Number(b.isStale) - Number(a.isStale) || a.name.localeCompare(b.name)),
+    projects: [...projects.values()],
     warnings: [], initialTab: 'queue', revision: 0, staleThresholdDays: threshold
   }
+  if (layers.kernel) mergeKernel(snapshot, state, layers.kernel, now, pathExists, botPaths)
+  const isLiveGrill = (c: QueueCard) => c.source !== 'kernel' && !c.grillWaiting && (c.kind === 'grill' || c.kind === 'grill_confirm')
+  snapshot.activeQueue.sort((a, b) => {
+    const x = state.tailOrder[cardKey(a, botName)] || 0
+    const y = state.tailOrder[cardKey(b, botName)] || 0
+    return Number(!!x) - Number(!!y) || x - y || Number(!isLiveGrill(a)) - Number(!isLiveGrill(b)) ||
+      a.at - b.at || (a.decisionId !== undefined && b.decisionId !== undefined ? a.decisionId.localeCompare(b.decisionId) : a.number - b.number)
+  })
+  snapshot.projects.sort((a, b) => byProjectStatus(a, b) || Number(b.isStale) - Number(a.isStale) || a.name.localeCompare(b.name))
   return { state, snapshot }
 }
 

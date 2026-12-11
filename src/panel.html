@@ -197,6 +197,15 @@ html.light {
   border-color: var(--line-strong);
   color: var(--fg);
 }
+.kernel-pill {
+  white-space: nowrap;
+}
+.kernel-pill .dot { flex-shrink: 0 }
+.source-label {
+  color: var(--faint);
+  font-size: 11px;
+  white-space: nowrap;
+}
 .topbar-meta {
   font-size: 12px;
   color: var(--faint);
@@ -569,6 +578,7 @@ html.light {
 .q-ctx { font-size: 12px; color: var(--faint) }
 .q-headline { font-size: 17px; font-weight: 600; line-height: 1.42; letter-spacing: -.015em; color: var(--fg) }
 .q-desc { font-size: 13px; color: var(--muted); line-height: 1.6 }
+.q-desc.kernel-context { white-space: pre-wrap; overflow-wrap: anywhere }
 
 .opt-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px }
 .opt-row {
@@ -1206,7 +1216,7 @@ async function acceptUpdate(upd) {
 }
 
 function draftKey(c) {
-  return JSON.stringify([c.botName, c.number, c.eventId]);
+  return JSON.stringify([c.source, c.botName, c.number, c.eventId]);
 }
 
 function autosize(el) {
@@ -1220,12 +1230,12 @@ function submitDraft(num, key, rawText) {
   if (!c || !text || ui.busy) return;
   void runAction(async () => {
     const upd = await request('queue.respond', {
-      itemNumber: c.number, botName: c.botName, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
+      itemNumber: c.number, botName: c.botName, decisionId: c.decisionId, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
       chatId: c.chatId, responseText: text
     });
     delete ui.drafts[key];
     await acceptUpdate(upd);
-    showNotice(c.kind === 'grill' ? '已补充，正在继续盘点…' : '已发送');
+    showNotice(c.source === 'kernel' ? '已答复内核决策卡' : c.kind === 'grill' ? '已补充，正在继续盘点…' : '已发送');
   });
 }
 
@@ -1233,9 +1243,26 @@ function findCard(num) {
   return (ui.view && ui.view.activeQueue || []).find(c => c.number === num) || null;
 }
 
-function findProject(name) {
+function projectKey(p) {
+  return p.projectId === undefined ? p.name : JSON.stringify(['kernel', p.projectId]);
+}
+
+function findProject(key) {
   if (!ui.view) return null;
-  return [...(ui.view.projects || []), ...(ui.view.archivedProjects || [])].find(p => p.name === name) || null;
+  return [...(ui.view.projects || []), ...(ui.view.archivedProjects || [])].find(p => projectKey(p) === key) || null;
+}
+
+function sourceLabel(source, mixed = false) {
+  return source ? `<span class="source-label">${source === 'kernel' ? (mixed ? '内核 · Bot' : '内核') : 'Bot'}</span>` : '';
+}
+
+function kernelPill(status) {
+  if (!status || status.mode === 'bots') return '';
+  const label = status.connected ? '内核已连接' : status.mode === 'hybrid' ? '双 Bot 后备' : '内核未连接';
+  const detail = status.connected
+    ? [status.url, '内核运行 ' + status.activeTasks + ' · 待决策 ' + status.pendingDecisions].filter(Boolean).join(' · ')
+    : status.error || '暂时连不上编排内核';
+  return `<span class="topbar-pill kernel-pill" title="${esc(detail)}"><span class="dot ${status.connected ? 'blue' : 'amber'}"></span>${label}</span>`;
 }
 
 function statusGlyph(p) {
@@ -1253,10 +1280,11 @@ function projectSummary(p) {
     const w = p.activeWorkers[0];
     const r = p.runningItems[0];
     if (w) return w.title;
-    if (r) return `#${r.number} ${cleanTitle(r.title)}`;
+    if (r) return r.source === 'kernel' ? cleanTitle(r.title) : `#${r.number} ${cleanTitle(r.title)}`;
   }
   if (p.stage) return p.stage;
-  if (p.plannedItems.length) return `#${p.plannedItems[0].number} ${cleanTitle(p.plannedItems[0].title)}`;
+  const next = p.plannedItems[0] || p.waitingItems?.[0];
+  if (next) return next.source === 'kernel' ? cleanTitle(next.title) : `#${next.number} ${cleanTitle(next.title)}`;
   if (p.recentClosed.length) return cleanTitle(p.recentClosed[0].title);
   return '暂未启动';
 }
@@ -1271,87 +1299,102 @@ function rightMeta(p, isArchived) {
   }
   if (p.status === 'needs_you') return `<span class="meta-txt amber">等你处理</span>`;
   if (p.plannedItems.length) return `<span class="meta-txt">排队 ${p.plannedItems.length}</span>`;
+  if (p.waitingItems?.length) return `<span class="meta-txt">暂停或待推进 ${p.waitingItems.length}</span>`;
   if (p.isStale) return `<span class="meta-txt coral">${p.staleDays > 0 ? p.staleDays + '天未动' : '久未开工'}</span>`;
   return p.lastActiveAt ? `<span class="meta-txt">${esc(relTime(p.lastActiveAt))}</span>` : '';
 }
 
 function renderProjectRow(p, isArchived) {
-  const open = Boolean(ui.openRows[p.name]);
+  const key = projectKey(p);
+  const open = Boolean(ui.openRows[key]);
   const hasRepos = p.repos && p.repos.length > 0;
-  const editing = ui.editingStage === p.name;
-  const adding = ui.addingTaskFor === p.name;
+  const botProject = p.source !== 'kernel' || Boolean(p.botProjectName);
+  const canArchive = botProject && !p.ledgerArchived;
+  const editing = ui.editingStage === key;
+  const adding = ui.addingTaskFor === key;
+  const taskTag = i => i.source === 'kernel' ? sourceLabel(i.source) : `<span class="mono-id">#${i.number}</span>`;
 
   let bodyHtml = '';
   if (open) {
     const stageVal = editing
       ? `<div class="inline-form">
-          <input class="inline-inp" data-stage-input="${esc(p.name)}" value="${esc(ui.stageDraft)}" placeholder="当前大阶段（留空清除）" ${ui.busy ? 'disabled' : ''}>
-          <button class="btn solid xs" data-act="save-stage" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>保存</button>
+          <input class="inline-inp" data-stage-input="${esc(key)}" value="${esc(ui.stageDraft)}" placeholder="当前大阶段（留空清除）" ${ui.busy ? 'disabled' : ''}>
+          <button class="btn solid xs" data-act="save-stage" data-proj="${esc(key)}" ${ui.busy ? 'disabled' : ''}>保存</button>
           <button class="btn ghost xs" data-act="cancel-stage">取消</button>
         </div>`
       : `<div class="stage-text">
           <span style="${p.stage ? '' : 'color:var(--faint)'}">${esc(p.stage || '未记录')}</span>
-          <button class="btn ghost xs" data-act="edit-stage" data-proj="${esc(p.name)}" data-stage="${esc(p.stage || '')}">${p.stage ? '编辑' : '记录'}</button>
+          <button class="btn ghost xs" data-act="edit-stage" data-proj="${esc(key)}" data-stage="${esc(p.stage || '')}">${p.stage ? '编辑' : '记录'}</button>
         </div>`;
 
     const addTaskRow = adding
       ? `<div class="kv-row"><div class="kv-k">新派活</div><div class="kv-v"><div class="inline-form">
-          <input class="inline-inp" data-task-input="${esc(p.name)}" value="${esc(ui.taskDraft)}" placeholder="一句话描述要做的事，回车入队…" ${ui.busy ? 'disabled' : ''}>
-          <button class="btn solid xs" data-act="submit-task" data-proj="${esc(p.name)}" ${ui.busy || !ui.taskDraft.trim() ? 'disabled' : ''}>入队</button>
+          <input class="inline-inp" data-task-input="${esc(key)}" value="${esc(ui.taskDraft)}" placeholder="一句话描述要做的事，回车入队…" ${ui.busy ? 'disabled' : ''}>
+          <button class="btn solid xs" data-act="submit-task" data-proj="${esc(key)}" ${ui.busy || !ui.taskDraft.trim() ? 'disabled' : ''}>入队</button>
           <button class="btn ghost xs" data-act="cancel-task">取消</button>
         </div></div></div>` : '';
 
     const runningBlock = (p.runningItems.length || p.activeWorkers.length)
       ? `<div class="kv-row"><div class="kv-k">进行中</div><div class="kv-v"><div class="flat-list">
-          ${p.runningItems.map(i => `<div class="flat-item"><span class="flat-main"><span class="mono-id">#${i.number}</span><span>${esc(cleanTitle(i.title))}</span></span><span class="meta-txt">${esc(relTime(i.at))}</span></div>`).join('')}
+          ${p.runningItems.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span><span class="meta-txt">${esc(relTime(i.at))}</span></div>`).join('')}
           ${p.activeWorkers.map(w => `<div class="flat-item"><span class="flat-main"><span class="mono-id">${esc(w.agent === 'antigravity' ? 'AGY' : w.agent === 'codex' ? 'Codex' : w.agent)}</span><span>${esc(w.title)}</span></span></div>`).join('')}
         </div></div></div>` : '';
 
     const plannedBlock = p.plannedItems.length
       ? `<div class="kv-row"><div class="kv-k">排队</div><div class="kv-v"><div class="flat-list">
-          ${p.plannedItems.map(i => `<div class="flat-item"><span class="flat-main"><span class="mono-id">#${i.number}</span><span>${esc(cleanTitle(i.title))}</span></span></div>`).join('')}
+          ${p.plannedItems.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span></div>`).join('')}
+        </div></div></div>` : '';
+
+    const waitingBlock = p.waitingItems?.length
+      ? `<div class="kv-row"><div class="kv-k">暂停或待推进</div><div class="kv-v"><div class="flat-list">
+          ${p.waitingItems.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span><span class="meta-txt">${i.status === 'paused' ? '已暂停' : i.status === 'ready_to_merge' ? '待合并' : '待决策'}</span></div>`).join('')}
         </div></div></div>` : '';
 
     const closedBlock = p.recentClosed.length
-      ? `<div class="kv-row"><div class="kv-k">已完成</div><div class="kv-v"><div class="flat-list">
-          ${p.recentClosed.map(i => `<div class="flat-item"><span class="flat-main"><span class="mono-id">#${i.number}</span><span style="color:var(--muted)">${esc(cleanTitle(i.title))}</span></span><span class="meta-txt">${esc(relTime(i.at))}</span></div>`).join('')}
+      ? `<div class="kv-row"><div class="kv-k">${p.source === 'kernel' ? '最近结束' : '已完成'}</div><div class="kv-v"><div class="flat-list">
+          ${p.recentClosed.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span style="color:var(--muted)">${esc(cleanTitle(i.title))}</span></span><span class="meta-txt">${i.status === 'failed' ? '失败 · ' : i.status === 'cancelled' ? '已取消 · ' : ''}${esc(relTime(i.at))}</span></div>`).join('')}
         </div></div></div>` : '';
 
     const repoBlock = hasRepos
       ? `<div class="kv-row"><div class="kv-k">仓库</div><div class="kv-v"><span class="repo-txt">${esc(p.repos.map(r => r.name).join(' · '))}</span></div></div>` : '';
 
+    const chat = p.primaryChatId
+      ? `data-chat="${esc(p.primaryChatId)}" data-bot="${esc(p.primaryBotName)}"`
+      : p.source === 'kernel' ? 'data-source="kernel"' : '';
+    const openChat = chat ? `<button class="btn xs" data-act="open-chat" ${chat} ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : '';
     const opsBlock = isArchived
       ? `<div class="ops-row">
-          <button class="btn xs" data-act="set-archived" data-proj="${esc(p.name)}" data-arch="0" ${ui.busy ? 'disabled' : ''}>恢复活跃</button>
-          ${p.primaryChatId ? `<button class="btn xs" data-act="open-chat" data-chat="${esc(p.primaryChatId)}" data-bot="${esc(p.primaryBotName)}" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
+          ${canArchive ? `<button class="btn xs" data-act="set-archived" data-proj="${esc(key)}" data-arch="0" ${ui.busy ? 'disabled' : ''}>恢复活跃</button>` : ''}
+          ${openChat}
         </div>`
       : `<div class="ops-row">
-          ${p.primaryChatId ? `<button class="btn xs" data-act="open-chat" data-chat="${esc(p.primaryChatId)}" data-bot="${esc(p.primaryBotName)}" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
-          ${hasRepos ? `<button class="btn xs" data-act="start-task" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>+ 派活</button>` : ''}
-          ${hasRepos ? `<button class="btn xs" data-act="grill-proj" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>${SPARK}<span>盘一盘</span></button>` : ''}
-          ${hasRepos ? `<button class="btn xs" data-act="review-status" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>复盘</button>` : ''}
-          <button class="btn xs subtle" data-act="set-archived" data-proj="${esc(p.name)}" data-arch="1" ${ui.busy ? 'disabled' : ''}>归档</button>
+          ${openChat}
+          ${hasRepos || p.source === 'kernel' ? `<button class="btn xs" data-act="start-task" data-proj="${esc(key)}" ${ui.busy ? 'disabled' : ''}>+ 派活</button>
+            <button class="btn xs" data-act="grill-proj" data-proj="${esc(key)}" ${ui.busy ? 'disabled' : ''}>${SPARK}<span>盘一盘</span></button>` : ''}
+          ${hasRepos && botProject ? `<button class="btn xs" data-act="review-status" data-proj="${esc(key)}" ${ui.busy ? 'disabled' : ''}>复盘</button>` : ''}
+          ${canArchive ? `<button class="btn xs subtle" data-act="set-archived" data-proj="${esc(key)}" data-arch="1" ${ui.busy ? 'disabled' : ''}>归档</button>` : ''}
         </div>`;
 
     bodyHtml = `<div class="prow-body">
-      <div class="kv-row"><div class="kv-k">阶段</div><div class="kv-v">${stageVal}</div></div>
-      ${addTaskRow}${runningBlock}${plannedBlock}${closedBlock}${repoBlock}
+      ${botProject ? `<div class="kv-row"><div class="kv-k">阶段</div><div class="kv-v">${stageVal}</div></div>` : ''}
+      ${addTaskRow}${runningBlock}${plannedBlock}${waitingBlock}${closedBlock}${repoBlock}
       <div class="kv-row"><div class="kv-k">操作</div><div class="kv-v">${opsBlock}</div></div>
     </div>`;
   }
 
   return `<div class="prow ${open ? 'open' : ''}">
-    <div class="prow-head" data-toggle-row="${esc(p.name)}">
+    <div class="prow-head" data-toggle-row="${esc(key)}">
       <div class="prow-main">
         ${statusGlyph(p)}
         <div class="prow-line">
           <span class="prow-name">${esc(p.name)}</span>
+          ${sourceLabel(p.source, Boolean(p.botProjectName))}
           <span class="prow-sub">${esc(projectSummary(p))}</span>
         </div>
       </div>
       <div class="prow-right">
         ${!isArchived && p.primaryChatId ? `<button class="btn ghost xs row-hover-btn" data-act="open-chat" data-chat="${esc(p.primaryChatId)}" data-bot="${esc(p.primaryBotName)}" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
-        ${isArchived ? `<button class="btn ghost xs row-hover-btn" data-act="set-archived" data-proj="${esc(p.name)}" data-arch="0" ${ui.busy ? 'disabled' : ''}>恢复</button>` : ''}
+        ${isArchived && canArchive ? `<button class="btn ghost xs row-hover-btn" data-act="set-archived" data-proj="${esc(key)}" data-arch="0" ${ui.busy ? 'disabled' : ''}>恢复</button>` : ''}
         ${rightMeta(p, isArchived)}
       </div>
     </div>
@@ -1467,7 +1510,7 @@ function renderQueueView(s) {
       </button>`;
     }).join('');
 
-    const notDoneRow = isReview
+    const notDoneRow = isReview && cur.source !== 'kernel'
       ? `<button class="opt-row" data-act="not-done" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>
           <span class="kbd">${cur.replies.length + 1}</span>
           <span class="opt-body">
@@ -1477,16 +1520,16 @@ function renderQueueView(s) {
         </button>`
       : '';
 
-    const canGrill = cur.kind === 'decide';
+    const canGrill = cur.kind === 'decide' || cur.source === 'kernel';
     const placeholder = isGrill
       ? '直接用大白话补充（Enter 发送，Shift+Enter 换行）…'
       : '或者直接说你的想法（Enter 发送，Shift+Enter 换行）…';
 
     mainBody = `
       <div class="q-titles">
-        ${cur.title !== cur.question ? `<div class="q-ctx">#${cur.number} · ${esc(cleanTitle(cur.title))}</div>` : ''}
+        ${cur.title !== cur.question ? `<div class="q-ctx">${cur.source === 'kernel' ? '' : '#' + cur.number + ' · '}${esc(cleanTitle(cur.title))}</div>` : ''}
         <div class="q-headline">${esc(cur.question)}</div>
-        ${cur.summary ? `<div class="q-desc">${esc(cur.summary)}</div>` : ''}
+        ${cur.summary ? `<div class="q-desc${cur.source === 'kernel' ? ' kernel-context' : ''}">${esc(cur.summary)}</div>` : ''}
         ${cur.decisionCount > 1 ? `<div class="q-ctx">共 ${cur.decisionCount} 问，先答第 1 问</div>` : ''}
       </div>
       <div class="opt-list">${optsHtml}${notDoneRow}</div>
@@ -1507,11 +1550,12 @@ function renderQueueView(s) {
         <span class="dot ${dotCls}"></span>
         <span class="q-proj">${esc(cur.projectName)}</span>
         <span class="q-kind ${kindCls}">${kindText}</span>
+        ${sourceLabel(cur.source)}
         <span class="meta-txt">${esc(relTime(cur.at))}</span>
       </div>
       <div class="q-meta-r">
         ${skipBtn}
-        ${targetChat ? `<button class="btn ghost xs" data-act="open-chat" data-chat="${esc(targetChat)}" data-bot="${esc(cur.botName)}" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
+        ${targetChat || cur.source === 'kernel' ? `<button class="btn ghost xs" data-act="open-chat" data-chat="${esc(targetChat)}" data-bot="${esc(cur.botName)}" data-source="${esc(cur.source)}" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
       </div>
     </div>
     ${mainBody}
@@ -1519,7 +1563,7 @@ function renderQueueView(s) {
       <span>${next ? `下一条 · ${esc(next.projectName)}` : '最后一条'}</span>
       <div class="shortcuts">
         ${!cur.grillWaiting ? '<span><span class="kbd">1-9</span>选</span>' : ''}
-        ${cur.kind === 'decide' && !cur.grillWaiting ? '<span><span class="kbd">G</span>盘一盘</span>' : ''}
+        ${(cur.kind === 'decide' || cur.source === 'kernel') && !cur.grillWaiting ? '<span><span class="kbd">G</span>盘一盘</span>' : ''}
         ${s.activeCount > 1 ? '<span><span class="kbd">S</span>跳过</span>' : ''}
       </div>
     </div>
@@ -1744,8 +1788,9 @@ function renderModelsView(s) {
     <div class="model-controls">${omPill(slot, label, modelSpec(slot, spec))}</div></div>`;
   const layerRows = s.botLayers.map((layer, i) => {
     const chatId = i === 0 ? s.homeChatId : s.managerHomeChatId;
-    const openBtn = layer.exists && chatId
-      ? `<button type="button" class="btn ghost xs" data-act="open-chat" data-chat="${esc(chatId)}" data-bot="${esc(layer.name)}" ${ui.busy ? 'disabled' : ''}>打开去切换 ↗</button>`
+    const lazyFrontChat = i === 0 && s.kernelStatus?.mode === 'kernel';
+    const openBtn = layer.exists && (chatId || lazyFrontChat)
+      ? `<button type="button" class="btn ghost xs" data-act="open-chat" data-chat="${esc(chatId)}" data-bot="${esc(layer.name)}" data-source="${lazyFrontChat ? 'kernel' : ''}" ${ui.busy ? 'disabled' : ''}>打开去切换 ↗</button>`
       : '';
     return `<div class="model-row">
       <span class="model-label">第 ${i + 1} 层 · ${esc(layer.name)} <span class="model-sub">（${i === 0 ? '唯一前台' : '隐身后台'}）</span></span>
@@ -1870,6 +1915,7 @@ function render() {
     <header class="topbar">
       <div class="topbar-l">${titleHtml}</div>
       <div class="topbar-r">
+        ${kernelPill(s?.kernelStatus)}
         ${ui.tab === 'projects' ? `<button type="button" class="btn icon-btn ${filterActive ? 'on' : ''}" data-act="toggle-filter" title="筛选与搜索 (/)" aria-label="筛选与搜索" ${ui.busy ? 'disabled' : ''}>${FILTER}</button>` : ''}
         <button type="button" class="btn icon-btn ${ui.tab === 'models' ? 'on' : ''}" data-act="toggle-models" title="${ui.tab === 'models' ? '退出模型设置' : '模型设置'}" aria-label="模型设置" aria-pressed="${ui.tab === 'models'}" ${ui.busy ? 'disabled' : ''}>${GEAR}</button>
         <button type="button" class="btn icon-btn" data-act="refresh" title="刷新 (R)" aria-label="刷新" ${ui.busy ? 'disabled' : ''}>${REFRESH}</button>
@@ -2049,12 +2095,13 @@ document.addEventListener('click', (e) => {
       const c = findCard(Number(actBtn.dataset.num));
       if (!c) return;
       void runAction(async () => {
-        await acceptUpdate(await request('queue.defer', { itemNumber: c.number, botName: c.botName }));
+        await acceptUpdate(await request('queue.defer', { itemNumber: c.number, botName: c.botName, decisionId: c.decisionId }));
         showNotice('已移到队尾');
       });
     } else if (act === 'open-chat') {
       const chatId = actBtn.dataset.chat;
-      if (chatId) void runAction(async () => { await request('queue.openChat', { chatId, botName: actBtn.dataset.bot }); });
+      const source = actBtn.dataset.source === 'kernel' ? 'kernel' : undefined;
+      if (chatId || source) void runAction(async () => { await request('queue.openChat', { chatId, source, botName: actBtn.dataset.bot }); });
     } else if (act === 'choose') {
       const c = findCard(Number(actBtn.dataset.num));
       const opt = c && c.replies[Number(actBtn.dataset.opt)];
@@ -2063,18 +2110,18 @@ document.addEventListener('click', (e) => {
         /^(?:满意(?:[，,、 ]*(?:标为完成|确认完成))?|确认满意|验收通过|通过验收|标为完成|确认完成)[。！!]?$/.test(opt.label);
       void runAction(async () => {
         const upd = await request('queue.respond', {
-          itemNumber: c.number, botName: c.botName, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
+          itemNumber: c.number, botName: c.botName, decisionId: c.decisionId, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
           chatId: c.chatId, responseText: opt.label, isApproveComplete: isApprove
         });
         await acceptUpdate(upd);
-        showNotice(c.kind === 'grill' ? '已回复，正在梳理下一问…' : '已发给负责人');
+        showNotice(c.source === 'kernel' ? '已答复内核决策卡' : c.kind === 'grill' ? '已回复，正在梳理下一问…' : '已发给负责人');
       });
     } else if (act === 'not-done') {
       const c = findCard(Number(actBtn.dataset.num));
       if (!c) return;
       void runAction(async () => {
         const upd = await request('queue.respond', {
-          itemNumber: c.number, botName: c.botName, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
+          itemNumber: c.number, botName: c.botName, decisionId: c.decisionId, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
           chatId: c.chatId, responseText: '这条其实还没有彻底做完，请不要关闭，继续排查未收尾部分并推进。', isNotDone: true
         });
         await acceptUpdate(upd);
@@ -2088,15 +2135,16 @@ document.addEventListener('click', (e) => {
       if (!c) return;
       void runAction(async () => {
         const upd = await request('queue.grillItem', {
-          itemNumber: c.number, botName: c.botName, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title, chatId: c.chatId
+          itemNumber: c.number, botName: c.botName, decisionId: c.decisionId, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title, chatId: c.chatId
         });
         await acceptUpdate(upd);
+        if (c.source === 'kernel') showNotice('已发起盘点，请点击「对话」继续');
       });
     } else if (act === 'cancel-grill') {
       const c = findCard(Number(actBtn.dataset.num));
       if (!c) return;
       void runAction(async () => {
-        await acceptUpdate(await request('queue.cancelGrill', { itemNumber: c.number, botName: c.botName }));
+        await acceptUpdate(await request('queue.cancelGrill', { itemNumber: c.number, botName: c.botName, decisionId: c.decisionId }));
       });
     } else if (act === 'start-task') {
       ui.addingTaskFor = actBtn.dataset.proj;
@@ -2115,7 +2163,7 @@ document.addEventListener('click', (e) => {
       if (!p || !text) return;
       void runAction(async () => {
         const res = await request('queue.addTask', {
-          projectName: p.name, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId, taskText: text
+          projectName: p.name, projectId: p.projectId, source: p.source, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId, taskText: text
         });
         ui.addingTaskFor = null;
         ui.taskDraft = '';
@@ -2126,7 +2174,7 @@ document.addEventListener('click', (e) => {
       if (!p) return;
       void runAction(async () => {
         const res = await request('queue.grill', {
-          projectName: p.name, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId
+          projectName: p.name, projectId: p.projectId, source: p.source, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId
         });
         showNotice(res.message);
       });
@@ -2135,7 +2183,7 @@ document.addEventListener('click', (e) => {
       if (!p) return;
       void runAction(async () => {
         const res = await request('queue.reviewStatus', {
-          projectName: p.name, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId
+          projectName: p.name, projectId: p.projectId, source: p.source, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId
         });
         showNotice(res.message);
       });
@@ -2149,21 +2197,23 @@ document.addEventListener('click', (e) => {
       ui.stageDraft = '';
       render();
     } else if (act === 'save-stage') {
-      const name = actBtn.dataset.proj;
+      const p = findProject(actBtn.dataset.proj);
+      if (!p) return;
       void runAction(async () => {
-        const upd = await request('queue.setStage', { projectName: name, stage: ui.stageDraft });
+        const upd = await request('queue.setStage', { projectName: p.name, projectId: p.projectId, source: p.source, stage: ui.stageDraft });
         ui.editingStage = null;
         ui.stageDraft = '';
         await acceptUpdate(upd);
         showNotice('已保存');
       });
     } else if (act === 'set-archived') {
-      const name = actBtn.dataset.proj;
+      const p = findProject(actBtn.dataset.proj);
+      if (!p) return;
       const archived = actBtn.dataset.arch === '1';
       void runAction(async () => {
-        const upd = await request('queue.setArchived', { projectName: name, archived });
+        const upd = await request('queue.setArchived', { projectName: p.name, projectId: p.projectId, source: p.source, archived });
         await acceptUpdate(upd);
-        showNotice(archived ? `已归档「${name}」` : `已恢复「${name}」`);
+        showNotice(archived ? `已归档「${p.name}」` : `已恢复「${p.name}」`);
       });
     } else if (act === 'toggle-archived') {
       ui.showArchived = !ui.showArchived;
@@ -2320,7 +2370,7 @@ document.addEventListener('keydown', (e) => {
     if ((e.key === 's' || e.key === 'S') && ui.view.activeCount > 1) {
       const btn = document.querySelector(`[data-act="defer"][data-num="${cur.number}"]`);
       if (btn && !btn.disabled) btn.click();
-    } else if ((e.key === 'g' || e.key === 'G') && cur.kind === 'decide' && !cur.grillWaiting) {
+    } else if ((e.key === 'g' || e.key === 'G') && (cur.kind === 'decide' || cur.source === 'kernel') && !cur.grillWaiting) {
       const btn = document.querySelector(`[data-act="grill-item"][data-num="${cur.number}"]`);
       if (btn && !btn.disabled) btn.click();
     } else if (/^[1-9]$/.test(e.key) && !cur.grillWaiting) {
@@ -2328,7 +2378,7 @@ document.addEventListener('keydown', (e) => {
       if (idx < cur.replies.length) {
         const btn = document.querySelector(`[data-act="choose"][data-num="${cur.number}"][data-opt="${idx}"]`);
         if (btn && !btn.disabled) btn.click();
-      } else if (cur.kind === 'review' && idx === cur.replies.length) {
+      } else if (cur.kind === 'review' && cur.source !== 'kernel' && idx === cur.replies.length) {
         const btn = document.querySelector(`[data-act="not-done"][data-num="${cur.number}"]`);
         if (btn && !btn.disabled) btn.click();
       }

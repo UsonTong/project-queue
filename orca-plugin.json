@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "project-queue",
   "name": "项目待处理队列",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "集中查看各项目等你回复的事、盘一盘需求、防失联复盘，并给项目负责人发决定和新任务。",
   "engines": {
     "orca": ">=1.4.291"
@@ -67,6 +67,22 @@
       }
     ],
     "settings": [
+      {
+        "key": "dataSourceMode",
+        "type": "string",
+        "default": "hybrid",
+        "enum": ["hybrid", "kernel", "bots"],
+        "enumLabels": ["内核和双 Bot", "仅内核", "仅双 Bot"],
+        "title": "队列数据源",
+        "description": "hybrid：内核和双 Bot；kernel：仅内核；bots：仅双 Bot。"
+      },
+      {
+        "key": "kernelConfigPath",
+        "type": "string",
+        "default": "~/.config/agent-kernel/client.json",
+        "title": "内核客户端配置文件",
+        "description": "包含内核 HTTP 地址和访问凭据的本地 JSON 文件路径。"
+      },
       {
         "key": "botName",
         "type": "string",

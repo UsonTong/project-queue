@@ -11,11 +11,13 @@ import { dirname, join } from 'node:path'
 // @ts-ignore Node built-in
 import { env, execPath, platform } from 'node:process'
 import {
-  aggregate, belongsTo, counts, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources,
+  aggregate, belongsTo, cardKey, counts, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources,
   homeChatFor, itemKey, localState, object, parseModelConfig, parseProjectConfig, rows, short, str
 } from './queue-core.ts'
 import type { ProjectConfig, ProjectGroup, Row, Sources } from './queue-core'
-import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, GrillItem, ModelConfig, Project, ProjectAction, Respond, SetArchived, SetStage, TabId } from './protocol'
+import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, DataSourceMode, GrillItem, KernelStatus, ModelConfig, Project, ProjectAction, Respond, SetArchived, SetStage, TabId } from './protocol'
+import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
+import type { KernelLedger } from './kernel-client'
 
 type Execute = (args: string[]) => Promise<Row>
 type ConfigLoader = (botName: string) => ProjectConfig
@@ -26,6 +28,7 @@ type WorkerConfig = {
   botMetaLoader?: (botName: string) => BotLayerInfo
   modelConfigLoader?: (botName: string) => ModelConfigResult
   modelConfigSaver?: (botName: string, config: ModelConfig) => void
+  kernelFetch?: typeof fetch
 }
 
 function commandError(raw: unknown, fallback: string) {
@@ -175,7 +178,7 @@ export function resolveOrcaCli(
 export const execute: Execute = args => new Promise((resolve, reject) => {
   const childEnv = { ...env }
   delete childEnv.ELECTRON_RUN_AS_NODE
-  execFile(resolveOrcaCli(), args, { cwd: tmpdir(), env: childEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout: 15000, maxBuffer: 12 * 1024 * 1024 },
+  execFile(resolveOrcaCli(), args, { cwd: tmpdir(), env: childEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout: 30000, maxBuffer: 12 * 1024 * 1024 },
     (failure: Error | null, stdout: string) => {
       let raw
       try { raw = JSON.parse(stdout) } catch { return reject(failure || new Error('Orca 没有返回有效数据')) }
@@ -183,6 +186,21 @@ export const execute: Execute = args => new Promise((resolve, reject) => {
       resolve(object(raw.result))
     })
 })
+
+function limitCli(executeCommand: Execute): Execute {
+  let active = 0
+  const waiting: (() => void)[] = []
+  return async args => {
+    if (active < 2) active++
+    else await new Promise<void>(resolve => { waiting.push(resolve) })
+    try { return await executeCommand(args) }
+    finally {
+      const next = waiting.shift()
+      if (next) next()
+      else active--
+    }
+  }
+}
 
 async function loadSources(run: Execute, frontBot: string, managerBot: string | null, previous: Sources) {
   const warnings: string[] = []
@@ -245,14 +263,17 @@ function completionBody(item: Row, owner: string, number: number, title: string)
   ].filter(Boolean).join('\n')
 }
 
+const sourceMode = (value: unknown): DataSourceMode => value === 'kernel' || value === 'bots' ? value : 'hybrid'
+
 export function createWorker(
-  run: Execute = execute,
+  executeCommand: Execute = execute,
   clock = Date.now,
   readConfig: ConfigLoader = loadProjectConfig,
   writeStage: StageSaver = saveProjectStage,
   writeArchived: ArchiveSaver = saveProjectArchived,
-  { botMetaLoader = loadBotMeta, modelConfigLoader = loadModelConfig, modelConfigSaver = saveModelConfig }: WorkerConfig = {}
+  { botMetaLoader = loadBotMeta, modelConfigLoader = loadModelConfig, modelConfigSaver = saveModelConfig, kernelFetch }: WorkerConfig = {}
 ) {
+  const run = limitCli(executeCommand)
   const subscriptions: Disposable[] = []
   let poll: ReturnType<typeof setInterval> | undefined, configPoll: ReturnType<typeof setInterval> | undefined
   let debounce: ReturnType<typeof setTimeout> | undefined
@@ -278,6 +299,15 @@ export function createWorker(
     const prefs = await orca.settings.get()
     let bot = str(prefs.botName) || '项目', staleDays = Math.min(30, Math.max(1, Number(prefs.staleDays) || 2))
     let managerBot = str(prefs.managerBotName) || '项目经理'
+    let mode = simulated ? 'bots' : sourceMode(prefs.dataSourceMode)
+    let kernelConfigPath = str(prefs.kernelConfigPath) || DEFAULT_KERNEL_CONFIG
+    let kernelStatus: KernelStatus | undefined, kernelClient: KernelClient | undefined, ledger: KernelLedger | undefined
+    let truncated = false
+    const cardNumbers = new Map<string, number>()
+    function kernelNumber(id: string) {
+      if (!cardNumbers.has(id)) cardNumbers.set(id, -1 - cardNumbers.size)
+      return cardNumbers.get(id)!
+    }
     let botLayers = [unavailable(bot), unavailable(managerBot)]
     let modelConfig = defaultModelConfig(), modelWarning = ''
     let revision = 0, warnings: string[] = [], itemsComplete = true
@@ -311,11 +341,18 @@ export function createWorker(
         source, state, clock(),
         simulated ? path => Array.isArray(fixture.rules) && fixture.rules.includes(path) : existsSync,
         bot, itemsComplete, projectGroups, projectStages, staleDays, projectArchived,
-        { botLayers, modelConfig, watchdogRunning: !simulated && itemsComplete && state.doneSeeded === true }
+        { botLayers, modelConfig, useBots: mode !== 'kernel',
+          watchdogRunning: !simulated && mode !== 'kernel' && itemsComplete && state.doneSeeded === true,
+          kernel: ledger && { ledger, numberFor: kernelNumber, complete: kernelStatus?.connected === true && !truncated } }
       )
       state = cleaned
       next.initialTab = initialTab
       next.warnings = modelWarning ? [...warnings, modelWarning] : [...warnings]
+      if (kernelStatus) {
+        next.kernelStatus = { ...kernelStatus }
+        if (mode === 'kernel' && !kernelStatus.connected && kernelStatus.error) next.warnings.push(kernelStatus.error)
+        if (truncated) next.warnings.push('内核的决策列表已达返回上限，处理当前卡片后会继续同步。')
+      }
       try {
         await persistState()
       } catch {
@@ -399,7 +436,7 @@ export function createWorker(
       modelWarning = loaded.warning ?? ''
     }
 
-    async function loadData() {
+    async function loadBotData() {
       if (simulated) {
         for (const key of Object.keys(source) as (keyof Sources)[]) source[key] = rows(fixture[key])
         return
@@ -413,6 +450,31 @@ export function createWorker(
       warnings = cfg.warning ? [...loaded.warnings, cfg.warning] : loaded.warnings
       itemsComplete = loaded.itemsComplete
       await checkDone()
+    }
+
+    async function loadKernelData() {
+      let client: KernelClient | undefined
+      try {
+        client = await KernelClient.fromFile(kernelConfigPath, kernelFetch)
+        const result = await client.readLedger()
+        const { activeTasks, pendingDecisions } = result.health
+        kernelClient = client
+        kernelStatus = { mode, connected: true, url: client.url, activeTasks, pendingDecisions }
+        ledger = result.ledger
+        truncated = result.truncated
+      } catch (error) {
+        kernelClient = undefined
+        kernelStatus = { mode, connected: false, url: client?.url ?? '', activeTasks: 0, pendingDecisions: 0, error: errorText(error) }
+        ledger = undefined
+        truncated = false
+      }
+    }
+
+    async function loadData() {
+      await Promise.all([
+        mode === 'kernel' ? undefined : loadBotData(),
+        mode === 'bots' ? undefined : loadKernelData()
+      ])
     }
 
     async function refreshState() {
@@ -442,8 +504,9 @@ export function createWorker(
         }).catch(e => { if (!stopped) orca.log(String(e)) })
       }, 15000)
     }
-    const cardFor = (number: number, botName?: string) => {
-      const matches = snapshot.activeQueue.filter(c => c.number === number && (!botName || c.botName === botName))
+    const cardFor = (number: number, botName?: string, decisionId?: string) => {
+      const matches = snapshot.activeQueue.filter(c => c.number === number && (!botName || c.botName === botName) &&
+        (decisionId === undefined || c.decisionId === decisionId))
       if (matches.length !== 1) throw new Error('这条待办已更新，请查看当前队列')
       return matches[0]
     }
@@ -452,10 +515,21 @@ export function createWorker(
     const reportReminder = () => separateManager()
       ? '\n落地完成后，务必向 bot:' + bot + ' 主聊天发送 [完工回传]，并在关闭待办时写明「已回传主聊天」。'
       : ''
-    const projectFor = (name: string) => {
-      const project = snapshot.projects.find(p => p.name === name && p.repos.length)
-      if (!project) throw new Error('找不到这个项目，请刷新项目列表')
-      return project
+    const projectFor = ({ projectName, projectId, source: targetSource }: ProjectAction, requireRepo = true) => {
+      const matches = snapshot.projects.filter(p => p.name === projectName &&
+        (projectId === undefined || p.projectId === projectId) && (!targetSource || p.source === targetSource) &&
+        (!requireRepo || p.repos.length || p.source === 'kernel'))
+      if (matches.length !== 1) throw new Error('找不到唯一的项目，请刷新项目列表')
+      return matches[0]
+    }
+    const botProjectName = (project: Project) => {
+      if (project.source !== 'kernel') return project.name
+      if (project.botProjectName) return project.botProjectName
+      throw new Error('此操作需要关联的 Bot 项目')
+    }
+    function writableKernel() {
+      if (!kernelClient || !ledger || !kernelStatus?.connected) throw new Error('内核暂未连接，请刷新后重试')
+      return { client: kernelClient, data: ledger, status: kernelStatus }
     }
     async function send(owner: string, chatId: string | null, message: string) {
       if (!chatId) throw new Error('没有找到负责人的对话，请刷新后重试')
@@ -473,12 +547,33 @@ export function createWorker(
       return text
     }
 
+    async function frontChat() {
+      if (snapshot.homeChatId) return snapshot.homeChatId
+      const result = await run(['bot', 'chats', '--bot', bot, '--json'])
+      const chat = homeChatFor(rows(result.chats), bot, bot)
+      if (!chat) throw new Error('没有找到前台 Bot 的主聊天')
+      return chat
+    }
+
     function respond(input: Respond) {
       return serialize(async () => {
-        const card = cardFor(input.itemNumber, input.botName)
+        const card = cardFor(input.itemNumber, input.botName, input.decisionId)
         if (card.eventId !== input.eventId || card.projectName !== input.projectName || card.title !== input.itemTitle)
           throw new Error('问题已更新，请先看看最新内容')
         const response = nonempty(input.responseText)
+        if (card.decisionId !== undefined) {
+          const { client, data, status } = writableKernel()
+          await client.answerDecision(card.decisionId, response)
+          data.decisions = data.decisions.filter(decision => decision.id !== card.decisionId)
+          status.pendingDecisions = Math.max(0, status.pendingDecisions - 1)
+          delete state.tailOrder[cardKey(card, bot)]
+          for (const item of source.items.filter(item => item.decisionId === card.decisionId && validNumber(item))) {
+            state.pendingHandled[itemKey(Number(item.number), belongsTo(item, bot), bot)] = {
+              eventId: str(item.lastEventId), at: clock(), summary: response
+            }
+          }
+          return counts(await publish())
+        }
         const complete = input.isApproveComplete === true && card.kind === 'review' && card.decisionCount === 1
         const isGrillStep = card.kind === 'grill' && !input.isNotDone && !complete
         const isGrillConfirm = card.kind === 'grill_confirm' && !input.isNotDone
@@ -517,9 +612,16 @@ export function createWorker(
 
     function grillItem(input: GrillItem) {
       return serialize(async () => {
-        const card = cardFor(input.itemNumber, input.botName)
+        const card = cardFor(input.itemNumber, input.botName, input.decisionId)
         if (card.eventId !== input.eventId || card.projectName !== input.projectName || card.title !== input.itemTitle)
           throw new Error('问题已更新，请先看看最新内容')
+        if (card.decisionId !== undefined) {
+          await send(bot, await frontChat(), '【决策卡 Grill me 盘清】内核项目「' + card.projectName +
+            '」，项目 ID：' + card.projectId + '，决策 ID：' + card.decisionId + '。\n原问题：' + card.question +
+            '\n背景：' + card.summary + '\n请结合现状在当前对话里每次问一个最关键的问题，帮助主人明确取舍。' +
+            '保留原决策卡，等主人明确确认后再提交最终答复。')
+          return counts(snapshot)
+        }
         await send(card.botName, card.chatId || homeFor(card.botName),
           '【决策卡 Grill me 盘清】项目「' + card.projectName + '」的待办 #' + card.number + '「' + card.title + '」。' +
           '原问题：' + card.question + '\n' +
@@ -539,8 +641,16 @@ export function createWorker(
 
     function addTask(input: AddTask) {
       return serialize(async () => {
-        const project = projectFor(input.projectName)
+        const project = projectFor(input)
         const task = nonempty(input.taskText)
+        if (project.projectId !== undefined) {
+          const { client, data } = writableKernel()
+          const title = task.length <= 500 ? task : task.slice(0, 499).replace(/[\uD800-\uDBFF]$/, '').trimEnd() + '…'
+          const saved = await client.addTask({ projectId: project.projectId, title, spec: { description: task } })
+          data.tasks = [...data.tasks.filter(task => task.id !== saved.id), saved]
+          await publish()
+          return { message: '已加入内核任务队列' }
+        }
         const { owner, chatId } = projectTarget(project)
         await send(owner, chatId || homeFor(owner), '项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') +
           '）。' + (chatId ? '' : '请先找到或创建这个项目的专属负责人子对话，将任务交给它。') +
@@ -551,7 +661,13 @@ export function createWorker(
 
     function grill(input: ProjectAction) {
       return serialize(async () => {
-        const project = projectFor(input.projectName)
+        const project = projectFor(input)
+        if (project.projectId !== undefined) {
+          await send(bot, await frontChat(), '【盘一盘需求 Grill】内核项目「' + project.name + '」，项目 ID：' + project.projectId +
+            '，仓库：' + project.repos.map(r => r.name).join('、') +
+            '。请先只读了解仓库和内核账本，在当前对话里一次问一个最关键的问题，等主人确认方案后再把任务加入内核。')
+          return { message: '已发起盘点，请到前台 Bot 对话继续' }
+        }
         const { owner, chatId } = projectTarget(project)
         await send(owner, chatId || homeFor(owner),
           '【盘一盘需求 Grill】项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') + '）。' +
@@ -565,10 +681,11 @@ export function createWorker(
 
     function reviewStatus(input: ProjectAction) {
       return serialize(async () => {
-        const project = projectFor(input.projectName)
+        const project = projectFor(input)
+        const name = botProjectName(project)
         const { owner, chatId } = projectTarget(project)
         await send(owner, chatId || homeFor(owner),
-          '【复盘现状·拉回掌控】项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') + '）。' +
+          '【复盘现状·拉回掌控】项目「' + name + '」（仓库 ' + project.repos.map(r => r.name).join('、') + '）。' +
           (chatId ? '' : '请先找到或创建这个项目的专属负责人子对话来接手复盘。') +
           '主人一段时间没盯这个项目，担心之前有些小任务被标了完成但实际大目标还没收尾。请你用只读方式快速核查仓库最新提交、未合并分支、本地未提交改动与近期待办，' +
           '把最新一句话进度写入 project-groups.json 的 stages，然后往「需要你（Needs you）」推送一张简洁的现状复盘卡，说清三件事：' +
@@ -579,14 +696,13 @@ export function createWorker(
 
     function setStage(input: SetStage) {
       return serialize(async () => {
-        const project = snapshot.projects.find(p => p.name === input.projectName)
-        if (!project) throw new Error('找不到这个项目')
+        const name = botProjectName(projectFor(input, false))
         const nextStage = str(input.stage)
-        if (!simulated) writeStage(bot, project.name, nextStage)
-        if (nextStage) projectStages = { ...projectStages, [project.name]: nextStage }
+        if (!simulated) writeStage(bot, name, nextStage)
+        if (nextStage) projectStages = { ...projectStages, [name]: nextStage }
         else {
           const rest = { ...projectStages }
-          delete rest[project.name]
+          delete rest[name]
           projectStages = rest
         }
         return counts(await publish())
@@ -595,13 +711,14 @@ export function createWorker(
 
     function setArchived(input: SetArchived) {
       return serialize(async () => {
-        const project = snapshot.projects.find(p => p.name === input.projectName)
-        if (!project) throw new Error('找不到这个项目')
+        const project = projectFor(input, false)
+        if (project.ledgerArchived) throw new Error('请在内核中恢复这个已归档项目')
+        const name = botProjectName(project)
         const archived = input.archived === true
-        if (!simulated) writeArchived(bot, project.name, archived)
-        const target = project.name.toLowerCase()
+        if (!simulated) writeArchived(bot, name, archived)
+        const target = name.toLowerCase()
         projectArchived = projectArchived.filter(n => n.toLowerCase() !== target)
-        if (archived) projectArchived = [...projectArchived, project.name]
+        if (archived) projectArchived = [...projectArchived, name]
         return counts(await publish())
       })
     }
@@ -621,16 +738,29 @@ export function createWorker(
     subscriptions.push(
       orca.panels.handle('queue.getState', input => currentView(snapshot, input)),
       orca.panels.handle('queue.refresh', async () => counts(await refresh())),
-      orca.panels.handle('queue.defer', ({ itemNumber, botName }) => serialize(async () => {
-        const card = cardFor(itemNumber, botName)
-        deferItem(state, itemKey(card.number, card.botName, bot), clock())
+      orca.panels.handle('queue.defer', ({ itemNumber, botName, decisionId }) => serialize(async () => {
+        const card = cardFor(itemNumber, botName, decisionId)
+        if (card.taskId !== undefined) {
+          const { client, data } = writableKernel()
+          const task = data.tasks.find(task => task.id === card.taskId)
+          if (task && ['queued', 'rework_queued'].includes(task.status)) {
+            try {
+              const { queueOrder } = await client.deferTask(task.id)
+              task.queueOrder = queueOrder
+            } catch (error) {
+              // The scheduler may claim the task after this snapshot. The card can still be skipped.
+              if (!(error instanceof KernelHttpError) || error.status !== 409) throw error
+            }
+          }
+        }
+        deferItem(state, cardKey(card, bot), clock())
         return counts(await publish())
       })),
       orca.panels.handle('queue.respond', respond),
       orca.panels.handle('queue.grillItem', grillItem),
-      orca.panels.handle('queue.cancelGrill', ({ itemNumber, botName }) => serialize(async () => {
-        const card = cardFor(itemNumber, botName)
-        delete state.grilling[itemKey(card.number, card.botName, bot)]
+      orca.panels.handle('queue.cancelGrill', ({ itemNumber, botName, decisionId }) => serialize(async () => {
+        const card = cardFor(itemNumber, botName, decisionId)
+        delete state.grilling[cardKey(card, bot)]
         return counts(await publish())
       })),
       orca.panels.handle('queue.addTask', addTask),
@@ -640,9 +770,14 @@ export function createWorker(
       orca.panels.handle('queue.setArchived', setArchived),
       orca.panels.handle('queue.saveModelConfig', updateModels),
       orca.panels.handle('queue.resetModelConfig', () => updateModels(defaultModelConfig())),
-      orca.panels.handle('queue.openChat', ({ chatId, botName }) => serialize(async () => {
+      orca.panels.handle('queue.openChat', ({ chatId, botName, source: targetSource }) => serialize(async () => {
+        if (targetSource === 'kernel') {
+          const target = await frontChat()
+          if (!simulated) await run(['bot', 'chats', 'open', target, '--bot', bot, '--focus', '--json'])
+          return { message: '已打开前台 Bot 对话' }
+        }
         const matches = source.chats.filter(c => c.id === chatId && !c.closed && (!botName || belongsTo(c, bot) === botName))
-        if (matches.length !== 1) throw new Error('对话已关闭或不在这个 Bot 中')
+        if (!chatId || matches.length !== 1) throw new Error('对话已关闭或不在这个 Bot 中')
         if (!simulated) await run(['bot', 'chats', 'open', chatId, '--bot', belongsTo(matches[0], bot), '--focus', '--json'])
         return { message: '已打开项目对话' }
       })),
@@ -661,6 +796,25 @@ export function createWorker(
       }),
       orca.settings.onDidChange(({ key }) => {
         void serialize(async () => {
+          if (!simulated && (key === 'dataSourceMode' || key === 'kernelConfigPath')) {
+            const previous = mode
+            if (key === 'dataSourceMode') mode = sourceMode(await orca.settings.get(key))
+            else {
+              kernelConfigPath = str(await orca.settings.get(key)) || DEFAULT_KERNEL_CONFIG
+              if (mode === 'bots') return
+            }
+            if (mode === 'bots') {
+              kernelStatus = undefined
+              kernelClient = undefined
+              ledger = undefined
+              truncated = false
+            }
+            if (mode === 'kernel' && previous !== mode) {
+              source = emptySources()
+              warnings = []
+            }
+            await refreshState()
+          }
           if (key === 'refreshSeconds') schedule(await orca.settings.get(key))
           if (key === 'staleDays') {
             staleDays = Math.min(30, Math.max(1, Number(await orca.settings.get(key)) || 2))

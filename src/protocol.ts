@@ -1,6 +1,16 @@
 export type TabId = 'queue' | 'projects' | 'models'
 export type CardKind = 'decide' | 'review' | 'grill' | 'grill_confirm'
 export type ProjectStatus = 'needs_you' | 'running' | 'paused' | 'idle' | 'dormant'
+export type DataSource = 'kernel' | 'bot'
+export type DataSourceMode = 'hybrid' | 'kernel' | 'bots'
+export type KernelStatus = {
+  mode: DataSourceMode
+  connected: boolean
+  url: string
+  activeTasks: number
+  pendingDecisions: number
+  error?: string
+}
 
 export type QueueLocalState = {
   tailOrder: Record<string, number>
@@ -12,7 +22,7 @@ export type QueueLocalState = {
 }
 
 export type Reply = { label: string; detail: string; recommended: boolean }
-export type ItemSummary = { number: number; title: string; at: number }
+export type ItemSummary = { number: number; title: string; at: number; source?: DataSource; status?: string }
 
 export type QueueCard = ItemSummary & {
   eventId: string
@@ -27,6 +37,9 @@ export type QueueCard = ItemSummary & {
   kindLabel: string
   grillWaiting: boolean
   grillNote: string
+  decisionId?: string
+  projectId?: string
+  taskId?: string
 }
 
 export type Project = {
@@ -38,6 +51,7 @@ export type Project = {
   repos: { name: string; hasAgentsMd: boolean }[]
   runningItems: ItemSummary[]
   plannedItems: ItemSummary[]
+  waitingItems?: ItemSummary[]
   recentClosed: ItemSummary[]
   activeWorkers: { title: string; agent: string; workspace: string }[]
   stage: string
@@ -45,6 +59,10 @@ export type Project = {
   staleDays: number
   isStale: boolean
   archived: boolean
+  source?: DataSource
+  projectId?: string
+  botProjectName?: string
+  ledgerArchived?: boolean
 }
 
 export type ModelSpec = { agent: string; model: string; effort: string }
@@ -73,9 +91,10 @@ export type Snapshot = {
   initialTab: TabId
   revision: number
   staleThresholdDays: number
+  kernelStatus?: KernelStatus
 }
 
-type ItemReference = { itemNumber: number; botName?: string }
+type ItemReference = { itemNumber: number; botName?: string; decisionId?: string }
 
 export type Respond = ItemReference & {
   eventId: string
@@ -94,10 +113,11 @@ export type GrillItem = ItemReference & {
   itemTitle: string
 }
 
-export type AddTask = { projectName: string; repoName?: string; chatId?: string | null; taskText: string }
-export type ProjectAction = { projectName: string; repoName?: string; chatId?: string | null }
-export type SetStage = { projectName: string; stage: string }
-export type SetArchived = { projectName: string; archived: boolean }
+type ProjectReference = { projectName: string; projectId?: string; source?: DataSource }
+export type ProjectAction = ProjectReference & { repoName?: string; chatId?: string | null }
+export type AddTask = ProjectAction & { taskText: string }
+export type SetStage = ProjectReference & { stage: string }
+export type SetArchived = ProjectReference & { archived: boolean }
 
 export type QueueUpdate = { revision: number; activeCount: number }
 export type ViewRequest = { tab?: TabId; page?: number; query?: string; status?: string }
@@ -129,7 +149,7 @@ declare module 'orca' {
     'queue.respond': Change<Respond>
     'queue.grillItem': Change<GrillItem>
     'queue.cancelGrill': Change<ItemReference>
-    'queue.openChat': { input: { chatId: string; botName?: string }; output: { message: string } }
+    'queue.openChat': { input: { chatId?: string; botName?: string; source?: DataSource }; output: { message: string } }
     'queue.addTask': { input: AddTask; output: { message: string } }
     'queue.grill': { input: ProjectAction; output: { message: string } }
     'queue.reviewStatus': { input: ProjectAction; output: { message: string } }

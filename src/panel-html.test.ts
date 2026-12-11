@@ -10,6 +10,53 @@ import { assert, test } from 'orca/testing'
 
 const htmlPath = join(fileURLToPath(new URL('.', import.meta.url)), 'panel.html')
 
+test('内核连接胶囊、来源与决策内容在单卡和总账视图中正确渲染', async () => {
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  let state: Record<string, unknown> = {
+    tab: 'queue', activeCount: 2, kernelStatus: { mode: 'hybrid', connected: true, url: 'http://127.0.0.1:7420', activeTasks: 1, pendingDecisions: 2 },
+    activeQueue: [
+      { source: 'kernel', decisionId: 'd1', number: -1, title: '发布方案', question: '现在发布吗？', summary: '<背景>\n补充信息',
+        projectName: '核内项目', kind: 'decide', at: 0, replies: [{ label: '先试点', recommended: true }], decisionCount: 1 },
+      { source: 'bot', projectName: '双 Bot 项目', question: '这条还没有到队头' }
+    ]
+  }
+  const panel = runInNewContext(script + '\n({ loadView, ui, projectKey, findProject });', {
+    document: { addEventListener() {}, getElementById: (id: string) => id === 'app' ? root : null },
+    window: { orca: { on() {}, plugin: { on() {}, request: () => Promise.resolve(state) } } },
+    setInterval() {}
+  })
+  await panel.loadView()
+  assert.match(root.innerHTML, /kernel-pill[^>]*title="[^"]*内核运行 1 · 待决策 2"[^>]*>[\s\S]*内核已连接/)
+  assert.match(root.innerHTML, /class="source-label">内核<\/span>/)
+  assert.match(root.innerHTML, /现在发布吗？/)
+  assert.match(root.innerHTML, /&lt;背景&gt;\s+补充信息/)
+  assert.match(root.innerHTML, /data-act="open-chat"[^>]*data-source="kernel"/)
+  assert.match(root.innerHTML, /data-act="grill-item"/)
+  assert.match(root.innerHTML, /data-act="defer"/)
+  assert.doesNotMatch(root.innerHTML, /这条还没有到队头|#-1/)
+
+  const row = { name: '同名项目', status: 'paused', repos: [], runningItems: [], plannedItems: [],
+    recentClosed: [], activeWorkers: [] }
+  const kernel = { ...row, source: 'kernel', projectId: 'kernel-id' }
+  const bot = { ...row, source: 'bot' }
+  state = { ...state, tab: 'projects', page: 0, projects: [kernel, bot] }
+  panel.ui.selectedTab = 'projects'
+  panel.ui.openRows[panel.projectKey(kernel)] = true
+  await panel.loadView()
+  assert.equal(panel.findProject(panel.projectKey(kernel)).projectId, 'kernel-id')
+  assert.equal(panel.findProject(panel.projectKey(bot)).source, 'bot')
+  assert.match(root.innerHTML, /data-act="start-task"[^>]*kernel-id/)
+  assert.match(root.innerHTML, /class="source-label">Bot<\/span>/)
+
+  state = { ...state, projects: [bot], kernelStatus: { mode: 'hybrid', connected: false, error: '暂时连不上编排内核' } }
+  await panel.loadView()
+  assert.match(root.innerHTML, /双 Bot 后备/)
+  assert.match(root.innerHTML, /title="暂时连不上编排内核"/)
+  assert.match(root.innerHTML, /同名项目/)
+})
+
 test('面板首屏省略未选中的 tab，IPC 清理嵌套字段并保留可选参数', async () => {
   const html = readFileSync(htmlPath, 'utf8')
   const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1]
