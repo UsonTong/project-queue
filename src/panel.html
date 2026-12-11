@@ -70,6 +70,18 @@ button:disabled { opacity: .4; cursor: not-allowed }
   --red-bg: color-mix(in srgb, #ef4444 11%, transparent);
   --ok-bg: color-mix(in srgb, #22c55e 10%, transparent);
   --warn-bg: color-mix(in srgb, #eab308 10%, transparent);
+
+  --om-bg: #0e0e10;
+  --om-active: rgba(255, 255, 255, .07);
+  --om-hover: rgba(255, 255, 255, .045);
+  --om-rail-active: rgba(255, 255, 255, .095);
+  --om-track: rgba(255, 255, 255, .14);
+  --om-fill: #e5e5e7;
+  --om-thumb-bg: #141416;
+  --om-thumb-ring: rgba(255, 255, 255, .36);
+  --om-dot-on: rgba(20, 20, 22, .52);
+  --om-dot-off: rgba(255, 255, 255, .32);
+  --om-shadow: 0 12px 32px rgba(0, 0, 0, .55);
 }
 
 html.light {
@@ -93,6 +105,18 @@ html.light {
   --green: #16a34a;
   --green-fg: #15803d;
   --red-fg: #b91c1c;
+
+  --om-bg: var(--bg);
+  --om-active: rgba(0, 0, 0, .06);
+  --om-hover: rgba(0, 0, 0, .035);
+  --om-rail-active: rgba(0, 0, 0, .08);
+  --om-track: rgba(0, 0, 0, .11);
+  --om-fill: #1f1f23;
+  --om-thumb-bg: #ffffff;
+  --om-thumb-ring: rgba(0, 0, 0, .28);
+  --om-dot-on: rgba(255, 255, 255, .72);
+  --om-dot-off: rgba(0, 0, 0, .28);
+  --om-shadow: 0 12px 32px rgba(0, 0, 0, .14);
 }
 
 @keyframes pulse-dot {
@@ -490,7 +514,21 @@ html.light {
 }
 .flat-main { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1; color: var(--fg) }
 .mono-id { font-family: var(--mono); font-size: 11px; color: var(--faint); flex-shrink: 0 }
-.ops-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap }
+.ops-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
+.ops-row .btn {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 10px;
+  color: var(--fg);
+}
+.ops-row .btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--line-strong);
+  color: var(--fg);
+}
+.ops-row .btn.subtle { color: var(--muted) }
+.ops-row .btn.subtle:hover:not(:disabled) { color: var(--fg) }
 .repo-txt { font-size: 11.5px; color: var(--muted) }
 
 .arch-toggle {
@@ -662,51 +700,324 @@ html.light {
 }
 .model-sub { font-size: 12px; color: var(--muted) }
 .model-hint { font-size: 12px; color: var(--muted); line-height: 1.45 }
+.layer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
 .model-controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; max-width: 100% }
-.model-controls .inline-inp { flex: 1 1 145px; width: 156px; height: 28px }
 .model-override-bar { padding-top: 6px }
-.model-picker { position: relative; min-width: 0; max-width: 100% }
-.model-picker summary {
-  list-style: none;
-  cursor: pointer;
-  max-width: 100%;
+
+/* ==================== ORCA NATIVE COMPOSITE MODEL SELECTOR ==================== */
+.om-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   height: 28px;
-  padding: 4px 9px;
-  border-radius: 6px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 7px;
   border: 1px solid var(--line);
   background: var(--surface);
   color: var(--fg);
+  font-size: 12px;
+  line-height: 1.3;
+  transition: background .12s ease, border-color .12s ease, color .12s ease;
+  white-space: nowrap;
 }
-.model-picker summary:hover { background: var(--surface-2); border-color: var(--line-strong) }
-.model-picker summary::-webkit-details-marker { display: none }
-.model-picker summary > span { overflow: hidden; text-overflow: ellipsis; max-width: 150px }
-.model-picker summary::after { content: '▾'; font-size: 10px; color: var(--muted) }
-.model-picker[open] summary { background: var(--surface-2); border-color: var(--line-strong) }
-.model-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  z-index: 20;
-  min-width: 100%;
-  max-width: min(245px, 70vw);
-  max-height: 200px;
-  overflow: auto;
+.om-pill:hover:not(:disabled) { background: var(--surface-2); border-color: var(--line-strong) }
+.om-pill.open { background: var(--surface-2); border-color: var(--line-strong) }
+.om-ico {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.om-ico svg { width: 100%; height: 100%; display: block }
+.om-pill-model {
+  color: color-mix(in srgb, var(--fg) 84%, var(--muted));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 180px;
+}
+.om-pill-effort {
+  color: var(--fg);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.om-pill-txt {
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 150px;
+}
+.om-pill-txt.muted { color: var(--muted) }
+.om-chev {
+  color: var(--muted);
+  flex-shrink: 0;
+  transition: transform .12s ease;
+}
+.om-pill.open .om-chev { transform: rotate(180deg) }
+
+.om-popover {
+  position: fixed;
+  z-index: 60;
+  width: min(328px, calc(100vw - 24px));
+  background: var(--om-bg);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  box-shadow: var(--om-shadow);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.om-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--muted);
+}
+.om-search-bar svg { flex-shrink: 0; color: var(--muted) }
+.om-search-inp {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12.5px;
+  line-height: 1.4;
+  padding: 0;
+}
+.om-search-inp:focus-visible { box-shadow: none }
+.om-search-inp::placeholder { color: var(--muted) }
+.om-search-clear {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  line-height: 1;
+}
+.om-search-clear:hover { background: var(--om-hover); color: var(--fg) }
+
+.om-body {
+  display: flex;
+  min-height: 168px;
+  max-height: 224px;
+}
+.om-rail {
+  width: 44px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--line-soft);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.om-rail-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg);
+  opacity: .74;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background .12s ease, opacity .12s ease;
+}
+.om-rail-btn:hover { background: var(--om-hover); opacity: 1 }
+.om-rail-btn.active { background: var(--om-rail-active); opacity: 1 }
+.om-rail-btn .om-ico { width: 18px; height: 18px }
+
+.om-list {
+  flex: 1;
+  min-width: 0;
+  max-height: 220px;
+  overflow-y: auto;
   padding: 4px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--menu-bg);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, .42);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
 }
-.model-picker[data-field="effort"] .model-menu { left: auto; right: 0 }
-.model-menu button {
-  display: block;
-  white-space: normal;
+.om-item {
   width: 100%;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   text-align: left;
-  padding: 5px 8px;
-  border-radius: 5px;
+  font-size: 13px;
+  line-height: 1.35;
+  transition: background .1s ease;
 }
-.model-menu button[aria-pressed="true"] { background: var(--surface-2); color: var(--fg); font-weight: 500 }
+.om-item:hover { background: var(--om-hover) }
+.om-item.selected { background: var(--om-active); font-weight: 500 }
+.om-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.om-item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.om-item-sub {
+  font-size: 11px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.om-item.custom { color: var(--muted) }
+.om-item.custom .om-item-name { color: var(--fg) }
+.om-chk { color: var(--fg); opacity: .88; flex-shrink: 0 }
+.om-empty {
+  padding: 18px 10px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.om-effort-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--line-soft);
+}
+.om-effort-label {
+  min-width: 52px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg);
+  flex-shrink: 0;
+}
+.om-slider {
+  position: relative;
+  flex: 1;
+  height: 24px;
+  display: flex;
+  align-items: center;
+}
+.om-slider-track {
+  position: relative;
+  width: 100%;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--om-track);
+  overflow: hidden;
+  pointer-events: none;
+}
+.om-slider-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: calc(11px + (100% - 22px) * var(--p, 0));
+  background: var(--om-fill);
+  border-radius: 999px 0 0 999px;
+}
+.om-slider-dots {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.om-slider-dot {
+  position: absolute;
+  top: 50%;
+  left: calc(11px + (100% - 22px) * var(--dp, 0));
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  transform: translate(-50%, -50%);
+  background: var(--om-dot-off);
+}
+.om-slider-dot.on { background: var(--om-dot-on) }
+.om-slider-dot.cur { opacity: 0 }
+.om-slider-thumb {
+  position: absolute;
+  top: 50%;
+  left: calc(11px + (100% - 22px) * var(--p, 0));
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  transform: translate(-50%, -50%);
+  background: var(--om-thumb-bg);
+  border: 1.5px solid var(--om-thumb-ring);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .45);
+  pointer-events: none;
+  z-index: 2;
+}
+.om-slider-range {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  z-index: 3;
+}
+.om-slider-range:focus-visible + .om-slider-track + .om-slider-dots + .om-slider-thumb,
+.om-slider:has(.om-slider-range:focus-visible) .om-slider-thumb {
+  box-shadow: 0 0 0 2px var(--line-strong), 0 2px 6px rgba(0, 0, 0, .45);
+}
+
+/* Lightweight custom dropdown for override project/role */
+.om-dd { position: relative; display: inline-flex; max-width: 100% }
+.om-dd-menu {
+  position: fixed;
+  z-index: 60;
+  min-width: 150px;
+  max-width: min(260px, calc(100vw - 24px));
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--om-bg);
+  box-shadow: var(--om-shadow);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.om-dd-opt {
+  width: 100%;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  padding: 6px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+.om-dd-opt:hover { background: var(--om-hover) }
+.om-dd-opt[aria-pressed="true"] { background: var(--om-active); font-weight: 500 }
+
 .model-actions { display: flex; align-items: center; gap: 8px; padding-top: 8px; flex-wrap: wrap }
 .model-footer { padding-top: 12px; border-top: 1px solid var(--line-soft); font-size: 12px; color: var(--muted) }
 
@@ -730,10 +1041,60 @@ const SEARCH = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><cir
 const SPARK = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M8 1.8L9.5 6.5L14.2 8L9.5 9.5L8 14.2L6.5 9.5L1.8 8L6.5 6.5L8 1.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
 const CHECK_CIRCLE = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6" stroke="var(--green-fg)" stroke-width="1.4"/><path d="M5.5 8.2L7.2 9.9L10.6 6.3" stroke="var(--green-fg)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const IDLE_CIRCLE = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.6" stroke="var(--faint)" stroke-width="1.3"/></svg>';
+const CHEVRON_DOWN = '<svg class="om-chev" width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M4.2 6.2L8 10l3.8-3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const CHECK_MARK = '<svg class="om-chk" width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.4L6.6 11.4L12.5 4.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const AGENT_SVGS = {
+  codex: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2a4.3 4.3 0 0 1 3.72 2.15 4.3 4.3 0 0 1 5.14 4.94A4.3 4.3 0 0 1 19.5 17a4.3 4.3 0 0 1-5.86 3.55A4.3 4.3 0 0 1 8.28 18.65a4.3 4.3 0 0 1-5.14-4.94A4.3 4.3 0 0 1 4.5 7a4.3 4.3 0 0 1 5.86-3.55A4.3 4.3 0 0 1 12 3.2Z"/><path d="M12 8.2l3.3 1.9v3.8L12 15.8l-3.3-1.9v-3.8L12 8.2Z"/><path d="M12 8.2V3.8M15.3 10.1l3.8-2.2M15.3 13.9l3.8 2.2M12 15.8v4.4M8.7 13.9l-3.8 2.2M8.7 10.1L4.9 7.9"/></svg>',
+  claude: '<svg viewBox="0 0 24 24" fill="none" stroke="#d97757" stroke-width="1.75" stroke-linecap="round"><path d="M12 3.2v17.6M3.2 12h17.6M5.8 5.8l12.4 12.4M18.2 5.8L5.8 18.2M8.7 4l6.6 16M15.3 4l-6.6 16M4 8.7l16 6.6M20 8.7l-16 6.6"/></svg>',
+  antigravity: '<svg viewBox="0 0 24 24" fill="none"><path d="M5.2 19.5C7.6 13.8 9.6 5.2 12 5.2c2.4 0 4.4 8.6 6.8 14.3" stroke="#3b82f6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.4 12.2C9.8 8.3 10.9 5.2 12 5.2c1.1 0 2.2 3.1 3.6 7" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round"/><path d="M10.4 7.5C11 6 11.5 5.2 12 5.2c.5 0 1 .8 1.6 2.3" stroke="#f59e0b" stroke-width="2" stroke-linecap="round"/></svg>',
+  grok: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="6.2"/><path d="M18.8 5.2L5.2 18.8"/></svg>',
+};
+const AGENT_CATALOG = [
+  {
+    id: 'codex',
+    name: 'Codex',
+    models: [
+      { id: 'gpt-6.2-sol', label: 'gpt-6.2-sol' },
+      { id: 'gpt-6.2-astra', label: 'gpt-6.2-astra' },
+      { id: 'gpt-6-astra', label: 'gpt-6-astra' },
+      { id: 'gpt-5.4', label: 'gpt-5.4' },
+    ],
+  },
+  {
+    id: 'claude',
+    name: 'Claude',
+    models: [
+      { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+      { id: 'claude-opus-4-6', label: 'Claude Opus 4.6' },
+      { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
+    ],
+  },
+  {
+    id: 'antigravity',
+    name: 'Antigravity',
+    models: [
+      { id: 'gemini-4-neon', label: 'Gemini 4 Neon' },
+      { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
+      { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
+    ],
+  },
+  {
+    id: 'grok',
+    name: 'Grok',
+    models: [
+      { id: 'grok-4.7', label: 'Grok 4.7' },
+      { id: 'grok-4', label: 'Grok 4' },
+    ],
+  },
+];
+const EFFORT_LEVELS = [
+  { id: 'default', label: 'Default' },
+  { id: 'low', label: 'Low' },
+  { id: 'medium', label: 'Medium' },
+  { id: 'high', label: 'High' },
+  { id: 'xhigh', label: 'XHigh' },
+];
 const MODEL_ROLES = { backend: '后端实施', frontend: '前端与调研' };
-const AGENT_OPTIONS = ['codex', 'claude', 'antigravity', 'grok'];
-const EFFORT_OPTIONS = ['low', 'medium', 'high', 'xhigh', 'default'];
-const MODEL_PRESETS = ['gpt-6.2-sol', 'gpt-6.2-astra', 'claude-opus-5-5', 'gemini-4-neon', 'grok-4.7'];
 
 const ui = {
   view: null,
@@ -760,6 +1121,10 @@ const ui = {
   overrideProject: '',
   overrideRole: 'backend',
   modelStatus: '',
+  omOpen: null,
+  omAgent: 'codex',
+  omSearch: '',
+  ddOpen: null,
 };
 
 function esc(v) {
@@ -958,14 +1323,14 @@ function renderProjectRow(p, isArchived) {
     const opsBlock = isArchived
       ? `<div class="ops-row">
           <button class="btn xs" data-act="set-archived" data-proj="${esc(p.name)}" data-arch="0" ${ui.busy ? 'disabled' : ''}>恢复活跃</button>
-          ${p.primaryChatId ? `<button class="btn ghost xs" data-act="open-chat" data-chat="${esc(p.primaryChatId)}" data-bot="${esc(p.primaryBotName)}" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
+          ${p.primaryChatId ? `<button class="btn xs" data-act="open-chat" data-chat="${esc(p.primaryChatId)}" data-bot="${esc(p.primaryBotName)}" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
         </div>`
       : `<div class="ops-row">
-          ${p.primaryChatId ? `<button class="btn ghost xs" data-act="open-chat" data-chat="${esc(p.primaryChatId)}" data-bot="${esc(p.primaryBotName)}" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
-          ${hasRepos ? `<button class="btn ghost xs" data-act="start-task" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>+ 派活</button>` : ''}
-          ${hasRepos ? `<button class="btn ghost xs" data-act="grill-proj" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>${SPARK}<span>盘一盘</span></button>` : ''}
-          ${hasRepos ? `<button class="btn ghost xs" data-act="review-status" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>复盘</button>` : ''}
-          <button class="btn ghost xs" data-act="set-archived" data-proj="${esc(p.name)}" data-arch="1" ${ui.busy ? 'disabled' : ''}>归档</button>
+          ${p.primaryChatId ? `<button class="btn xs" data-act="open-chat" data-chat="${esc(p.primaryChatId)}" data-bot="${esc(p.primaryBotName)}" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
+          ${hasRepos ? `<button class="btn xs" data-act="start-task" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>+ 派活</button>` : ''}
+          ${hasRepos ? `<button class="btn xs" data-act="grill-proj" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>${SPARK}<span>盘一盘</span></button>` : ''}
+          ${hasRepos ? `<button class="btn xs" data-act="review-status" data-proj="${esc(p.name)}" ${ui.busy ? 'disabled' : ''}>复盘</button>` : ''}
+          <button class="btn xs subtle" data-act="set-archived" data-proj="${esc(p.name)}" data-arch="1" ${ui.busy ? 'disabled' : ''}>归档</button>
         </div>`;
 
     bodyHtml = `<div class="prow-body">
@@ -1165,11 +1530,17 @@ function modelSpec(slot, spec) {
   return { ...spec, ...ui.modelEdits[slot] };
 }
 
+function editModelPatch(slot, patch) {
+  ui.modelEdits[slot] = { ...ui.modelEdits[slot], ...patch };
+  if (slot !== 'override') {
+    ui.modelStatus = '';
+    const status = document.getElementById('model-save-status');
+    if (status) status.textContent = '有未保存的更改';
+  }
+}
+
 function editModel(slot, field, value) {
-  ui.modelEdits[slot] = { ...ui.modelEdits[slot], [field]: value };
-  ui.modelStatus = '';
-  const status = document.getElementById('model-save-status');
-  if (status) status.textContent = '有未保存的更改';
+  editModelPatch(slot, { [field]: value });
 }
 
 function clearModelEdits() {
@@ -1177,58 +1548,227 @@ function clearModelEdits() {
   ui.overrideProject = '';
   ui.overrideRole = 'backend';
   ui.modelStatus = '';
+  ui.omOpen = null;
+  ui.omSearch = '';
+  ui.ddOpen = null;
 }
 
-function modelPicker(slot, field, label, value, choices) {
-  if (ui.busy) return `<button class="btn xs" disabled>${esc(value)}</button>`;
-  const options = choices.map(([key, text]) => `<button type="button" class="btn ghost xs" data-act="pick-model-value"
-    data-slot="${esc(slot)}" data-field="${esc(field)}" data-value="${esc(key)}" aria-pressed="${key === value}">${esc(text)}</button>`).join('');
-  const display = choices.find(([key]) => key === value)?.[1] || value || '选择' + label;
-  return `<details class="model-picker" data-field="${esc(field)}"><summary class="btn xs" id="pick-${esc(slot)}-${esc(field)}" aria-label="${esc(label + ' · ' + display)}"><span>${esc(display)}</span></summary>
-    <div class="model-menu">${options}</div></details>`;
+function agentSvg(agentId) {
+  return AGENT_SVGS[agentId] || IDLE_CIRCLE;
 }
 
-function modelControls(slot, label, spec, lead = '', tail = '') {
-  return `<div class="model-controls">${lead}
-    ${modelPicker(slot, 'agent', label + ' Agent', spec.agent, AGENT_OPTIONS.map(n => [n, n]))}
-    <input id="model-${esc(slot)}" class="inline-inp" list="model-presets" data-model-slot="${esc(slot)}" value="${esc(spec.model)}"
-      aria-label="${esc(label + ' Model')}" placeholder="Model" ${ui.busy ? 'disabled' : ''}>
-    ${modelPicker(slot, 'effort', label + ' Effort', spec.effort, EFFORT_OPTIONS.map(n => [n, n]))}${tail}
+function agentTitle(agentId) {
+  return AGENT_CATALOG.find(a => a.id === agentId)?.name || agentId || 'Agent';
+}
+
+function modelLabel(agentId, modelId) {
+  if (!modelId) return '选择模型';
+  const own = AGENT_CATALOG.find(a => a.id === agentId)?.models.find(m => m.id === modelId);
+  if (own) return own.label;
+  for (const a of AGENT_CATALOG) {
+    const hit = a.models.find(m => m.id === modelId);
+    if (hit) return hit.label;
+  }
+  return modelId;
+}
+
+function effortIdx(effortId) {
+  const idx = EFFORT_LEVELS.findIndex(e => e.id === effortId);
+  return idx >= 0 ? idx : 0;
+}
+
+function effortTitle(effortId) {
+  const found = EFFORT_LEVELS.find(e => e.id === effortId);
+  if (found) return found.label;
+  const s = String(effortId || 'default');
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+function slotBaseSpec(cfg, slot) {
+  if (!cfg) return { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' };
+  if (slot === 'backend') return cfg.roles.backend;
+  if (slot === 'frontend') return cfg.roles.frontend;
+  if (slot === 'override') return cfg.projectOverrides[ui.overrideProject]?.[ui.overrideRole] || cfg.roles[ui.overrideRole];
+  if (slot.startsWith('council-')) return cfg.roles.council[Number(slot.slice(8))] || cfg.roles.backend;
+  return cfg.roles.backend;
+}
+
+function currentSlotSpec(slot) {
+  return modelSpec(slot, slotBaseSpec(ui.view && ui.view.modelConfig, slot));
+}
+
+function omPill(slot, label, spec) {
+  const open = ui.omOpen === slot;
+  const displayModel = modelLabel(spec.agent, spec.model);
+  const displayEffort = effortTitle(spec.effort);
+  return `<button type="button" class="om-pill ${open ? 'open' : ''}" id="om-trigger-${esc(slot)}" data-act="toggle-om" data-slot="${esc(slot)}"
+    aria-haspopup="dialog" aria-expanded="${open}" aria-label="${esc(label + ' · ' + agentTitle(spec.agent) + ' ' + displayModel + ' ' + displayEffort)}" ${ui.busy ? 'disabled' : ''}>
+    <span class="om-ico" aria-hidden="true">${agentSvg(spec.agent)}</span>
+    <span class="om-pill-model">${esc(displayModel)}</span>
+    <span class="om-pill-effort">${esc(displayEffort)}</span>
+    ${CHEVRON_DOWN}
+  </button>`;
+}
+
+function renderOmModelList(spec) {
+  const q = ui.omSearch.trim();
+  const ql = q.toLowerCase();
+  const items = [];
+  if (ql) {
+    for (const a of AGENT_CATALOG) {
+      for (const m of a.models) {
+        if (m.id.toLowerCase().includes(ql) || m.label.toLowerCase().includes(ql) || a.id.includes(ql) || a.name.toLowerCase().includes(ql)) {
+          items.push({ agent: a.id, agentName: a.name, id: m.id, label: m.label, showAgent: true });
+        }
+      }
+    }
+    const exactHit = AGENT_CATALOG.some(a => a.models.some(m => m.id.toLowerCase() === ql));
+    if (!exactHit) {
+      items.push({ agent: ui.omAgent, id: q, label: '使用自定义模型：' + q, isCustom: true });
+    }
+  } else {
+    const entry = AGENT_CATALOG.find(a => a.id === ui.omAgent) || AGENT_CATALOG[0];
+    for (const m of entry.models) items.push({ agent: entry.id, id: m.id, label: m.label });
+    if (spec.agent === entry.id && spec.model && !items.some(m => m.id === spec.model)) {
+      items.unshift({ agent: entry.id, id: spec.model, label: spec.model });
+    }
+  }
+  if (!items.length) return `<div class="om-empty">无匹配模型</div>`;
+  return items.map(item => {
+    const selected = !item.isCustom && spec.agent === item.agent && spec.model === item.id;
+    return `<button type="button" class="om-item ${selected ? 'selected' : ''} ${item.isCustom ? 'custom' : ''}" data-act="om-pick-model"
+      data-agent="${esc(item.agent)}" data-model="${esc(item.id)}" aria-pressed="${selected}">
+      <span class="om-item-main">
+        ${item.showAgent ? `<span class="om-ico" aria-hidden="true">${agentSvg(item.agent)}</span>` : ''}
+        <span class="om-item-name">${esc(item.label)}</span>
+        ${item.showAgent ? `<span class="om-item-sub">${esc(item.agentName)}</span>` : ''}
+      </span>
+      ${selected ? CHECK_MARK : ''}
+    </button>`;
+  }).join('');
+}
+
+function renderOmPopover(cfg) {
+  if (!ui.omOpen || !cfg) return '';
+  const spec = modelSpec(ui.omOpen, slotBaseSpec(cfg, ui.omOpen));
+  const idx = effortIdx(spec.effort);
+  const maxIdx = EFFORT_LEVELS.length - 1;
+  const pct = maxIdx > 0 ? idx / maxIdx : 0;
+  const railHtml = AGENT_CATALOG.map(a => `<button type="button" class="om-rail-btn ${ui.omAgent === a.id ? 'active' : ''}"
+    data-act="om-agent" data-agent="${esc(a.id)}" title="${esc(a.name)}" aria-label="${esc(a.name)}" aria-pressed="${ui.omAgent === a.id}">
+    <span class="om-ico" aria-hidden="true">${agentSvg(a.id)}</span>
+  </button>`).join('');
+  const dotsHtml = EFFORT_LEVELS.map((lv, i) => {
+    const dp = maxIdx > 0 ? i / maxIdx : 0;
+    const cls = i === idx ? 'cur' : i < idx ? 'on' : '';
+    return `<span class="om-slider-dot ${cls}" style="--dp:${dp}"></span>`;
+  }).join('');
+  return `<div class="om-popover" id="om-popover" role="dialog" aria-label="选择模型与思考强度">
+    <div class="om-search-bar">
+      ${SEARCH}
+      <input type="text" class="om-search-inp" id="om-search" value="${esc(ui.omSearch)}" placeholder="Search all models and agents..." autocomplete="off" spellcheck="false">
+      ${ui.omSearch ? `<button type="button" class="om-search-clear" data-act="om-clear-search" aria-label="清空搜索">×</button>` : ''}
+    </div>
+    <div class="om-body">
+      <div class="om-rail" role="group" aria-label="Agent">${railHtml}</div>
+      <div class="om-list" id="om-model-list">${renderOmModelList(spec)}</div>
+    </div>
+    <div class="om-effort-bar">
+      <span class="om-effort-label" id="om-effort-label">${esc(EFFORT_LEVELS[idx].label)}</span>
+      <div class="om-slider" id="om-slider" style="--p:${pct}">
+        <input type="range" class="om-slider-range" id="om-effort-range" min="0" max="${maxIdx}" step="1" value="${idx}"
+          aria-label="思考强度" aria-valuetext="${esc(EFFORT_LEVELS[idx].label)}">
+        <div class="om-slider-track"><div class="om-slider-fill"></div></div>
+        <div class="om-slider-dots">${dotsHtml}</div>
+        <div class="om-slider-thumb"></div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function positionFloating(panel, anchor, alignRight) {
+  if (!panel || !anchor || typeof anchor.getBoundingClientRect !== 'function') return;
+  const r = anchor.getBoundingClientRect();
+  const vw = window.innerWidth || 640;
+  const vh = window.innerHeight || 640;
+  const pw = panel.offsetWidth || 328;
+  const ph = panel.offsetHeight || 280;
+  const rawLeft = alignRight ? (r.right - pw) : r.left;
+  const left = Math.max(12, Math.min(rawLeft, vw - pw - 12));
+  const spaceBelow = vh - r.bottom - 12;
+  const spaceAbove = r.top - 12;
+  const top = (spaceBelow >= ph + 6 || spaceBelow >= spaceAbove)
+    ? Math.min(r.bottom + 6, Math.max(12, vh - ph - 12))
+    : Math.max(12, r.top - ph - 6);
+  panel.style.left = Math.round(left) + 'px';
+  panel.style.top = Math.round(top) + 'px';
+}
+
+function positionPopovers() {
+  if (ui.omOpen) {
+    positionFloating(document.getElementById('om-popover'), document.getElementById('om-trigger-' + ui.omOpen), true);
+  }
+  if (ui.ddOpen) {
+    positionFloating(document.getElementById('dd-menu-' + ui.ddOpen), document.getElementById('dd-trigger-' + ui.ddOpen), false);
+  }
+}
+
+function customDropdown(field, label, value, choices) {
+  const open = ui.ddOpen === field;
+  const match = choices.find(([k]) => k === value);
+  const display = match ? match[1] : (value || '选择' + label);
+  const isEmpty = !value && field === 'project';
+  const menu = open ? `<div class="om-dd-menu" id="dd-menu-${esc(field)}" role="listbox" aria-label="${esc(label)}">
+    ${choices.map(([k, txt]) => `<button type="button" class="om-dd-opt" data-act="pick-dd" data-dd="${esc(field)}" data-value="${esc(k)}" aria-pressed="${k === value}">
+      <span>${esc(txt)}</span>${k === value ? CHECK_MARK : ''}
+    </button>`).join('')}
+  </div>` : '';
+  return `<div class="om-dd">
+    <button type="button" class="om-pill ${open ? 'open' : ''}" id="dd-trigger-${esc(field)}" data-act="toggle-dd" data-dd="${esc(field)}"
+      aria-haspopup="listbox" aria-expanded="${open}" aria-label="${esc(label + ' · ' + display)}" ${ui.busy ? 'disabled' : ''}>
+      <span class="om-pill-txt ${isEmpty ? 'muted' : ''}">${esc(display)}</span>
+      ${CHEVRON_DOWN}
+    </button>${menu}
   </div>`;
 }
 
 function overrideSpec(cfg) {
   const role = ui.overrideRole;
   const current = cfg.projectOverrides[ui.overrideProject]?.[role];
-  return modelSpec('override', current || { ...cfg.roles[role], model: '' });
+  return modelSpec('override', current || { ...cfg.roles[role] });
 }
 
 function renderModelsView(s) {
   const cfg = s.modelConfig;
   const roleRow = (slot, label, spec) => `<div class="model-row"><span class="model-label">${esc(label)}</span>
-    ${modelControls(slot, label, modelSpec(slot, spec))}</div>`;
-  const layerRows = s.botLayers.map((layer, i) => `<div class="model-row">
-    <span class="model-label">第 ${i + 1} 层 · ${esc(layer.name)} <span class="model-sub">（${i === 0 ? '唯一前台' : '隐身后台'}）</span></span>
-    <span class="meta-txt">${esc(layer.exists ? layer.agent || '引擎未知' : '待创建')}</span></div>`).join('');
+    <div class="model-controls">${omPill(slot, label, modelSpec(slot, spec))}</div></div>`;
+  const layerRows = s.botLayers.map((layer, i) => {
+    const chatId = i === 0 ? s.homeChatId : s.managerHomeChatId;
+    const openBtn = layer.exists && chatId
+      ? `<button type="button" class="btn ghost xs" data-act="open-chat" data-chat="${esc(chatId)}" data-bot="${esc(layer.name)}" ${ui.busy ? 'disabled' : ''}>打开去切换 ↗</button>`
+      : '';
+    return `<div class="model-row">
+      <span class="model-label">第 ${i + 1} 层 · ${esc(layer.name)} <span class="model-sub">（${i === 0 ? '唯一前台' : '隐身后台'}）</span></span>
+      <span class="layer-right"><span class="meta-txt">${esc(layer.exists ? layer.agent || '引擎未知' : '待创建')}</span>${openBtn}</span></div>`;
+  }).join('');
   const overrideRows = Object.entries(cfg.projectOverrides).sort(([a], [b]) => a.localeCompare(b)).map(([name, roles]) => {
     const specs = Object.entries(MODEL_ROLES).filter(([key]) => roles[key]).map(([key, label]) => {
       const { agent, model, effort } = roles[key];
-      return label + ' · ' + [agent, model, effort].join(' / ');
+      return label + ' · ' + [agentTitle(agent), modelLabel(agent, model), effortTitle(effort)].join(' / ');
     }).join('；');
     return `<div class="model-row"><div class="model-label"><div>${esc(name)}</div><div class="repo-txt">${esc(specs)}</div></div>
       <button class="btn ghost xs" data-act="remove-model-override" data-proj="${esc(name)}" ${ui.busy ? 'disabled' : ''}>移除</button></div>`;
   }).join('');
   const projects = s.projects.filter(p => p.repos.length).map(p => [p.name, p.name]).sort(([a], [b]) => a.localeCompare(b));
-  const projectPicker = modelPicker('override', 'project', '项目', ui.overrideProject, [['', '选择项目'], ...projects]);
-  const rolePicker = modelPicker('override', 'role', '覆写角色', ui.overrideRole, Object.entries(MODEL_ROLES));
-  const addButton = `<button class="btn xs" data-act="add-model-override" ${ui.busy || !ui.overrideProject ? 'disabled' : ''}>添加覆写</button>`;
-  const dirty = Object.keys(ui.modelEdits).length > 0;
+  const projectPicker = customDropdown('project', '项目', ui.overrideProject, [['', '选择项目'], ...projects]);
+  const rolePicker = customDropdown('role', '覆写角色', ui.overrideRole, Object.entries(MODEL_ROLES));
+  const addButton = `<button type="button" class="btn xs" data-act="add-model-override" ${ui.busy || !ui.overrideProject ? 'disabled' : ''}>添加覆写</button>`;
+  const dirty = Object.keys(ui.modelEdits).some(k => k !== 'override');
   return `<div class="sections model-list">
-    <datalist id="model-presets">${MODEL_PRESETS.map(name => `<option value="${name}"></option>`).join('')}</datalist>
     <section class="sec-wrap">
       <h2 class="sec-title">对话与编排层（Orca Bot 设置）</h2>
       <div class="row-list">${layerRows}</div>
-      <p class="model-hint">在 Orca 的 Bot 设置中切换引擎，在插件设置中修改 Bot 名称。</p>
+      <p class="model-hint">Orca 限制插件无法直接修改 Bot 引擎；请点右侧打开对话后，在底部或 Bot 设置中切换</p>
     </section>
     <section class="sec-wrap">
       <h2 class="sec-title">第 3 层施工队与议会（保存后立即生效）</h2>
@@ -1244,13 +1784,17 @@ function renderModelsView(s) {
     <section class="sec-wrap">
       <h2 class="sec-title">按项目单独覆写</h2>
       ${overrideRows ? `<div class="row-list">${overrideRows}</div>` : ''}
-      <div class="model-override-bar">${modelControls('override', '项目覆写', overrideSpec(cfg), projectPicker + rolePicker, addButton)}</div>
+      <div class="model-override-bar"><div class="model-controls">${projectPicker}${rolePicker}${omPill('override', '项目覆写', overrideSpec(cfg))}${addButton}</div></div>
     </section>
     <footer class="model-footer repo-txt">防漏回传兜底：${s.watchdogStats.running ? '运行中' : '暂未运行'}（目标前台：${esc(s.botName)} · 已兜底 ${s.watchdogStats.triggeredCount} 次）</footer>
+    ${renderOmPopover(cfg)}
   </div>`;
 }
 
 async function updateModels(act, projectName) {
+  ui.omOpen = null;
+  ui.omSearch = '';
+  ui.ddOpen = null;
   await runAction(async () => {
     const cfg = ui.view.modelConfig;
     if (act === 'reset-models') {
@@ -1336,6 +1880,7 @@ function render() {
 
   const composer = document.getElementById('queue-composer');
   if (composer) autosize(composer);
+  if (ui.tab === 'models' && (ui.omOpen || ui.ddOpen)) positionPopovers();
 
   if (focusId) {
     const nextEl = document.getElementById(focusId)
@@ -1352,18 +1897,72 @@ function render() {
   if (window.scrollY !== prevScrollY) window.scrollTo(0, prevScrollY);
 }
 
+function refreshOmDom() {
+  if (!ui.omOpen) return;
+  const spec = currentSlotSpec(ui.omOpen);
+  const trigger = document.getElementById('om-trigger-' + ui.omOpen);
+  if (trigger) {
+    const ico = trigger.querySelector('.om-ico');
+    const mdl = trigger.querySelector('.om-pill-model');
+    const eff = trigger.querySelector('.om-pill-effort');
+    if (ico) ico.innerHTML = agentSvg(spec.agent);
+    if (mdl) mdl.textContent = modelLabel(spec.agent, spec.model);
+    if (eff) eff.textContent = effortTitle(spec.effort);
+  }
+  const list = document.getElementById('om-model-list');
+  if (list) list.innerHTML = renderOmModelList(spec);
+  document.querySelectorAll('.om-rail-btn').forEach(btn => {
+    const active = btn.dataset.agent === ui.omAgent;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+  const idx = effortIdx(spec.effort);
+  const maxIdx = EFFORT_LEVELS.length - 1;
+  const pct = maxIdx > 0 ? idx / maxIdx : 0;
+  const lbl = document.getElementById('om-effort-label');
+  if (lbl) lbl.textContent = EFFORT_LEVELS[idx].label;
+  const slider = document.getElementById('om-slider');
+  if (slider) {
+    slider.style.setProperty('--p', String(pct));
+    slider.querySelectorAll('.om-slider-dot').forEach((dot, i) => {
+      dot.classList.toggle('cur', i === idx);
+      dot.classList.toggle('on', i < idx);
+    });
+  }
+  const range = document.getElementById('om-effort-range');
+  if (range) {
+    if (Number(range.value) !== idx) range.value = String(idx);
+    range.setAttribute('aria-valuetext', EFFORT_LEVELS[idx].label);
+  }
+}
+
 document.addEventListener('click', (e) => {
-  const picker = e.target.closest('.model-picker');
-  document.querySelectorAll('.model-picker[open]').forEach(open => { if (open !== picker) open.open = false; });
   const actBtn = e.target.closest('[data-act]');
+  const inOm = Boolean(e.target.closest('.om-popover'));
+  const inDd = Boolean(e.target.closest('.om-dd'));
+  let closedFloating = false;
+  if (ui.omOpen && !inOm && (!actBtn || actBtn.dataset.act !== 'toggle-om')) {
+    ui.omOpen = null;
+    ui.omSearch = '';
+    closedFloating = true;
+  }
+  if (ui.ddOpen && !inDd && (!actBtn || actBtn.dataset.act !== 'toggle-dd')) {
+    ui.ddOpen = null;
+    closedFloating = true;
+  }
   if (actBtn) {
     const act = actBtn.dataset.act;
     if (act === 'switch-view') {
+      ui.omOpen = null;
+      ui.ddOpen = null;
       ui.selectedTab = actBtn.dataset.view;
       ui.returnTab = null;
       ui.error = '';
       void loadView().catch(err => { ui.error = String(err); render(); });
     } else if (act === 'toggle-models') {
+      ui.omOpen = null;
+      ui.omSearch = '';
+      ui.ddOpen = null;
       if (ui.tab === 'models') {
         ui.selectedTab = ui.returnTab === 'models' ? null : ui.returnTab;
         ui.returnTab = null;
@@ -1373,17 +1972,58 @@ document.addEventListener('click', (e) => {
       }
       ui.error = '';
       void loadView().catch(err => { ui.error = String(err); render(); });
-    } else if (act === 'pick-model-value') {
-      const { slot, field, value } = actBtn.dataset;
-      if (field === 'project' || field === 'role') {
-        if (field === 'project') ui.overrideProject = value;
-        else ui.overrideRole = value;
-        delete ui.modelEdits.override;
+    } else if (act === 'toggle-om') {
+      const slot = actBtn.dataset.slot;
+      if (ui.omOpen === slot) {
+        ui.omOpen = null;
+        ui.omSearch = '';
+        render();
       } else {
-        editModel(slot, field, value);
+        ui.ddOpen = null;
+        ui.omOpen = slot;
+        const spec = currentSlotSpec(slot);
+        ui.omAgent = AGENT_CATALOG.some(a => a.id === spec.agent) ? spec.agent : AGENT_CATALOG[0].id;
+        ui.omSearch = '';
+        render();
+        const searchInp = document.getElementById('om-search');
+        if (searchInp) searchInp.focus({ preventScroll: true });
       }
+    } else if (act === 'om-agent') {
+      ui.omAgent = actBtn.dataset.agent;
+      ui.omSearch = '';
+      const searchInp = document.getElementById('om-search');
+      if (searchInp) searchInp.value = '';
+      const clr = document.querySelector('.om-search-clear');
+      if (clr) clr.remove();
+      refreshOmDom();
+    } else if (act === 'om-clear-search') {
+      ui.omSearch = '';
       render();
-      document.getElementById('pick-' + slot + '-' + field)?.focus({ preventScroll: true });
+      const searchInp = document.getElementById('om-search');
+      if (searchInp) searchInp.focus({ preventScroll: true });
+    } else if (act === 'om-pick-model') {
+      if (!ui.omOpen) return;
+      const agent = actBtn.dataset.agent;
+      const model = actBtn.dataset.model;
+      editModelPatch(ui.omOpen, { agent, model });
+      if (AGENT_CATALOG.some(a => a.id === agent)) ui.omAgent = agent;
+      refreshOmDom();
+    } else if (act === 'toggle-dd') {
+      const field = actBtn.dataset.dd;
+      ui.omOpen = null;
+      ui.omSearch = '';
+      ui.ddOpen = ui.ddOpen === field ? null : field;
+      render();
+    } else if (act === 'pick-dd') {
+      const field = actBtn.dataset.dd;
+      const value = actBtn.dataset.value;
+      if (field === 'project') ui.overrideProject = value;
+      else if (field === 'role') ui.overrideRole = value;
+      delete ui.modelEdits.override;
+      ui.ddOpen = null;
+      render();
+      const trig = document.getElementById('dd-trigger-' + field);
+      if (trig) trig.focus({ preventScroll: true });
     } else if (['save-models', 'reset-models', 'add-model-override', 'remove-model-override'].includes(act)) {
       void updateModels(act, actBtn.dataset.proj);
     } else if (act === 'refresh') {
@@ -1553,13 +2193,40 @@ document.addEventListener('click', (e) => {
   if (pageBtn) {
     ui.page = Number(pageBtn.dataset.page);
     void loadView().catch(err => { ui.error = String(err); render(); });
+    return;
   }
+
+  if (closedFloating) render();
 });
 
 document.addEventListener('input', (e) => {
   const t = e.target;
-  if (t.dataset.modelSlot) {
-    editModel(t.dataset.modelSlot, 'model', t.value);
+  if (t.id === 'om-search') {
+    ui.omSearch = t.value;
+    if (ui.omOpen) {
+      const list = document.getElementById('om-model-list');
+      if (list) list.innerHTML = renderOmModelList(currentSlotSpec(ui.omOpen));
+      const bar = t.parentElement;
+      if (bar) {
+        let clr = bar.querySelector('.om-search-clear');
+        if (ui.omSearch && !clr) {
+          clr = document.createElement('button');
+          clr.type = 'button';
+          clr.className = 'om-search-clear';
+          clr.dataset.act = 'om-clear-search';
+          clr.setAttribute('aria-label', '清空搜索');
+          clr.textContent = '×';
+          bar.appendChild(clr);
+        } else if (!ui.omSearch && clr) {
+          clr.remove();
+        }
+      }
+    }
+  } else if (t.id === 'om-effort-range') {
+    if (!ui.omOpen) return;
+    const lv = EFFORT_LEVELS[Number(t.value)] || EFFORT_LEVELS[0];
+    editModel(ui.omOpen, 'effort', lv.id);
+    refreshOmDom();
   } else if (t.id === 'proj-search') {
     ui.query = t.value;
     ui.page = 0;
@@ -1583,8 +2250,23 @@ document.addEventListener('keydown', (e) => {
   const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA');
 
   if (e.key === 'Escape') {
-    const picker = document.querySelector('.model-picker[open]');
-    if (picker) { picker.open = false; picker.querySelector('summary').focus(); return; }
+    if (ui.omOpen) {
+      const slot = ui.omOpen;
+      ui.omOpen = null;
+      ui.omSearch = '';
+      render();
+      const trig = document.getElementById('om-trigger-' + slot);
+      if (trig) trig.focus({ preventScroll: true });
+      return;
+    }
+    if (ui.ddOpen) {
+      const field = ui.ddOpen;
+      ui.ddOpen = null;
+      render();
+      const trig = document.getElementById('dd-trigger-' + field);
+      if (trig) trig.focus({ preventScroll: true });
+      return;
+    }
     if (ui.editingStage) { ui.editingStage = null; ui.stageDraft = ''; render(); return; }
     if (ui.addingTaskFor) { ui.addingTaskFor = null; ui.taskDraft = ''; render(); return; }
     if (typing) { t.blur(); return; }
@@ -1594,6 +2276,12 @@ document.addEventListener('keydown', (e) => {
 
   if (e.key === 'Enter') {
     if (e.isComposing || e.keyCode === 229) return;
+    if (t && t.id === 'om-search' && ui.omOpen) {
+      e.preventDefault();
+      const first = document.querySelector('#om-model-list .om-item');
+      if (first) first.click();
+      return;
+    }
     if (t && t.dataset && t.dataset.draft) {
       if (!e.shiftKey) {
         e.preventDefault();
@@ -1650,10 +2338,14 @@ document.addEventListener('keydown', (e) => {
 
 window.orca.plugin.on('queue.updated', (upd) => { void acceptUpdate(upd); });
 window.orca.on('theme', () => { render(); });
+if (typeof window.addEventListener === 'function') {
+  window.addEventListener('resize', positionPopovers);
+  window.addEventListener('scroll', positionPopovers, true);
+}
 setInterval(() => {
   const el = document.activeElement;
   const isTyping = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
-  if (ui.view && !ui.editingStage && !ui.addingTaskFor && !isTyping && !document.querySelector('.model-picker[open]')) render();
+  if (ui.view && !ui.editingStage && !ui.addingTaskFor && !isTyping && !ui.omOpen && !ui.ddOpen) render();
 }, 30000);
 void loadView().catch(err => { ui.error = String(err); render(); });
 </script>

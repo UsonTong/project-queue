@@ -64,6 +64,8 @@ test('Orca 原生无框极简 HTML 面板无页签、无常驻派活栏且无外
   assert.doesNotMatch(html, /role="tablist"/)
   assert.doesNotMatch(html, /VIEW_TABS/)
   assert.doesNotMatch(html, /<select\b/i)
+  assert.doesNotMatch(html, /<datalist\b/i)
+  assert.doesNotMatch(html, /▾/)
   assert.doesNotMatch(html, /quick-box/)
   assert.doesNotMatch(html, /group-box/)
   assert.match(html, /button, summary, input, textarea \{ outline: none \}/)
@@ -108,22 +110,28 @@ test('右上角齿轮进入模型设置，展示只读 Bot 层、施工与议会
   assert.match(html, /topbar-title">待处理<\/h1>[\s\S]*?data-act="switch-view" data-view="projects"[^>]*>项目总账/)
   assert.match(html, /ui\.tab === 'models' \? renderModelsView\(s\)/)
 
-  const layerRows = html.match(/const layerRows = s\.botLayers\.map\([\s\S]*?\.join\(''\);/)?.[0] ?? ''
+  const layerRows = html.match(/const layerRows = s\.botLayers\.map\([\s\S]*?\}\)\.join\(''\);/)?.[0] ?? ''
   assert.match(layerRows, /第 \$\{i \+ 1\} 层[\s\S]*layer\.name[\s\S]*唯一前台[\s\S]*隐身后台/)
   assert.match(layerRows, /layer\.exists \? layer\.agent[\s\S]*待创建/)
-  assert.doesNotMatch(layerRows, /<input\b|<button\b|model(?:Controls|Picker)\(/)
-  assert.match(html, /对话与编排层（Orca Bot 设置）[\s\S]*?\$\{layerRows\}/)
+  assert.match(layerRows, /s\.homeChatId[\s\S]*s\.managerHomeChatId/)
+  assert.match(layerRows, /data-act="open-chat"[\s\S]*打开去切换 ↗/)
+  assert.doesNotMatch(layerRows, /<input\b|omPill\(/)
+  assert.match(html, /对话与编排层（Orca Bot 设置）[\s\S]*?\$\{layerRows\}[\s\S]*?Orca 限制插件无法直接修改 Bot 引擎；请点右侧打开对话后，在底部或 Bot 设置中切换/)
 
   assert.match(html, /第 3 层施工队与议会[\s\S]*?roleRow\('backend'[\s\S]*?roleRow\('frontend'[\s\S]*?cfg\.roles\.council\.map/)
-  assert.match(html, /modelPicker\(slot, 'agent'[\s\S]*?<input[^>]*data-model-slot[\s\S]*?modelPicker\(slot, 'effort'/)
+  assert.match(html, /class="om-pill[\s\S]*?data-act="toggle-om"/)
+  assert.match(html, /class="om-popover"[\s\S]*?Search all models and agents\.\.\.[\s\S]*?class="om-rail"[\s\S]*?id="om-model-list"[\s\S]*?type="range"[^>]*id="om-effort-range"/)
+  assert.match(html, /使用自定义模型：/)
   assert.match(html, /data-act="save-models"[\s\S]*?data-act="reset-models"/)
   assert.match(html, /\brequest\('queue\.saveModelConfig', next\)/)
   assert.match(html, /\brequest\('queue\.resetModelConfig'\)/)
 
-  assert.match(html, /modelPicker\('override', 'project'[\s\S]*?modelPicker\('override', 'role'/)
-  assert.match(html, /按项目单独覆写[\s\S]*?\$\{overrideRows\}[\s\S]*?modelControls\('override'[\s\S]*?projectPicker \+ rolePicker, addButton/)
+  assert.match(html, /customDropdown\('project'[\s\S]*?customDropdown\('role'/)
+  assert.match(html, /按项目单独覆写[\s\S]*?\$\{overrideRows\}[\s\S]*?\$\{projectPicker\}\$\{rolePicker\}\$\{omPill\('override'[\s\S]*?\$\{addButton\}/)
   assert.match(html, /data-act="remove-model-override"[\s\S]*?data-act="add-model-override"/)
   assert.match(html, /<footer[^>]*class="model-footer[^>]*>防漏回传兜底：[^\n]*watchdogStats\.running[^\n]*watchdogStats\.triggeredCount/)
+  assert.match(html, /\.ops-row \.btn \{[\s\S]*?background:\s*var\(--surface\)[\s\S]*?border:\s*1px solid var\(--line\)/)
+  assert.match(html, /class="btn xs subtle" data-act="set-archived"[^>]*>归档</)
 })
 
 test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
@@ -155,6 +163,8 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
     tab: 'models',
     page: 0,
     botName: '项目',
+    homeChatId: 'chat-front',
+    managerHomeChatId: 'chat-mgr',
     botLayers: [{ name: '项目', exists: true, agent: 'antigravity' }, { name: '项目经理', exists: true, agent: 'claude' }],
     modelConfig: {
       version: 1,
@@ -173,4 +183,21 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
   assert.match(root.innerHTML, /topbar-back[^>]*data-act="toggle-models"[\s\S]*?←[\s\S]*?模型设置/)
   assert.match(root.innerHTML, /icon-btn on" data-act="toggle-models"/)
   assert.doesNotMatch(root.innerHTML, /data-act="toggle-filter"/)
+  assert.match(root.innerHTML, /data-act="open-chat" data-chat="chat-front" data-bot="项目"[^>]*>打开去切换 ↗/)
+  assert.match(root.innerHTML, /data-act="open-chat" data-chat="chat-mgr" data-bot="项目经理"[^>]*>打开去切换 ↗/)
+  assert.match(root.innerHTML, /id="om-trigger-backend"[\s\S]*?gpt-6\.2-sol[\s\S]*?High/)
+  assert.match(root.innerHTML, /id="om-trigger-frontend"[\s\S]*?Gemini 4 Neon[\s\S]*?Default/)
+
+  panel.ui.omOpen = 'backend'
+  panel.ui.omAgent = 'codex'
+  panel.ui.omSearch = ''
+  panel.render()
+  assert.match(root.innerHTML, /id="om-popover"[\s\S]*?Search all models and agents\.\.\./)
+  assert.match(root.innerHTML, /data-act="om-agent" data-agent="codex"[\s\S]*?data-agent="claude"[\s\S]*?data-agent="antigravity"[\s\S]*?data-agent="grok"/)
+  assert.match(root.innerHTML, /data-act="om-pick-model"[\s\S]*?data-model="gpt-6\.2-sol"[\s\S]*?aria-pressed="true"/)
+  assert.match(root.innerHTML, /id="om-effort-label">High<[\s\S]*?id="om-effort-range"[^>]*value="3"/)
+
+  panel.ui.omSearch = 'my-custom-model-v9'
+  panel.render()
+  assert.match(root.innerHTML, /使用自定义模型：my-custom-model-v9/)
 })
