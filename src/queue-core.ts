@@ -237,7 +237,6 @@ function mergeKernel(
     const matched = bot && bot.repos.length === 1 ? bot : undefined
     const project: Project = {
       ...(matched ?? newProject(row.name, snapshot.botName)), name: row.name, source: 'kernel', projectId: row.id,
-      botProjectName: matched?.name,
       runningItems: [...(matched?.runningItems ?? [])], plannedItems: [...(matched?.plannedItems ?? [])],
       recentClosed: [...(matched?.recentClosed ?? [])],
       repos: matched?.repos ?? (path ? [{ name: path.split(/[/\\]/).pop() || path, hasAgentsMd: pathExists(path + '/AGENTS.md') }] : []),
@@ -247,6 +246,7 @@ function mergeKernel(
     }
     kernelProjects.set(row.id, project)
     if (matched) {
+      project.botProjectName = matched.name
       merged.set(matched, project)
       botStatuses.set(project, matched.status)
     }
@@ -260,7 +260,8 @@ function mergeKernel(
     project.activeNeedsYouCount++
     project.lastActiveAt = Math.max(project.lastActiveAt, decision.createdAt)
     snapshot.activeQueue.push({
-      source: 'kernel', decisionId: decision.id, projectId: project.projectId, taskId: decision.taskId ?? undefined,
+      source: 'kernel', decisionId: decision.id, projectId: decision.projectId,
+      ...(typeof decision.taskId === 'string' ? { taskId: decision.taskId } : {}),
       number: numberFor(decision.id), eventId: decision.id, botName: snapshot.botName,
       title: decision.title, projectName: project.name, chatId: snapshot.homeChatId, at: decision.createdAt,
       decisionCount: 1, grillWaiting: false, grillNote: '', ...kernelQuestion(decision)

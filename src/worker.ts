@@ -1,4 +1,5 @@
-import type { OrcaWorkerApi, Disposable } from 'orca/worker'
+import type { PluginPanelEvents, PluginRequests, PluginRequestInput, PluginRequestOutput } from 'orca/host'
+import type { OrcaWorkerApi, Disposable, PanelRequestContext } from 'orca/worker'
 // Orca supplies the Node runtime. Its generated author typings omit Node modules.
 // @ts-ignore Node built-in
 import { execFile } from 'node:child_process'
@@ -265,6 +266,12 @@ function completionBody(item: Row, owner: string, number: number, title: string)
 
 const sourceMode = (value: unknown): DataSourceMode => value === 'kernel' || value === 'bots' ? value : 'hybrid'
 
+// The panel bridge validates the structured value before it reaches the panel.
+// Apply JSON serialization rules at the boundary without changing worker state.
+function panelJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value) ?? 'null')
+}
+
 export function createWorker(
   executeCommand: Execute = execute,
   clock = Date.now,
@@ -291,6 +298,16 @@ export function createWorker(
     for (const subscription of subscriptions.splice(0)) subscription.dispose()
   }
   async function activate(orca: OrcaWorkerApi) {
+    function handlePanel<K extends keyof PluginRequests>(name: K, handler: (
+      input: PluginRequestInput<K>, context: PanelRequestContext
+    ) => PluginRequestOutput<K> | Promise<PluginRequestOutput<K>>) {
+      return orca.panels.handle(name, async (input, context) => panelJson(await handler(input, context)))
+    }
+
+    function postPanel<K extends keyof PluginPanelEvents>(event: K, payload: PluginPanelEvents[K]) {
+      orca.panels.post(event, panelJson(payload))
+    }
+
     const mock = await orca.storage.get('__mockSnapshot')
     const simulated = mock != null
     const fixture = object(mock)
@@ -378,7 +395,7 @@ export function createWorker(
       if (!force && snapshot && JSON.stringify(next) === JSON.stringify(snapshot)) return snapshot
       next.revision = ++revision
       snapshot = next
-      orca.panels.post('queue.updated', counts(next))
+      postPanel('queue.updated', counts(next))
       return next
     }
 
@@ -736,9 +753,9 @@ export function createWorker(
     await refresh()
     if (stopped) return
     subscriptions.push(
-      orca.panels.handle('queue.getState', input => currentView(snapshot, input)),
-      orca.panels.handle('queue.refresh', async () => counts(await refresh())),
-      orca.panels.handle('queue.defer', ({ itemNumber, botName, decisionId }) => serialize(async () => {
+      handlePanel('queue.getState', input => currentView(snapshot, input)),
+      handlePanel('queue.refresh', async () => counts(await refresh())),
+      handlePanel('queue.defer', ({ itemNumber, botName, decisionId }) => serialize(async () => {
         const card = cardFor(itemNumber, botName, decisionId)
         if (card.taskId !== undefined) {
           const { client, data } = writableKernel()
@@ -756,21 +773,21 @@ export function createWorker(
         deferItem(state, cardKey(card, bot), clock())
         return counts(await publish())
       })),
-      orca.panels.handle('queue.respond', respond),
-      orca.panels.handle('queue.grillItem', grillItem),
-      orca.panels.handle('queue.cancelGrill', ({ itemNumber, botName, decisionId }) => serialize(async () => {
+      handlePanel('queue.respond', respond),
+      handlePanel('queue.grillItem', grillItem),
+      handlePanel('queue.cancelGrill', ({ itemNumber, botName, decisionId }) => serialize(async () => {
         const card = cardFor(itemNumber, botName, decisionId)
         delete state.grilling[cardKey(card, bot)]
         return counts(await publish())
       })),
-      orca.panels.handle('queue.addTask', addTask),
-      orca.panels.handle('queue.grill', grill),
-      orca.panels.handle('queue.reviewStatus', reviewStatus),
-      orca.panels.handle('queue.setStage', setStage),
-      orca.panels.handle('queue.setArchived', setArchived),
-      orca.panels.handle('queue.saveModelConfig', updateModels),
-      orca.panels.handle('queue.resetModelConfig', () => updateModels(defaultModelConfig())),
-      orca.panels.handle('queue.openChat', ({ chatId, botName, source: targetSource }) => serialize(async () => {
+      handlePanel('queue.addTask', addTask),
+      handlePanel('queue.grill', grill),
+      handlePanel('queue.reviewStatus', reviewStatus),
+      handlePanel('queue.setStage', setStage),
+      handlePanel('queue.setArchived', setArchived),
+      handlePanel('queue.saveModelConfig', updateModels),
+      handlePanel('queue.resetModelConfig', () => updateModels(defaultModelConfig())),
+      handlePanel('queue.openChat', ({ chatId, botName, source: targetSource }) => serialize(async () => {
         if (targetSource === 'kernel') {
           const target = await frontChat()
           if (!simulated) await run(['bot', 'chats', 'open', target, '--bot', bot, '--focus', '--json'])

@@ -25,6 +25,16 @@ const dualBotMeta: NonNullable<TestWorkerOptions['botMetaLoader']> = name => ({
   name, exists: name === '项目' || name === '项目经理', agent: name === '项目' ? 'antigravity' : 'claude'
 })
 
+function nonJsonPaths(value: unknown, path = '$'): string[] {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean' ||
+    (typeof value === 'number' && Number.isFinite(value))) return []
+  if (Array.isArray(value)) return Array.from(value, (entry, index) => nonJsonPaths(entry, `${path}[${index}]`)).flat()
+  if (typeof value === 'object' && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)) {
+    return Object.entries(value).flatMap(([key, entry]) => nonJsonPaths(entry, `${path}.${key}`))
+  }
+  return [`${path} (${String(value)})`]
+}
+
 function fakeKernel() {
   const root = mkdtempSync(join(tmpdir(), 'project-queue-kernel-'))
   const kernelConfigPath = join(root, 'client.json')
@@ -92,8 +102,69 @@ function fakeKernel() {
     return Response.json({ error: token }, { status: 404 })
   }
   const cleanup = () => rmSync(root, { recursive: true, force: true })
-  return { seen, token, url, kernelConfigPath, settings, controls, fetcher, projects, tasks, decisions, project, cleanup }
+  return { seen, token, url, kernelConfigPath, settings, controls, fetcher, projects, tasks, decisions, project, decision, cleanup }
 }
+
+test('内核项目没有匹配的 Bot 时，三个标签的视图和面板响应都符合严格 JSON', async () => {
+  const kernel = fakeKernel()
+  const sandbox = kernel.project('k-sandbox', 'e2e-sandbox', '/home/test/e2e-sandbox')
+  kernel.projects.splice(0, kernel.projects.length, sandbox)
+  kernel.tasks.length = 0
+  kernel.decisions.length = 0
+  const tabs = ['queue', 'projects', 'models'] as const
+  const views = (snapshot: Parameters<typeof currentView>[0]) =>
+    tabs.flatMap(tab => nonJsonPaths(currentView(snapshot, { tab }), tab))
+  const w = await mountWorker(createTestWorker(async () => ({}), { kernelFetch: kernel.fetcher }),
+    { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    const snapshotFor = (decisions: typeof kernel.decisions) => aggregate(
+      emptySources(), localState(), 1000, () => false, '项目', true, DEFAULT_GROUPS, {}, 2, [],
+      { useBots: false, kernel: { ledger: { projects: [sandbox], tasks: [], decisions }, numberFor: () => -1, complete: true } }
+    ).snapshot
+    const standalone = { ...kernel.decision('独立问题', null, 100), projectId: sandbox.id }
+    const violations = [...views(snapshotFor([])), ...views(snapshotFor([standalone]))]
+    for (const tab of tabs) {
+      const view = await w.request('queue.getState', { tab })
+      assert.equal(view.tab, tab)
+      assert.equal(view.kernelStatus?.connected, true)
+      if (tab !== 'queue') assert.deepEqual(view.projects.map(project => project.name), ['e2e-sandbox'])
+      violations.push(...nonJsonPaths(view, `queue.getState/${tab}`))
+    }
+    kernel.decisions.push(standalone)
+    await w.request('queue.refresh')
+    const queue = await w.request('queue.getState', { tab: 'queue' })
+    assert.equal(queue.activeQueue[0].decisionId, standalone.id)
+    violations.push(...nonJsonPaths(queue, 'queue.getState/queue'))
+    assert.deepEqual(violations, [])
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
+test('面板出口按 JSON 规则规范化载荷与异步返回值', async () => {
+  const at = new Date('2026-12-11T00:00:00Z')
+  const config = Object.assign(defaultModelConfig(), {
+    extra: { absent: undefined, numbers: [1, NaN, Infinity, -Infinity, undefined], at,
+      map: new Map(), set: new Set(), callback: () => {} }
+  })
+  const w = await mountWorker(createTestWorker(async () => ({}), { modelConfigLoader: () => ({ config }) }),
+    { host: mockHost({ settings: { dataSourceMode: 'bots' } }) })
+  try {
+    const view = await w.request('queue.getState', { tab: 'models' })
+    assert.deepEqual(nonJsonPaths(view), [])
+    assert.deepEqual((view.modelConfig as typeof config).extra, {
+      numbers: [1, null, null, null, null], at: at.toISOString(), map: {}, set: {}
+    })
+    assert.ok(Number.isNaN(config.extra.numbers[1]))
+    const refreshed = await w.request('queue.refresh')
+    assert.deepEqual(nonJsonPaths(refreshed), [])
+    assert.deepEqual(w.posts.at(-1)?.payload, refreshed)
+    assert.deepEqual(nonJsonPaths(w.posts.at(-1)?.payload), [])
+  } finally {
+    await w.deactivate()
+  }
+})
 
 test('内核 HTTP 客户端携带授权，读取原始和包装列表，按真实协议答卡、入队和延后', async () => {
   const kernel = fakeKernel()
