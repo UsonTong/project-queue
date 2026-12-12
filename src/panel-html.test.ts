@@ -44,7 +44,9 @@ test('内核连接胶囊、来源与决策内容在单卡和总账视图中正�
   state = { ...state, tab: 'projects', page: 0, projects: [kernel, bot], stallReport: {
     mode: 'dry-run', checkedAt: 1, errors: 0, stalled: [
       { dispatchId: 'ctx_q', title: '交付检查', project: '项目 ＆ 设计', kind: 'quota', notification: null, resumes: [] },
-      { dispatchId: 'ctx_i', title: '重跑测试', project: '项目 A', kind: 'interruption', resumes: [{ state: 'sent' }], notification: null }
+      { dispatchId: 'ctx_i', title: '重跑测试', project: '项目 A', kind: 'interruption', resumes: [{ state: 'sent' }], notification: null },
+      { dispatchId: 'ctx_expired', title: '旧派发', project: '项目 A', kind: 'expired', expiry: { reason: 'closed-item', bot: '项目经理', number: 113, status: 'done' } },
+      { dispatchId: 'ctx_newer', title: '有后继的旧派发', project: '项目 A', kind: 'expired', expiry: { reason: 'newer-dispatch', dispatchId: 'ctx_successor' } }
     ]
   } }
   panel.ui.selectedTab = 'projects'
@@ -57,6 +59,8 @@ test('内核连接胶囊、来源与决策内容在单卡和总账视图中正�
   assert.match(root.innerHTML, /停工巡检：运行中（仅识别）/)
   assert.match(root.innerHTML, /已停工 · 额度用完/)
   assert.match(root.innerHTML, /已停工 · 被中断 · 已自动续做 1\/2/)
+  assert.match(root.innerHTML, /已过期 · 项目经理 #113已结案/)
+  assert.match(root.innerHTML, /已过期 · 同一工作区已有后续派发/)
 
   state = { ...state, projects: [bot], kernelStatus: { mode: 'hybrid', connected: false, error: '暂时连不上编排内核' } }
   await panel.loadView()

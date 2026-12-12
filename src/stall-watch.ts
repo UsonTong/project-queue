@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto'
 import { object, rows, short, str } from './queue-core.ts'
 import type { Row } from './queue-core'
-import type { StallKind, StallMode, StallReceipt, StallReport, StalledDispatch } from './protocol'
+import type { StallExpiry, StallKind, StallMode, StallReceipt, StallReport, StalledDispatch } from './protocol'
 
 export const STALL_INTERVAL = 5 * 60_000
 const IDLE_LIMIT = 20 * 60_000
@@ -15,7 +15,8 @@ const QUOTA_RULES = [
   /额度.{0,12}(?:用完|耗尽|已达)|达到.{0,12}(?:限额|上限)/
 ]
 const KERNEL = /(?:^|[^a-z\d])agent[-_]kernel(?:$|[^a-z\d])/i
-const LABEL: Record<StallKind, string> = { quota: '额度用完', interruption: '被中断', idle: '自己停一轮', exited: '异常退出' }
+const LABEL: Record<StallKind, string> = { quota: '额度用完', interruption: '被中断', idle: '自己停一轮', exited: '异常退出', expired: '已过期' }
+const CLOSED_ITEMS = new Set(['done', 'cancelled', 'canceled'])
 
 type Execute = (args: string[]) => Promise<Row>
 type Probe = { fingerprint: string; since: number }
@@ -136,11 +137,11 @@ function readEvidence(read: Row) {
     fingerprint: terminalText ? createHash('sha256').update(terminalText).digest('hex') : '' }
 }
 
-async function paged(run: Execute, args: string[], key: string) {
+async function paged(run: Execute, args: string[], key: string, full = true) {
   const result: Row[] = [], seen = new Set<string>()
   let cursor = ''
   do {
-    const page = await run([...args, '--limit', '100', '--json', '--full', ...(cursor ? ['--cursor', cursor] : [])])
+    const page = await run([...args, '--limit', '100', '--json', ...(full ? ['--full'] : []), ...(cursor ? ['--cursor', cursor] : [])])
     result.push(...list(page, key))
     const metadata = object(page.page)
     cursor = field(page, 'nextCursor') || field(metadata, 'nextCursor')
@@ -148,6 +149,15 @@ async function paged(run: Execute, args: string[], key: string) {
     if (cursor) seen.add(cursor)
   } while (cursor)
   return result
+}
+
+function newerDispatch(workers: Row[], worker: ReturnType<typeof workerFields>) {
+  const ordered = workers.map(workerFields)
+  const position = ordered.findIndex(row => row.id === worker.id)
+  if (position < 0) throw new Error('Orca 已不再列出该 dispatch')
+  if (!worker.workspace) return ''
+  // worker-list orders every page newest first using the dispatch creation order.
+  return ordered.slice(0, position).find(row => row.workspace === worker.workspace)?.id ?? ''
 }
 
 function freshEntry(): Entry { return { resumes: [], notification: null } }
@@ -203,6 +213,29 @@ export async function sweepStalls(options: Options): Promise<StallReport> {
     return messages
   }
   const readGates = async (runId: string) => list(await fetch('gate-list', '--run', runId, '--status', 'pending', '--full'), 'gates')
+  const readWorkers = (runId: string) => paged(run, args('worker-list', '--run', runId), 'workers')
+  let botList: Promise<string[]> | undefined
+  function localBots() {
+    return botList ??= run(['bot', 'list', '--json']).then(result => {
+      const names = [...new Set(list(result, 'bots').map(bot => str(bot.name)).filter(Boolean))]
+      return names.includes(options.fallback) ? [options.fallback, ...names.filter(name => name !== options.fallback)] : names
+    })
+  }
+
+  async function expiryFor(worker: ReturnType<typeof workerFields>, inventory: () => Promise<Row[]>): Promise<StallExpiry | undefined> {
+    let linked = false
+    for (const bot of await localBots()) {
+      const items = await paged(run, ['bot', 'item', 'list', '--bot', bot, '--all', '--link', 'dispatch:' + worker.id], 'items', false)
+      linked ||= items.length > 0
+      const closed = items.find(item => CLOSED_ITEMS.has(str(item.status).toLowerCase()))
+      if (closed) return { reason: 'closed-item', bot, number: typeof closed.number === 'number' ? closed.number : null, status: str(closed.status) }
+      if (items.some(item => !str(item.status))) throw new Error('待办缺少状态')
+    }
+    if (linked) return
+    const dispatchId = newerDispatch(await inventory(), worker)
+    if (dispatchId) return { reason: 'newer-dispatch', dispatchId }
+  }
+
   const openRuns = await paged(run, args('run-list'), 'runs')
   const pending: { stall: StalledDispatch; worker: ReturnType<typeof workerFields>; activity: number; fingerprint: string }[] = []
   const probed = new Set<string>()
@@ -213,7 +246,7 @@ export async function sweepStalls(options: Options): Promise<StallReport> {
       const runRow = openRuns[index++], runId = str(runRow.id)
       if (!runId) continue
       try {
-        const workers = await paged(run, args('worker-list', '--run', runId), 'workers')
+        const workers = await readWorkers(runId)
         report.runs++
         const candidates = workers.filter(row => {
           const w = workerFields(row)
@@ -269,13 +302,18 @@ export async function sweepStalls(options: Options): Promise<StallReport> {
             const kernel = options.kernelWorkspace(workspace) || [runRow, row, detail, task, brief].some(metadata =>
               metadata.source === 'kernel' || metadata.origin === 'kernel' || KERNEL.test([metadata.source, metadata.origin, metadata.coordinator_handle,
                 metadata.objective, metadata.preamble, workspace].map(str).join(' ')))
+            let expiry: StallExpiry | undefined, linkCheckFailed = false
+            try { expiry = await expiryFor(worker, () => Promise.resolve(workers)) }
+            catch { linkCheckFailed = true; report.errors++ }
             const resume = kind === 'idle' || kind === 'interruption'
             const lastResume = entry.resumes.at(-1)?.at ?? 0
             const cooling = lastResume > 0 && now - lastResume <= (kind === 'idle' ? IDLE_LIMIT : STALL_INTERVAL - 1)
-            const action = kernel || entry.notification || resume && cooling ? null : resume && entry.resumes.length < RESUME_LIMIT ? 'continue' : 'handoff'
-            const recipient = action === 'continue' ? 'dispatch:' + id : coordinator(runRow, detail, brief) || 'bot:' + options.fallback
+            const action = expiry || linkCheckFailed || kernel || entry.notification || resume && cooling ? null :
+              resume && entry.resumes.length < RESUME_LIMIT ? 'continue' : 'handoff'
+            const recipient = action === 'continue' ? 'dispatch:' + id : action === 'handoff' ? coordinator(runRow, detail, brief) || 'bot:' + options.fallback : ''
             const stall: StalledDispatch = { dispatchId: id, runId, project, title: field(task, 'title', 'task_title') || field(runRow, 'objective') || id,
-              kind, lastLine: evidence.lastLine, recovery: kind === 'quota' ? evidence.recovery : '', kernel, action, recipient,
+              kind: expiry ? 'expired' : kind, ...(expiry && { expiry }), lastLine: evidence.lastLine,
+              recovery: kind === 'quota' ? evidence.recovery : '', kernel, action, recipient,
               resumes: [...entry.resumes], notification: entry.notification }
             report.stalled.push(stall)
             if (action) pending.push({ stall, worker, activity, fingerprint: evidence.fingerprint })
@@ -312,7 +350,15 @@ export async function sweepStalls(options: Options): Promise<StallReport> {
         report.stalled = report.stalled.filter(entry => entry.dispatchId !== worker.id)
         continue
       }
-    } catch { report.errors++; continue }
+      const expiry = await expiryFor(worker, () => readWorkers(stall.runId))
+      if (expiry) {
+        stall.kind = 'expired'
+        stall.expiry = expiry
+        stall.action = null
+        stall.recipient = ''
+        continue
+      }
+    } catch { report.errors++; stall.action = null; stall.recipient = ''; continue }
     if (!options.active() || options.kernelWorkspace(worker.workspace)) continue
     const entry = Object.hasOwn(journal, stall.dispatchId) ? journal[stall.dispatchId] : freshEntry()
     const receipt: StallReceipt = { at: clock(), state: 'reserved', to: stall.recipient }

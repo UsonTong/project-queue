@@ -1318,8 +1318,9 @@ function renderProjectRow(p, isArchived) {
       ? `<div class="kv-row"><div class="kv-k">进行中</div><div class="kv-v"><div class="flat-list">
           ${p.runningItems.map(i => {
             const stalled = ui.view?.stallReport?.stalled.filter(d => i.dispatchIds?.includes(d.dispatchId)) || [];
-            return `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span>${stalled.length
-              ? `<span class="meta-txt coral" title="${esc(stalled.map(stallLabel).join(' / '))}">已停工 ${stalled.length} 项</span>`
+            const liveStalls = stalled.filter(d => d.kind !== 'expired').length;
+            return `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span>${liveStalls
+              ? `<span class="meta-txt coral" title="${esc(stalled.map(stallLabel).join(' / '))}">已停工 ${liveStalls} 项</span>`
               : `<span class="meta-txt">${esc(relTime(i.at))}</span>`}</div>`;
           }).join('')}
           ${p.activeWorkers.map(w => `<div class="flat-item"><span class="flat-main"><span class="mono-id">${esc(w.agent === 'antigravity' ? 'AGY' : w.agent === 'codex' ? 'Codex' : w.agent)}</span><span>${esc(w.title)}</span></span></div>`).join('')}
@@ -1388,6 +1389,14 @@ function renderProjectRow(p, isArchived) {
 }
 
 function stallLabel(d) {
+  if (d.kind === 'expired') {
+    if (d.expiry?.reason === 'closed-item') {
+      const item = [d.expiry.bot, d.expiry.number == null ? '' : `#${d.expiry.number}`].filter(Boolean).join(' ');
+      const state = d.expiry.status?.toLowerCase() === 'done' ? '已结案' : '已取消';
+      return ['已过期', `${item || '关联待办'}${state}`].join(' · ');
+    }
+    return '已过期 · 同一工作区已有后续派发';
+  }
   const reasons = { quota: '额度用完', interruption: '被中断', idle: '自己停一轮', exited: '异常退出' };
   const parts = ['已停工', reasons[d.kind]];
   if (d.kernel) parts.push('内核接管');

@@ -76,15 +76,18 @@ export type ModelConfig = {
 export type BotLayerInfo = { name: string; exists: boolean; agent: string }
 export type WatchdogStats = { running: boolean; triggeredCount: number }
 export type StallMode = 'dry-run' | 'active' | 'off'
-export type StallKind = 'quota' | 'interruption' | 'idle' | 'exited'
+export type StallKind = 'quota' | 'interruption' | 'idle' | 'exited' | 'expired'
 export type StallAction = 'continue' | 'handoff'
 export type StallReceipt = { at: number; state: 'reserved' | 'sent' | 'failed'; to: string }
+export type StallExpiry = { reason: 'closed-item'; bot: string; number: number | null; status: string } |
+  { reason: 'newer-dispatch'; dispatchId: string }
 export type StalledDispatch = {
   dispatchId: string
   runId: string
   project: string
   title: string
   kind: StallKind
+  expiry?: StallExpiry
   lastLine: string
   recovery: string
   kernel: boolean

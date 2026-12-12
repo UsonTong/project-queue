@@ -9,14 +9,16 @@ function host() {
   let now = start, journal: unknown = {}, failSend = false, waitingAtSend = false
   const sends: string[][] = []
   const workers: Row[] = [], messages: Row[] = [], gates: Row[] = []
+  const otherRun: Row[] = [], itemLookups: string[][] = []
   const reads = new Map<string, Row>(), inspectionCount = new Map<string, number>()
+  let linkedItems = (_bot: string, _link: string, _cursor: string): Row => ({ items: [] })
   const storage = {
     read: async () => structuredClone(journal),
     write: async (value: unknown) => { journal = structuredClone(value) }
   }
   function add(id: string, liveness: string, text: string, options: Row = {}) {
     const terminal = 'structworker_' + id, taskId = 'task_' + id
-    const { at = start - 21 * 60_000, workspace = '/workspaces/sample/branch', ...fields } = options
+    const { at = start - 21 * 60_000, workspace = '/workspaces/sample/' + id, ...fields } = options
     const projection = { dispatchId: id, taskId, stage: { worker: 'ready' }, outcome: 'in_progress',
       liveness: { verdict: liveness, observedAt: start }, attention: { categories: fields.interruption ? ['interruption'] : [] }, workspace: { id: workspace } }
     workers.push({ dispatchId: id, taskId, workerState: 'ready', agentTerminalHandle: terminal, projection, ...fields })
@@ -25,11 +27,17 @@ function host() {
   async function run(args: string[]): Promise<Row> {
     const arg = (flag: string) => args.includes(flag) ? args[args.indexOf(flag) + 1] : ''
     const id = arg('--dispatch'), worker = workers.find(row => row.dispatchId === id)
+    if (args[0] === 'bot') {
+      if (args[1] === 'list') return { bots: [{ name: '项目经理' }, { name: '项目' }] }
+      itemLookups.push(args)
+      assert.ok(args.includes('--all'))
+      return linkedItems(arg('--bot'), arg('--link'), arg('--cursor'))
+    }
     switch (args[1]) {
       case 'run-list': return arg('--cursor') ? { runs: [{ id: 'run_2' }] } :
         { runs: [{ id: 'run_1', objective: '示例项目' }], nextCursor: 'page2' }
       case 'worker-list': {
-        if (arg('--run') === 'run_2') return { workers: [] }
+        if (arg('--run') === 'run_2') return { workers: otherRun }
         return arg('--cursor') ? { workers: workers.slice(1), page: { hasMore: false } } :
           { workers: workers.slice(0, 1), page: workers.length > 1 ? { hasMore: true, nextCursor: 'workers2' } : {} }
       }
@@ -50,7 +58,8 @@ function host() {
       default: throw new Error('Unexpected command: ' + args.join(' '))
     }
   }
-  return { workers, messages, gates, reads, sends, add, run, storage, advance: (delta: number) => { now += delta },
+  return { workers, messages, gates, reads, sends, add, run, storage, itemLookups, otherRun,
+    linkItems: (lookup: typeof linkedItems) => { linkedItems = lookup }, advance: (delta: number) => { now += delta },
     failSend: () => { failSend = true }, waitAtSend: () => { waitingAtSend = true },
     options: { run, storage, clock: () => now, active: () => true, kernelWorkspace: (workspace: string) => workspace.includes('/pilot/'),
       projectName: () => '', fallback: '项目经理' } }
@@ -154,4 +163,64 @@ test('无时间戳的终端输出仅在内容持续未变超过 20 分钟时判�
   assert.equal((await check()).stalled[0].kind, 'idle')
   h.reads.set('terminal', { terminal: { lines: ['恢复进度了'] } })
   assert.deepEqual((await check()).stalled, [])
+})
+
+test('关联 Done 或 Cancelled 待办均已过期，查两个 Bot 和后续分页', async () => {
+  const h = host()
+  h.add('closed', 'exited', 'interrupted', { interruption: true })
+  h.add('cancelled', 'exited', 'Usage limit reached')
+  h.linkItems((bot, link, cursor) => {
+    if (bot === '项目经理' && link === 'dispatch:closed') return cursor ? { items: [{ number: 113, status: 'done' }] } :
+      { items: [{ number: 2, status: 'planned' }], nextCursor: 'items2' }
+    if (bot === '项目' && link === 'dispatch:cancelled') return { items: [{ number: 20, status: 'Cancelled' }] }
+    return { items: [] }
+  })
+  const report = await sweepStalls({ ...h.options, mode: 'active' })
+  assert.equal(report.errors, 0)
+  assert.deepEqual(report.stalled.map(row => [row.dispatchId, row.kind, row.action, row.expiry]), [
+    ['cancelled', 'expired', null, { reason: 'closed-item', bot: '项目', number: 20, status: 'Cancelled' }],
+    ['closed', 'expired', null, { reason: 'closed-item', bot: '项目经理', number: 113, status: 'done' }]
+  ])
+  assert.ok(h.itemLookups.some(args => args.includes('items2')))
+  assert.equal(h.sends.length, 0)
+})
+
+test('无关联待办时仅同 Run 同工作区的更新派发会判过期，仍打开的待办按常规处理', async () => {
+  const h = host()
+  h.add('newer', 'exited', '', { workerState: 'succeeded', workspace: 'shared' })
+  h.add('old-unlinked', 'exited', 'Usage limit reached', { workspace: 'shared' })
+  h.add('old-with-open', 'exited', 'interruption', { workspace: 'shared', interruption: true })
+  h.add('own-workspace', 'exited', 'interruption', { workspace: 'different-workspace', interruption: true })
+  h.add('different-run-successor', 'exited', '', { workerState: 'succeeded', workspace: 'different-workspace' })
+  h.otherRun.push(h.workers.pop()!)
+  h.add('older', 'exited', '', { workerState: 'succeeded', workspace: 'different-workspace' })
+  h.linkItems((_bot, link) => ({ items: link === 'dispatch:old-with-open' ? [{ number: 18, status: 'in_progress' }] : [] }))
+  const report = await sweepStalls({ ...h.options, mode: 'dry-run' })
+  assert.equal(report.errors, 0)
+  assert.deepEqual(report.stalled.map(row => [row.dispatchId, row.kind, row.action]), [
+    ['old-unlinked', 'expired', null], ['old-with-open', 'interruption', 'continue'], ['own-workspace', 'interruption', 'continue']
+  ])
+  assert.deepEqual(report.stalled[0].expiry, { reason: 'newer-dispatch', dispatchId: 'newer' })
+  assert.equal(h.sends.length, 0)
+})
+
+test('发前重新查询待办和无关联派发，结案、替换或查询失败时都保留零动作', async () => {
+  for (const update of ['closed', 'newer', 'failed']) {
+    const h = host()
+    h.add('old', 'exited', 'interruption', { workspace: 'shared', interruption: true })
+    let lookups = 0
+    h.linkItems(bot => {
+      if (bot !== '项目经理' || ++lookups < 2) return { items: [] }
+      if (update === 'failed') throw new Error('查询失败')
+      if (update === 'closed') return { items: [{ number: 9, status: 'done' }] }
+      h.add('successor', 'exited', '', { workerState: 'succeeded', workspace: 'shared' })
+      h.workers.unshift(h.workers.pop()!)
+      return { items: [] }
+    })
+    const report = await sweepStalls({ ...h.options, mode: 'active' })
+    assert.equal(report.errors, update === 'failed' ? 1 : 0)
+    assert.equal(report.stalled[0].kind, update === 'failed' ? 'interruption' : 'expired')
+    assert.equal(report.stalled[0].action, null)
+    assert.equal(h.sends.length, 0)
+  }
 })
