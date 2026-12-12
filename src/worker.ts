@@ -16,7 +16,9 @@ import {
   homeChatFor, itemKey, localState, object, parseModelConfig, parseProjectConfig, rows, short, str
 } from './queue-core.ts'
 import type { ProjectConfig, ProjectGroup, Row, Sources } from './queue-core'
-import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, DataSourceMode, GrillItem, KernelStatus, ModelConfig, Project, ProjectAction, Respond, SetArchived, SetStage, TabId } from './protocol'
+import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SetArchived, SetStage, TabId } from './protocol'
+import { botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues, parseCachedCatalog } from './model-catalog.ts'
+import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
 import type { KernelLedger } from './kernel-client'
 
@@ -25,12 +27,18 @@ type ConfigLoader = (botName: string) => ProjectConfig
 type StageSaver = (botName: string, projectName: string, stage: string) => void
 type ArchiveSaver = (botName: string, projectName: string, archived: boolean) => void
 type ModelConfigResult = { config: ModelConfig; warning?: string }
+type CatalogLoader = (cached: ModelCatalog | null) => Promise<ModelCatalog>
+type BotLaunchLoader = (botName: string) => Promise<BotLaunch | null>
 type WorkerConfig = {
   botMetaLoader?: (botName: string) => BotLayerInfo
   modelConfigLoader?: (botName: string) => ModelConfigResult
   modelConfigSaver?: (botName: string, config: ModelConfig) => void
   kernelFetch?: typeof fetch
+  catalogLoader?: CatalogLoader
+  botLaunchLoader?: BotLaunchLoader
 }
+const CATALOG_CACHE_KEY = 'modelCatalogCache'
+const CATALOG_TTL_MS = 5 * 60 * 1000
 
 function commandError(raw: unknown, fallback: string) {
   const detail = object(object(raw).error)
@@ -176,10 +184,10 @@ export function resolveOrcaCli(
   return 'orca'
 }
 
-export const execute: Execute = args => new Promise((resolve, reject) => {
+const executeWithin = (timeout: number): Execute => args => new Promise((resolve, reject) => {
   const childEnv = { ...env }
   delete childEnv.ELECTRON_RUN_AS_NODE
-  execFile(resolveOrcaCli(), args, { cwd: tmpdir(), env: childEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout: 30000, maxBuffer: 12 * 1024 * 1024 },
+  execFile(resolveOrcaCli(), args, { cwd: tmpdir(), env: childEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout, maxBuffer: 12 * 1024 * 1024 },
     (failure: Error | null, stdout: string) => {
       let raw
       try { raw = JSON.parse(stdout) } catch { return reject(failure || new Error('Orca 没有返回有效数据')) }
@@ -187,6 +195,35 @@ export const execute: Execute = args => new Promise((resolve, reject) => {
       resolve(object(raw.result))
     })
 })
+export const execute: Execute = executeWithin(30000)
+
+/** Orca's agent and model catalog, read the way Orca's own picker gets it. A provider's first
+ *  listing can take a while, so each call may wait up to 90 seconds. */
+export const loadOrcaCatalog: CatalogLoader = cached => fetchOrcaCatalog(executeWithin(90000), cached)
+
+export function orcaDataDir(environment: Record<string, string | undefined> = env, osPlatform: string = platform, home = homedir()) {
+  if (osPlatform === 'win32') return join(environment.APPDATA || join(home, 'AppData', 'Roaming'), 'orca')
+  if (osPlatform === 'darwin') return join(home, 'Library', 'Application Support', 'orca')
+  return join(environment.XDG_CONFIG_HOME || join(home, '.config'), 'orca')
+}
+
+/** Reads, without writing, the model and effort Orca keeps for a bot in the active profile. */
+export async function loadBotLaunch(botName: string, botsRoot = join(homedir(), '.orca', 'bots'), dataDir = orcaDataDir()): Promise<BotLaunch | null> {
+  const dir = findBotDir(botName, botsRoot)
+  const botId = dir ? str(object(JSON.parse(readFileSync(join(dir, 'bot.json'), 'utf8'))).id) : ''
+  let profile = 'local-default'
+  try { profile = str(object(JSON.parse(readFileSync(join(dataDir, 'orca-profile-index.json'), 'utf8'))).activeProfileId) || profile } catch { /* default profile */ }
+  const file = join(dataDir, 'profiles', profile, 'profile-state.db')
+  if (!existsSync(file)) throw new Error('找不到 Orca 的配置数据')
+  // @ts-ignore Node built-in
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    const row = db.prepare("SELECT payload FROM profile_state_documents WHERE domain = 'bots'").get()
+    if (!row) throw new Error('Orca 配置里没有 Bot 列表')
+    return botLaunchFrom(JSON.parse(String(row.payload)), botId, botName)
+  } finally { db.close() }
+}
 
 function limitCli(executeCommand: Execute): Execute {
   let active = 0
@@ -278,7 +315,8 @@ export function createWorker(
   readConfig: ConfigLoader = loadProjectConfig,
   writeStage: StageSaver = saveProjectStage,
   writeArchived: ArchiveSaver = saveProjectArchived,
-  { botMetaLoader = loadBotMeta, modelConfigLoader = loadModelConfig, modelConfigSaver = saveModelConfig, kernelFetch }: WorkerConfig = {}
+  { botMetaLoader = loadBotMeta, modelConfigLoader = loadModelConfig, modelConfigSaver = saveModelConfig, kernelFetch,
+    catalogLoader = loadOrcaCatalog, botLaunchLoader = loadBotLaunch }: WorkerConfig = {}
 ) {
   const run = limitCli(executeCommand)
   const subscriptions: Disposable[] = []
@@ -327,6 +365,8 @@ export function createWorker(
     }
     let botLayers = [unavailable(bot), unavailable(managerBot)]
     let modelConfig = defaultModelConfig(), modelWarning = ''
+    let catalog: ModelCatalog = emptyCatalog(), catalogCheckedAt = 0, catalogSync: Promise<void> | undefined
+    let launches: { launch: BotLaunch | null; error: string }[] = []
     let revision = 0, warnings: string[] = [], itemsComplete = true
     let projectGroups: ProjectGroup[] = DEFAULT_GROUPS
     let projectStages: Record<string, string> = {}
@@ -365,6 +405,13 @@ export function createWorker(
       state = cleaned
       next.initialTab = initialTab
       next.warnings = modelWarning ? [...warnings, modelWarning] : [...warnings]
+      next.modelCatalog = catalog
+      next.modelIssues = findModelIssues(modelConfig, catalog)
+      next.layerEngines = botLayers.map((layer, i): LayerEngine => {
+        const read = launches[i]
+        if (!layer.exists) return describeEngine(layer.name, layer.agent, null, '待创建', catalog)
+        return describeEngine(layer.name, layer.agent, read?.launch ?? null, read ? read.error : '正在读取', catalog)
+      })
       if (kernelStatus) {
         next.kernelStatus = { ...kernelStatus }
         if (mode === 'kernel' && !kernelStatus.connected && kernelStatus.error) next.warnings.push(kernelStatus.error)
@@ -494,9 +541,54 @@ export function createWorker(
       ])
     }
 
+    async function loadLaunches() {
+      if (simulated) {
+        launches = botLayers.map(layer => {
+          const launch = object(object(fixture.botLaunches)[layer.name])
+          return Object.keys(launch).length
+            ? { launch: { model: str(launch.model), effort: str(launch.effort) }, error: '' }
+            : { launch: null, error: '读不到当前模型' }
+        })
+        return
+      }
+      launches = await Promise.all(botLayers.map(async layer => {
+        if (!layer.exists) return { launch: null, error: '' }
+        try {
+          const launch = await botLaunchLoader(layer.name)
+          return { launch, error: launch ? '' : 'Orca 里找不到这个 Bot' }
+        } catch (error) {
+          return { launch: null, error: '读不到当前模型：' + errorText(error) }
+        }
+      }))
+    }
+
+    function syncCatalog(force = false) {
+      if (catalogSync) return catalogSync
+      if (!force && catalogCheckedAt && clock() - catalogCheckedAt < CATALOG_TTL_MS) return Promise.resolve()
+      catalogSync = (async () => {
+        if (simulated) {
+          const sample = parseCachedCatalog(fixture.modelCatalog)
+          catalog = sample ? { ...sample, synced: true } : emptyCatalog('示例数据没有模型目录')
+        } else {
+          const cached = parseCachedCatalog(await orca.storage.get(CATALOG_CACHE_KEY))
+          if (!catalogCheckedAt && cached) catalog = { ...cached, synced: false, syncing: true }
+          try {
+            catalog = await catalogLoader(cached)
+            await orca.storage.set(CATALOG_CACHE_KEY, { agents: catalog.agents, fetchedAt: catalog.fetchedAt })
+          } catch (error) {
+            catalog = fallbackCatalog(cached, errorText(error))
+          }
+        }
+        catalogCheckedAt = clock()
+        if (!stopped) await serialize(() => publish())
+      })().catch(e => { if (!stopped) orca.log('模型目录同步失败：' + String(e)) }).finally(() => { catalogSync = undefined })
+      return catalogSync
+    }
+
     async function refreshState() {
       loadLayerConfig()
-      await loadData()
+      await Promise.all([loadData(), loadLaunches()])
+      void syncCatalog()
       return publish()
     }
 
@@ -787,6 +879,10 @@ export function createWorker(
       handlePanel('queue.setArchived', setArchived),
       handlePanel('queue.saveModelConfig', updateModels),
       handlePanel('queue.resetModelConfig', () => updateModels(defaultModelConfig())),
+      handlePanel('queue.syncCatalog', async () => {
+        await syncCatalog(true)
+        return counts(snapshot)
+      }),
       handlePanel('queue.openChat', ({ chatId, botName, source: targetSource }) => serialize(async () => {
         if (targetSource === 'kernel') {
           const target = await frontChat()

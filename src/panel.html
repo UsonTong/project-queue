@@ -765,6 +765,17 @@ html.light {
   max-width: 150px;
 }
 .om-pill-txt.muted { color: var(--muted) }
+.om-pill.stale { border-color: color-mix(in srgb, var(--amber-fg) 55%, var(--line)) }
+.om-pill.stale .om-pill-model { color: var(--amber-fg); text-decoration: line-through; text-decoration-thickness: 1px }
+.om-stale-tag { font-size: 11px; color: var(--amber-fg); flex-shrink: 0 }
+.engine-txt { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap }
+.engine-txt .om-pill-effort { color: var(--fg) }
+.engine-txt.unknown { color: var(--faint) }
+.catalog-state { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted) }
+.catalog-state.stale { color: var(--amber-fg) }
+.model-issues { margin: 0; padding: 8px 10px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--amber-fg) 35%, var(--line));
+  font-size: 12px; line-height: 1.5; color: var(--amber-fg); list-style: none; display: flex; flex-direction: column; gap: 2px }
+.om-ico img { display: block }
 .om-chev {
   color: var(--muted);
   flex-shrink: 0;
@@ -901,6 +912,7 @@ html.light {
 .om-item.custom { color: var(--muted) }
 .om-item.custom .om-item-name { color: var(--fg) }
 .om-chk { color: var(--fg); opacity: .88; flex-shrink: 0 }
+.om-effort-empty { font-size: 12px; color: var(--muted) }
 .om-empty {
   padding: 18px 10px;
   font-size: 12px;
@@ -916,7 +928,7 @@ html.light {
   border-top: 1px solid var(--line-soft);
 }
 .om-effort-label {
-  min-width: 52px;
+  min-width: 40px;
   font-size: 12.5px;
   font-weight: 500;
   color: var(--fg);
@@ -1053,57 +1065,14 @@ const CHECK_CIRCLE = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none
 const IDLE_CIRCLE = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.6" stroke="var(--faint)" stroke-width="1.3"/></svg>';
 const CHEVRON_DOWN = '<svg class="om-chev" width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M4.2 6.2L8 10l3.8-3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const CHECK_MARK = '<svg class="om-chk" width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.4L6.6 11.4L12.5 4.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-const AGENT_SVGS = {
-  codex: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2a4.3 4.3 0 0 1 3.72 2.15 4.3 4.3 0 0 1 5.14 4.94A4.3 4.3 0 0 1 19.5 17a4.3 4.3 0 0 1-5.86 3.55A4.3 4.3 0 0 1 8.28 18.65a4.3 4.3 0 0 1-5.14-4.94A4.3 4.3 0 0 1 4.5 7a4.3 4.3 0 0 1 5.86-3.55A4.3 4.3 0 0 1 12 3.2Z"/><path d="M12 8.2l3.3 1.9v3.8L12 15.8l-3.3-1.9v-3.8L12 8.2Z"/><path d="M12 8.2V3.8M15.3 10.1l3.8-2.2M15.3 13.9l3.8 2.2M12 15.8v4.4M8.7 13.9l-3.8 2.2M8.7 10.1L4.9 7.9"/></svg>',
-  claude: '<svg viewBox="0 0 24 24" fill="none" stroke="#d97757" stroke-width="1.75" stroke-linecap="round"><path d="M12 3.2v17.6M3.2 12h17.6M5.8 5.8l12.4 12.4M18.2 5.8L5.8 18.2M8.7 4l6.6 16M15.3 4l-6.6 16M4 8.7l16 6.6M20 8.7l-16 6.6"/></svg>',
-  antigravity: '<svg viewBox="0 0 24 24" fill="none"><path d="M5.2 19.5C7.6 13.8 9.6 5.2 12 5.2c2.4 0 4.4 8.6 6.8 14.3" stroke="#3b82f6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.4 12.2C9.8 8.3 10.9 5.2 12 5.2c1.1 0 2.2 3.1 3.6 7" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round"/><path d="M10.4 7.5C11 6 11.5 5.2 12 5.2c.5 0 1 .8 1.6 2.3" stroke="#f59e0b" stroke-width="2" stroke-linecap="round"/></svg>',
-  grok: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="6.2"/><path d="M18.8 5.2L5.2 18.8"/></svg>',
+// The same artwork Orca 1.4.306 draws for each agent (src/renderer agent icons).
+const ORCA_AGENT_ICONS = {
+  "claude": "<svg viewBox=\"0 0 24 24\"><path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\" fill=\"#D97757\" fill-rule=\"nonzero\"/></svg>",
+  "codex": "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\" fill-rule=\"evenodd\"><path d=\"M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z\"/></svg>",
+  "antigravity": "<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAABYlBMVEVHcEw5iPw2i/IziPztaDo3ifeJwGA6iPhkhug3ifjtVEg6ivgujO00h/8wivRztHQ0iftrgdLrhy41ifA0iPs+mMJNrp7rWEgwifjgryrcVmJ4wXDiUlmPeMCGxWK3w0FhprPZVmJato0pktxVjflCqKqjbqeLxWKQeL/opSZBp6z1Uj3Xuy01ifwwiPg1h/87if8wh/wvivRCiv4vi+8zktxNjPsvjek1ltEwj+Q5nMTwV0BDpK9Rg+hZifJ5e8tMq6C7ZHk+h/k2h/nOW2lXsJBAn7mGdrx1vG9dgd1Jh/SebZ3lU07meDlitoKuZo1kfszdWlOgvlBWk69wgttBhe/Ia14/iOTaZ01Cj87gpSxzfbOHdqeVcaxMh9O7uz90loxwiKFah77GelWfrVdToKGSe4uud2+kcIXlky6Sm22+qENyp37Mh0iHq2pfpo6tmVeuh2LSszGJhonJlkKWi3VeO12PAAAALXRSTlMARBro/o/8f/1lxVMt8q79vAf6/cv6i23YVBo4QcePmg6TzuC5S3QaM6re4bufpM1dAAADxklEQVRYhZ2X+T9iURTAXz2VVIQYxowxY4wxM7wShWwVSrIvlchStopR+P/n3O0t3tqcH933/d5zzj339sFxBjE40dOz3dbxwegbI/z09AEE221tsf9STJyC4IEIYh2t83+aTVEAht+t8l+aRPC4TVJoNYfBi4tms3b6+voIhjw2fG1JcAFRq9WwoJxv2wdB7GMrBcgE5e18Pr8fy7ZSxPgBRKVSe35+fmyUy2VsiMU+WU8A85UKCBpIcAKCbDZrOYURkkDlqfpcbSDDyUl+HxmspjB84HQ6nyCq1epbo3F3d0INVlNwyniIO2RYW0OGbkv8kNOZTnd1ddXr9cvLt5e3WzDEicHanRjGfB3zl5cvL7e39/fxeBwMFmvA/E79LwQIrmSGtX0rwzSUTqd3dtYBv7k5PLyCOEOGXWywUEP3MObXAUcCMBSvzs62qMFKDV0if4ji+rpYLIJhaxcbzPlxzK+uLi5ubBz2AS8z7MbXzGepX+L7+gqFAjLsIcM5TsL8Un9T8oVSqbS3t7dSTFGDqYDxCwtzc8DnmCGVOscGs4MckvjC3OzsbC6XWyqVNsFAFLs/zFog7Y/w+RwyLG1Khs9mLZDx8/PRaDSHFZugoAZjvlvOR6Mzvb29x8fHS0s4CWRInf80FIwp+RlqOMaGoxWkMG5Cv5Kfnp5KJpMJ0QCKlHETfsl5wKeQIJkARYYYQGHEj0j8DOGxAAyZDBja25HAqAlj8v0RHgqFiAAZlrHhyGXUAjUPIYiG5XZQGDWhT1F/iPKCMCk3tOs/rXbF/qGQz+9wu12dvDAZDCbCCSRACpuuwE3nj/C8h/3dFhCCwWA4HIlEkMGhK+iU56/4zI0F4Qwx6AogAbw/4t3KJRsxkBzsOrxXxqvOSm5wa9EQDjpAwHeqV11YgAyR7zqCUfEAfFrLAZZCJKJ9kHapgZoHZReLiHi01jmX2AC/doYu0aBdwyi7QSG9LvvENmiterUnQB50GsLaNTjEG6A/6zwzaBXJTlA9AlLYBGYYUa15WAJJfZ7jBphBvcsAK0BvzHB4BWRACtUKK4A34jnOzwzv9/GzBPQvOw67QA3vNvIyPmDMw2ERQTCsPMkA8NPoDdObISl8NAdFCh46gkZHyMImCEQh/7aX8gPmPLxbzCBl20l+RKwUwIpACrFfbsZr31JVeAVqoJfGy34E9F/bd+GhBgEPg53xGs+YXriYAU0NT/PXeUW0w8EM3Zyr9f3lOTg4fqq1+lm4icDHEd7kBmiFF58mz9n40IDL2r8yqiQCvN/+D+aPcPZ+RgT3AAAAAElFTkSuQmCC\" alt=\"\" style=\"width:100%;height:100%;border-radius:2px\">",
+  "grok": "<svg viewBox=\"0 0 35 33\" fill=\"none\"><path d=\"M13.2371 21.0407L24.3186 12.8506C24.8619 12.4491 25.6384 12.6057 25.8973 13.2294C27.2597 16.5185 26.651 20.4712 23.9403 23.1851C21.2297 25.8989 17.4581 26.4941 14.0108 25.1386L10.2449 26.8843C15.6463 30.5806 22.2053 29.6665 26.304 25.5601C29.5551 22.3051 30.562 17.8683 29.6205 13.8673L29.629 13.8758C28.2637 7.99809 29.9647 5.64871 33.449 0.844576C33.5314 0.730667 33.6139 0.616757 33.6964 0.5L29.1113 5.09055V5.07631L13.2343 21.0436\" fill=\"currentColor\"/><path d=\"M10.9503 23.0313C7.07343 19.3235 7.74185 13.5853 11.0498 10.2763C13.4959 7.82722 17.5036 6.82767 21.0021 8.2971L24.7595 6.55998C24.0826 6.07017 23.215 5.54334 22.2195 5.17313C17.7198 3.31926 12.3326 4.24192 8.67479 7.90126C5.15635 11.4239 4.0499 16.8403 5.94992 21.4622C7.36924 24.9165 5.04257 27.3598 2.69884 29.826C1.86829 30.7002 1.0349 31.5745 0.36364 32.5L10.9474 23.0341\" fill=\"currentColor\"/></svg>",
+  "pi": "<svg viewBox=\"0 0 800 800\"><path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"M165.29 165.29 H517.36 V400 H400 V517.36 H282.65 V634.72 H165.29 Z M282.65 282.65 V400 H400 V282.65 Z\"/><path fill=\"currentColor\" d=\"M517.36 400 H634.72 V634.72 H517.36 Z\"/></svg>"
 };
-const AGENT_CATALOG = [
-  {
-    id: 'codex',
-    name: 'Codex',
-    models: [
-      { id: 'gpt-6.2-sol', label: 'gpt-6.2-sol' },
-      { id: 'gpt-6.2-astra', label: 'gpt-6.2-astra' },
-      { id: 'gpt-6-astra', label: 'gpt-6-astra' },
-      { id: 'gpt-5.4', label: 'gpt-5.4' },
-    ],
-  },
-  {
-    id: 'claude',
-    name: 'Claude',
-    models: [
-      { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
-      { id: 'claude-opus-4-6', label: 'Claude Opus 4.6' },
-      { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
-    ],
-  },
-  {
-    id: 'antigravity',
-    name: 'Antigravity',
-    models: [
-      { id: 'gemini-4-neon', label: 'Gemini 4 Neon' },
-      { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
-      { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
-    ],
-  },
-  {
-    id: 'grok',
-    name: 'Grok',
-    models: [
-      { id: 'grok-4.7', label: 'Grok 4.7' },
-      { id: 'grok-4', label: 'Grok 4' },
-    ],
-  },
-];
-const EFFORT_LEVELS = [
-  { id: 'default', label: 'Default' },
-  { id: 'low', label: 'Low' },
-  { id: 'medium', label: 'Medium' },
-  { id: 'high', label: 'High' },
-  { id: 'xhigh', label: 'XHigh' },
-];
 const MODEL_ROLES = { backend: '后端实施', frontend: '前端与调研' };
 
 const ui = {
@@ -1132,7 +1101,8 @@ const ui = {
   overrideRole: 'backend',
   modelStatus: '',
   omOpen: null,
-  omAgent: 'codex',
+  omAgent: '',
+  catalogSyncing: false,
   omSearch: '',
   ddOpen: null,
 };
@@ -1597,39 +1567,72 @@ function clearModelEdits() {
   ui.ddOpen = null;
 }
 
+function catalogAgents() {
+  return (ui.view && ui.view.modelCatalog && ui.view.modelCatalog.agents) || [];
+}
+
+function catalogAgent(agentId) {
+  return catalogAgents().find(a => a.id === agentId);
+}
+
+function catalogModel(agentId, modelId) {
+  const agent = catalogAgent(agentId);
+  return agent ? agent.models.find(m => m.id === modelId) : undefined;
+}
+
+function letterIcon(agentId) {
+  const letter = (String(agentId || '?').match(/[A-Za-z0-9]/) || ['?'])[0].toUpperCase();
+  return '<svg viewBox="0 0 14 14"><rect width="14" height="14" rx="3" fill="currentColor" fill-opacity="0.2"/>'
+    + '<text x="7" y="10.5" text-anchor="middle" font-size="8.5" fill="currentColor" font-weight="700" font-family="system-ui, -apple-system, sans-serif">'
+    + esc(letter) + '</text></svg>';
+}
+
 function agentSvg(agentId) {
-  return AGENT_SVGS[agentId] || IDLE_CIRCLE;
+  return ORCA_AGENT_ICONS[agentId] || letterIcon(agentId);
 }
 
 function agentTitle(agentId) {
-  return AGENT_CATALOG.find(a => a.id === agentId)?.name || agentId || 'Agent';
+  return catalogAgent(agentId)?.name || agentId || 'Agent';
 }
 
 function modelLabel(agentId, modelId) {
   if (!modelId) return '选择模型';
-  const own = AGENT_CATALOG.find(a => a.id === agentId)?.models.find(m => m.id === modelId);
-  if (own) return own.label;
-  for (const a of AGENT_CATALOG) {
-    const hit = a.models.find(m => m.id === modelId);
-    if (hit) return hit.label;
-  }
-  return modelId;
+  return catalogModel(agentId, modelId)?.label || modelId;
 }
 
-function effortIdx(effortId) {
-  const idx = EFFORT_LEVELS.findIndex(e => e.id === effortId);
-  return idx >= 0 ? idx : 0;
+function modelEfforts(agentId, modelId) {
+  return catalogModel(agentId, modelId)?.efforts || [];
 }
 
-function effortTitle(effortId) {
-  const found = EFFORT_LEVELS.find(e => e.id === effortId);
-  if (found) return found.label;
-  const s = String(effortId || 'default');
-  return s.charAt(0).toUpperCase() + s.slice(1);
+function effortTitle(agentId, modelId, effortId) {
+  if (!effortId || effortId === 'default') return '';
+  const hit = modelEfforts(agentId, modelId).find(e => e.value === effortId);
+  if (hit) return hit.label;
+  const short = { minimal: 'Min', medium: 'Med', xhigh: 'XHigh' }[effortId];
+  return short || effortId.charAt(0).toUpperCase() + effortId.slice(1);
+}
+
+function effortFor(model, current) {
+  const efforts = model ? model.efforts : [];
+  if (!efforts.length) return 'default';
+  if (efforts.some(e => e.value === current)) return current;
+  if (model.defaultEffort && efforts.some(e => e.value === model.defaultEffort)) return model.defaultEffort;
+  return efforts[0].value;
+}
+
+function specIssue(spec) {
+  const agents = catalogAgents();
+  if (!agents.length || !spec) return '';
+  const agent = catalogAgent(spec.agent);
+  if (!agent) return 'Orca 当前没有 ' + spec.agent + ' 这个 Agent';
+  const model = agent.models.find(m => m.id === spec.model);
+  if (!model) return 'Orca 当前目录中已没有 ' + spec.model;
+  if (spec.effort !== 'default' && !model.efforts.some(e => e.value === spec.effort)) return model.label + ' 不支持强度 ' + spec.effort;
+  return '';
 }
 
 function slotBaseSpec(cfg, slot) {
-  if (!cfg) return { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' };
+  if (!cfg) return { agent: '', model: '', effort: 'default' };
   if (slot === 'backend') return cfg.roles.backend;
   if (slot === 'frontend') return cfg.roles.frontend;
   if (slot === 'override') return cfg.projectOverrides[ui.overrideProject]?.[ui.overrideRole] || cfg.roles[ui.overrideRole];
@@ -1641,46 +1644,51 @@ function currentSlotSpec(slot) {
   return modelSpec(slot, slotBaseSpec(ui.view && ui.view.modelConfig, slot));
 }
 
+function pillInner(spec) {
+  const effort = effortTitle(spec.agent, spec.model, spec.effort);
+  const issue = specIssue(spec);
+  return `<span class="om-ico" aria-hidden="true">${agentSvg(spec.agent)}</span>
+    <span class="om-pill-model">${esc(modelLabel(spec.agent, spec.model))}</span>
+    ${effort ? `<span class="om-pill-effort">${esc(effort)}</span>` : ''}
+    ${issue ? `<span class="om-stale-tag">已失效</span>` : ''}`;
+}
+
 function omPill(slot, label, spec) {
   const open = ui.omOpen === slot;
-  const displayModel = modelLabel(spec.agent, spec.model);
-  const displayEffort = effortTitle(spec.effort);
-  return `<button type="button" class="om-pill ${open ? 'open' : ''}" id="om-trigger-${esc(slot)}" data-act="toggle-om" data-slot="${esc(slot)}"
-    aria-haspopup="dialog" aria-expanded="${open}" aria-label="${esc(label + ' · ' + agentTitle(spec.agent) + ' ' + displayModel + ' ' + displayEffort)}" ${ui.busy ? 'disabled' : ''}>
-    <span class="om-ico" aria-hidden="true">${agentSvg(spec.agent)}</span>
-    <span class="om-pill-model">${esc(displayModel)}</span>
-    <span class="om-pill-effort">${esc(displayEffort)}</span>
+  const issue = specIssue(spec);
+  const effort = effortTitle(spec.agent, spec.model, spec.effort);
+  return `<button type="button" class="om-pill ${open ? 'open' : ''} ${issue ? 'stale' : ''}" id="om-trigger-${esc(slot)}" data-act="toggle-om" data-slot="${esc(slot)}"
+    aria-haspopup="dialog" aria-expanded="${open}" ${issue ? `title="${esc(issue)}"` : ''}
+    aria-label="${esc([label, agentTitle(spec.agent), modelLabel(spec.agent, spec.model), effort, issue].filter(Boolean).join(' · '))}" ${ui.busy ? 'disabled' : ''}>
+    ${pillInner(spec)}
     ${CHEVRON_DOWN}
   </button>`;
 }
 
 function renderOmModelList(spec) {
-  const q = ui.omSearch.trim();
-  const ql = q.toLowerCase();
+  const agents = catalogAgents();
+  if (!agents.length) {
+    const cat = ui.view && ui.view.modelCatalog;
+    return `<div class="om-empty">${cat && cat.error ? '读不到 Orca 的模型目录' : '正在从 Orca 读取模型目录…'}</div>`;
+  }
+  const ql = ui.omSearch.trim().toLowerCase();
   const items = [];
   if (ql) {
-    for (const a of AGENT_CATALOG) {
+    for (const a of agents) {
       for (const m of a.models) {
         if (m.id.toLowerCase().includes(ql) || m.label.toLowerCase().includes(ql) || a.id.includes(ql) || a.name.toLowerCase().includes(ql)) {
           items.push({ agent: a.id, agentName: a.name, id: m.id, label: m.label, showAgent: true });
         }
       }
     }
-    const exactHit = AGENT_CATALOG.some(a => a.models.some(m => m.id.toLowerCase() === ql));
-    if (!exactHit) {
-      items.push({ agent: ui.omAgent, id: q, label: '使用自定义模型：' + q, isCustom: true });
-    }
   } else {
-    const entry = AGENT_CATALOG.find(a => a.id === ui.omAgent) || AGENT_CATALOG[0];
+    const entry = catalogAgent(ui.omAgent) || agents[0];
     for (const m of entry.models) items.push({ agent: entry.id, id: m.id, label: m.label });
-    if (spec.agent === entry.id && spec.model && !items.some(m => m.id === spec.model)) {
-      items.unshift({ agent: entry.id, id: spec.model, label: spec.model });
-    }
   }
   if (!items.length) return `<div class="om-empty">无匹配模型</div>`;
   return items.map(item => {
-    const selected = !item.isCustom && spec.agent === item.agent && spec.model === item.id;
-    return `<button type="button" class="om-item ${selected ? 'selected' : ''} ${item.isCustom ? 'custom' : ''}" data-act="om-pick-model"
+    const selected = spec.agent === item.agent && spec.model === item.id;
+    return `<button type="button" class="om-item ${selected ? 'selected' : ''}" data-act="om-pick-model"
       data-agent="${esc(item.agent)}" data-model="${esc(item.id)}" aria-pressed="${selected}">
       <span class="om-item-main">
         ${item.showAgent ? `<span class="om-ico" aria-hidden="true">${agentSvg(item.agent)}</span>` : ''}
@@ -1692,21 +1700,43 @@ function renderOmModelList(spec) {
   }).join('');
 }
 
-function renderOmPopover(cfg) {
-  if (!ui.omOpen || !cfg) return '';
-  const spec = modelSpec(ui.omOpen, slotBaseSpec(cfg, ui.omOpen));
-  const idx = effortIdx(spec.effort);
-  const maxIdx = EFFORT_LEVELS.length - 1;
+function renderEffortBar(spec) {
+  const efforts = modelEfforts(spec.agent, spec.model);
+  if (!efforts.length) {
+    return `<div class="om-effort-bar" id="om-effort-bar"><span class="om-effort-empty">No effort levels</span></div>`;
+  }
+  const found = efforts.findIndex(e => e.value === spec.effort);
+  const idx = found >= 0 ? found : 0;
+  const maxIdx = efforts.length - 1;
   const pct = maxIdx > 0 ? idx / maxIdx : 0;
-  const railHtml = AGENT_CATALOG.map(a => `<button type="button" class="om-rail-btn ${ui.omAgent === a.id ? 'active' : ''}"
+  const label = found >= 0 ? efforts[idx].label : 'Not set';
+  const dotsHtml = efforts.map((lv, i) => {
+    const dp = maxIdx > 0 ? i / maxIdx : 0;
+    const cls = found >= 0 && i === idx ? 'cur' : found >= 0 && i < idx ? 'on' : '';
+    return `<span class="om-slider-dot ${cls}" style="--dp:${dp}"></span>`;
+  }).join('');
+  return `<div class="om-effort-bar" id="om-effort-bar">
+      <span class="om-effort-label" id="om-effort-label">${esc(label)}</span>
+      <div class="om-slider" id="om-slider" style="--p:${found >= 0 ? pct : 0}">
+        <input type="range" class="om-slider-range" id="om-effort-range" min="0" max="${maxIdx}" step="1" value="${idx}"
+          aria-label="Effort" aria-valuetext="${esc(found >= 0 ? efforts[idx].name : label)}">
+        <div class="om-slider-track"><div class="om-slider-fill"></div></div>
+        <div class="om-slider-dots">${dotsHtml}</div>
+        <div class="om-slider-thumb"></div>
+      </div>
+    </div>`;
+}
+
+function renderOmRail() {
+  return catalogAgents().map(a => `<button type="button" class="om-rail-btn ${ui.omAgent === a.id ? 'active' : ''}"
     data-act="om-agent" data-agent="${esc(a.id)}" title="${esc(a.name)}" aria-label="${esc(a.name)}" aria-pressed="${ui.omAgent === a.id}">
     <span class="om-ico" aria-hidden="true">${agentSvg(a.id)}</span>
   </button>`).join('');
-  const dotsHtml = EFFORT_LEVELS.map((lv, i) => {
-    const dp = maxIdx > 0 ? i / maxIdx : 0;
-    const cls = i === idx ? 'cur' : i < idx ? 'on' : '';
-    return `<span class="om-slider-dot ${cls}" style="--dp:${dp}"></span>`;
-  }).join('');
+}
+
+function renderOmPopover(cfg) {
+  if (!ui.omOpen || !cfg) return '';
+  const spec = modelSpec(ui.omOpen, slotBaseSpec(cfg, ui.omOpen));
   return `<div class="om-popover" id="om-popover" role="dialog" aria-label="选择模型与思考强度">
     <div class="om-search-bar">
       ${SEARCH}
@@ -1714,21 +1744,13 @@ function renderOmPopover(cfg) {
       ${ui.omSearch ? `<button type="button" class="om-search-clear" data-act="om-clear-search" aria-label="清空搜索">×</button>` : ''}
     </div>
     <div class="om-body">
-      <div class="om-rail" role="group" aria-label="Agent">${railHtml}</div>
+      <div class="om-rail" role="group" aria-label="Agent">${renderOmRail()}</div>
       <div class="om-list" id="om-model-list">${renderOmModelList(spec)}</div>
     </div>
-    <div class="om-effort-bar">
-      <span class="om-effort-label" id="om-effort-label">${esc(EFFORT_LEVELS[idx].label)}</span>
-      <div class="om-slider" id="om-slider" style="--p:${pct}">
-        <input type="range" class="om-slider-range" id="om-effort-range" min="0" max="${maxIdx}" step="1" value="${idx}"
-          aria-label="思考强度" aria-valuetext="${esc(EFFORT_LEVELS[idx].label)}">
-        <div class="om-slider-track"><div class="om-slider-fill"></div></div>
-        <div class="om-slider-dots">${dotsHtml}</div>
-        <div class="om-slider-thumb"></div>
-      </div>
-    </div>
+    ${renderEffortBar(spec)}
   </div>`;
 }
+
 
 function positionFloating(panel, anchor, alignRight) {
   if (!panel || !anchor || typeof anchor.getBoundingClientRect !== 'function') return;
@@ -1782,6 +1804,27 @@ function overrideSpec(cfg) {
   return modelSpec('override', current || { ...cfg.roles[role] });
 }
 
+function layerEngine(s, i, layer) {
+  if (!layer.exists) return '<span class="meta-txt">待创建</span>';
+  const engine = (s.layerEngines || [])[i];
+  if (!engine || engine.state === 'unknown') {
+    return `<span class="engine-txt unknown" title="${esc(engine && engine.error || '读不到当前模型')}">${esc(engine && engine.error ? '读不到当前模型' : '正在读取…')}</span>`;
+  }
+  const model = engine.state === 'default' ? '默认模型' : engine.modelLabel;
+  return `<span class="engine-txt" title="${esc(agentTitle(engine.agent) + (engine.model ? ' · ' + engine.model : ' · 未单独设置模型') + (engine.effort ? ' · ' + engine.effort : ''))}">
+    <span class="om-ico" aria-hidden="true">${agentSvg(engine.agent)}</span>
+    <span>${esc(model)}</span>${engine.effortLabel ? `<span class="om-pill-effort">${esc(engine.effortLabel)}</span>` : ''}</span>`;
+}
+
+function catalogState(s) {
+  const cat = s.modelCatalog;
+  if (!cat) return '';
+  const btn = `<button type="button" class="btn ghost xs" data-act="sync-catalog" ${ui.busy || ui.catalogSyncing ? 'disabled' : ''}>${ui.catalogSyncing ? '同步中…' : '重新同步'}</button>`;
+  if (cat.synced && !cat.error) return '';
+  if (!cat.agents.length && !cat.error) return `<span class="catalog-state">正在读取 Orca 模型目录…</span>`;
+  return `<span class="catalog-state stale" title="${esc(cat.error || '')}">目录未同步${cat.fetchedAt ? '（缓存于 ' + esc(relTime(cat.fetchedAt)) + '前）' : ''}${btn}</span>`;
+}
+
 function renderModelsView(s) {
   const cfg = s.modelConfig;
   const roleRow = (slot, label, spec) => `<div class="model-row"><span class="model-label">${esc(label)}</span>
@@ -1794,12 +1837,13 @@ function renderModelsView(s) {
       : '';
     return `<div class="model-row">
       <span class="model-label">第 ${i + 1} 层 · ${esc(layer.name)} <span class="model-sub">（${i === 0 ? '唯一前台' : '隐身后台'}）</span></span>
-      <span class="layer-right"><span class="meta-txt">${esc(layer.exists ? layer.agent || '引擎未知' : '待创建')}</span>${openBtn}</span></div>`;
+      <span class="layer-right">${layerEngine(s, i, layer)}${openBtn}</span></div>`;
   }).join('');
   const overrideRows = Object.entries(cfg.projectOverrides).sort(([a], [b]) => a.localeCompare(b)).map(([name, roles]) => {
     const specs = Object.entries(MODEL_ROLES).filter(([key]) => roles[key]).map(([key, label]) => {
       const { agent, model, effort } = roles[key];
-      return label + ' · ' + [agentTitle(agent), modelLabel(agent, model), effortTitle(effort)].join(' / ');
+      const issue = specIssue(roles[key]);
+      return label + ' · ' + [agentTitle(agent), modelLabel(agent, model), effortTitle(agent, model, effort)].filter(Boolean).join(' / ') + (issue ? '（已失效）' : '');
     }).join('；');
     return `<div class="model-row"><div class="model-label"><div>${esc(name)}</div><div class="repo-txt">${esc(specs)}</div></div>
       <button class="btn ghost xs" data-act="remove-model-override" data-proj="${esc(name)}" ${ui.busy ? 'disabled' : ''}>移除</button></div>`;
@@ -1809,6 +1853,11 @@ function renderModelsView(s) {
   const rolePicker = customDropdown('role', '覆写角色', ui.overrideRole, Object.entries(MODEL_ROLES));
   const addButton = `<button type="button" class="btn xs" data-act="add-model-override" ${ui.busy || !ui.overrideProject ? 'disabled' : ''}>添加覆写</button>`;
   const dirty = Object.keys(ui.modelEdits).some(k => k !== 'override');
+  const issues = s.modelIssues || [];
+  const issueHtml = issues.length ? `<ul class="model-issues" role="status">${issues.map(issue => `<li>${esc(issue.label)}：${esc(
+    issue.reason === 'agent' ? 'Orca 当前没有 ' + issue.agent + ' 这个 Agent'
+      : issue.reason === 'model' ? 'Orca 当前目录中已没有 ' + issue.model
+        : modelLabel(issue.agent, issue.model) + ' 不支持强度 ' + issue.effort)}，请重新选择</li>`).join('')}</ul>` : '';
   return `<div class="sections model-list">
     <section class="sec-wrap">
       <h2 class="sec-title">对话与编排层（Orca Bot 设置）</h2>
@@ -1817,6 +1866,8 @@ function renderModelsView(s) {
     </section>
     <section class="sec-wrap">
       <h2 class="sec-title">第 3 层施工队与议会（保存后立即生效）</h2>
+      ${catalogState(s)}
+      ${issueHtml}
       <div class="row-list">${roleRow('backend', MODEL_ROLES.backend, cfg.roles.backend)}
         ${roleRow('frontend', MODEL_ROLES.frontend, cfg.roles.frontend)}
         ${cfg.roles.council.map((seat, i) => roleRow('council-' + i, seat.role, seat)).join('')}</div>
@@ -1948,12 +1999,10 @@ function refreshOmDom() {
   const spec = currentSlotSpec(ui.omOpen);
   const trigger = document.getElementById('om-trigger-' + ui.omOpen);
   if (trigger) {
-    const ico = trigger.querySelector('.om-ico');
-    const mdl = trigger.querySelector('.om-pill-model');
-    const eff = trigger.querySelector('.om-pill-effort');
-    if (ico) ico.innerHTML = agentSvg(spec.agent);
-    if (mdl) mdl.textContent = modelLabel(spec.agent, spec.model);
-    if (eff) eff.textContent = effortTitle(spec.effort);
+    const issue = specIssue(spec);
+    trigger.classList.toggle('stale', Boolean(issue));
+    if (issue) trigger.setAttribute('title', issue); else trigger.removeAttribute('title');
+    trigger.innerHTML = pillInner(spec) + CHEVRON_DOWN;
   }
   const list = document.getElementById('om-model-list');
   if (list) list.innerHTML = renderOmModelList(spec);
@@ -1962,24 +2011,8 @@ function refreshOmDom() {
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-pressed', String(active));
   });
-  const idx = effortIdx(spec.effort);
-  const maxIdx = EFFORT_LEVELS.length - 1;
-  const pct = maxIdx > 0 ? idx / maxIdx : 0;
-  const lbl = document.getElementById('om-effort-label');
-  if (lbl) lbl.textContent = EFFORT_LEVELS[idx].label;
-  const slider = document.getElementById('om-slider');
-  if (slider) {
-    slider.style.setProperty('--p', String(pct));
-    slider.querySelectorAll('.om-slider-dot').forEach((dot, i) => {
-      dot.classList.toggle('cur', i === idx);
-      dot.classList.toggle('on', i < idx);
-    });
-  }
-  const range = document.getElementById('om-effort-range');
-  if (range) {
-    if (Number(range.value) !== idx) range.value = String(idx);
-    range.setAttribute('aria-valuetext', EFFORT_LEVELS[idx].label);
-  }
+  const bar = document.getElementById('om-effort-bar');
+  if (bar) bar.outerHTML = renderEffortBar(spec);
 }
 
 document.addEventListener('click', (e) => {
@@ -2028,7 +2061,8 @@ document.addEventListener('click', (e) => {
         ui.ddOpen = null;
         ui.omOpen = slot;
         const spec = currentSlotSpec(slot);
-        ui.omAgent = AGENT_CATALOG.some(a => a.id === spec.agent) ? spec.agent : AGENT_CATALOG[0].id;
+        const agents = catalogAgents();
+        ui.omAgent = agents.some(a => a.id === spec.agent) ? spec.agent : (agents[0] ? agents[0].id : '');
         ui.omSearch = '';
         render();
         const searchInp = document.getElementById('om-search');
@@ -2051,9 +2085,18 @@ document.addEventListener('click', (e) => {
       if (!ui.omOpen) return;
       const agent = actBtn.dataset.agent;
       const model = actBtn.dataset.model;
-      editModelPatch(ui.omOpen, { agent, model });
-      if (AGENT_CATALOG.some(a => a.id === agent)) ui.omAgent = agent;
+      const current = currentSlotSpec(ui.omOpen);
+      editModelPatch(ui.omOpen, { agent, model, effort: effortFor(catalogModel(agent, model), current.effort) });
+      if (catalogAgent(agent)) ui.omAgent = agent;
       refreshOmDom();
+    } else if (act === 'sync-catalog') {
+      if (ui.catalogSyncing) return;
+      ui.catalogSyncing = true;
+      render();
+      void request('queue.syncCatalog', undefined, { timeoutMs: 120000 })
+        .then(() => loadView())
+        .catch(err => { ui.error = err && err.message ? err.message : String(err); })
+        .finally(() => { ui.catalogSyncing = false; render(); });
     } else if (act === 'toggle-dd') {
       const field = actBtn.dataset.dd;
       ui.omOpen = null;
@@ -2274,9 +2317,13 @@ document.addEventListener('input', (e) => {
     }
   } else if (t.id === 'om-effort-range') {
     if (!ui.omOpen) return;
-    const lv = EFFORT_LEVELS[Number(t.value)] || EFFORT_LEVELS[0];
-    editModel(ui.omOpen, 'effort', lv.id);
+    const spec = currentSlotSpec(ui.omOpen);
+    const lv = modelEfforts(spec.agent, spec.model)[Number(t.value)];
+    if (!lv) return;
+    editModel(ui.omOpen, 'effort', lv.value);
     refreshOmDom();
+    const range = document.getElementById('om-effort-range');
+    if (range) range.focus({ preventScroll: true });
   } else if (t.id === 'proj-search') {
     ui.query = t.value;
     ui.page = 0;

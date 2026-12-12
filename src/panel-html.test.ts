@@ -159,7 +159,8 @@ test('右上角齿轮进入模型设置，展示只读 Bot 层、施工与议会
 
   const layerRows = html.match(/const layerRows = s\.botLayers\.map\([\s\S]*?\}\)\.join\(''\);/)?.[0] ?? ''
   assert.match(layerRows, /第 \$\{i \+ 1\} 层[\s\S]*layer\.name[\s\S]*唯一前台[\s\S]*隐身后台/)
-  assert.match(layerRows, /layer\.exists \? layer\.agent[\s\S]*待创建/)
+  assert.match(layerRows, /layerEngine\(s, i, layer\)/)
+  assert.match(html, /function layerEngine\([\s\S]*?待创建[\s\S]*?读不到当前模型/)
   assert.match(layerRows, /s\.homeChatId[\s\S]*s\.managerHomeChatId/)
   assert.match(layerRows, /data-act="open-chat"[\s\S]*打开去切换 ↗/)
   assert.doesNotMatch(layerRows, /<input\b|omPill\(/)
@@ -167,8 +168,9 @@ test('右上角齿轮进入模型设置，展示只读 Bot 层、施工与议会
 
   assert.match(html, /第 3 层施工队与议会[\s\S]*?roleRow\('backend'[\s\S]*?roleRow\('frontend'[\s\S]*?cfg\.roles\.council\.map/)
   assert.match(html, /class="om-pill[\s\S]*?data-act="toggle-om"/)
-  assert.match(html, /class="om-popover"[\s\S]*?Search all models and agents\.\.\.[\s\S]*?class="om-rail"[\s\S]*?id="om-model-list"[\s\S]*?type="range"[^>]*id="om-effort-range"/)
-  assert.match(html, /使用自定义模型：/)
+  assert.match(html, /class="om-popover"[\s\S]*?Search all models and agents\.\.\.[\s\S]*?class="om-rail"[\s\S]*?id="om-model-list"[\s\S]*?renderEffortBar\(spec\)/)
+  assert.match(html, /function renderEffortBar[\s\S]*?type="range"[^>]*id="om-effort-range"/)
+  assert.doesNotMatch(html, /使用自定义模型|AGENT_CATALOG|EFFORT_LEVELS/)
   assert.match(html, /data-act="save-models"[\s\S]*?data-act="reset-models"/)
   assert.match(html, /\brequest\('queue\.saveModelConfig', next\)/)
   assert.match(html, /\brequest\('queue\.resetModelConfig'\)/)
@@ -205,9 +207,33 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
   assert.match(root.innerHTML, /topbar-pill[^>]*data-view="queue"[\s\S]*?待处理 2/)
   assert.match(root.innerHTML, /class="filter-drawer"[\s\S]*?id="proj-search"[\s\S]*?class="filter-tabs"/)
 
+  const catalog = {
+    synced: true, fetchedAt: 1,
+    agents: [
+      { id: 'codex', name: 'Codex', isDefault: true, models: [
+        { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', isDefault: true, efforts: [
+          { value: 'low', label: 'Low', name: 'Low' }, { value: 'medium', label: 'Med', name: 'Medium' },
+          { value: 'high', label: 'High', name: 'High' }, { value: 'xhigh', label: 'XHigh', name: 'Extra high' }] },
+        { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', isDefault: false, efforts: [
+          { value: 'low', label: 'Low', name: 'Low' }, { value: 'high', label: 'High', name: 'High' }] }] },
+      { id: 'claude', name: 'Claude', isDefault: false, models: [
+        { id: 'claude-opus-5-5', label: 'Opus 5.5', isDefault: true, efforts: [{ value: 'high', label: 'High', name: 'High' }] }] },
+      { id: 'antigravity', name: 'Antigravity', isDefault: false, models: [
+        { id: 'gemini-4-neon', label: 'Gemini 4 Neon', isDefault: true, efforts: [{ value: 'high', label: 'High', name: 'High' }] },
+        { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', isDefault: false, efforts: [] }] },
+      { id: 'grok', name: 'Grok', isDefault: false, models: [{ id: 'grok-4.6', label: 'Grok 4.6', isDefault: false, efforts: [] }] },
+      { id: 'pi', name: 'Pi', isDefault: false, models: [{ id: 'api/deepseek-flash', label: 'deepseek-flash', isDefault: true, efforts: [] }] }
+    ]
+  }
   state = {
     activeCount: 2,
     tab: 'models',
+    modelCatalog: catalog,
+    layerEngines: [
+      { name: '项目', agent: 'claude', model: 'claude-opus-5-5', modelLabel: 'Opus 5.5', effort: 'high', effortLabel: 'High', state: 'set' },
+      { name: '项目经理', agent: 'claude', model: '', modelLabel: '', effort: '', effortLabel: '', state: 'unknown', error: '读不到当前模型：没有权限' }
+    ],
+    modelIssues: [{ slot: 'council-0', label: '主席', agent: 'antigravity', model: 'gemini-retired', effort: 'high', reason: 'model' }],
     page: 0,
     botName: '项目',
     homeChatId: 'chat-front',
@@ -217,8 +243,8 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
       version: 1,
       roles: {
         backend: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
-        frontend: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'default' },
-        council: [{ id: 'chair', role: '主席', agent: 'antigravity', model: 'gemini-4-neon', effort: 'default' }]
+        frontend: { agent: 'antigravity', model: 'gemini-pro-orchestrator', effort: 'default' },
+        council: [{ id: 'chair', role: '主席', agent: 'antigravity', model: 'gemini-retired', effort: 'high' }]
       },
       projectOverrides: {}
     },
@@ -232,19 +258,50 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
   assert.doesNotMatch(root.innerHTML, /data-act="toggle-filter"/)
   assert.match(root.innerHTML, /data-act="open-chat" data-chat="chat-front" data-bot="项目"[^>]*>打开去切换 ↗/)
   assert.match(root.innerHTML, /data-act="open-chat" data-chat="chat-mgr" data-bot="项目经理"[^>]*>打开去切换 ↗/)
-  assert.match(root.innerHTML, /id="om-trigger-backend"[\s\S]*?gpt-6\.2-sol[\s\S]*?High/)
-  assert.match(root.innerHTML, /id="om-trigger-frontend"[\s\S]*?Gemini 4 Neon[\s\S]*?Default/)
+  assert.match(root.innerHTML, /id="om-trigger-backend"[\s\S]*?GPT-6\.2-Sol<\/span>\s*<span class="om-pill-effort">High</)
+  assert.doesNotMatch(root.innerHTML.match(/id="om-trigger-frontend"[\s\S]*?<\/button>/)?.[0] ?? '', /om-pill-effort|已失效/)
+  assert.match(root.innerHTML, /class="om-pill\s+stale" id="om-trigger-council-0"[^>]*title="Orca 当前目录中已没有 gemini-retired"[\s\S]*?已失效/)
+  assert.match(root.innerHTML, /class="model-issues"[\s\S]*?主席：Orca 当前目录中已没有 gemini-retired，请重新选择/)
+  assert.match(root.innerHTML, /第 1 层 · 项目[\s\S]*?engine-txt[\s\S]*?Opus 5\.5[\s\S]*?om-pill-effort">High</)
+  assert.match(root.innerHTML, /第 2 层 · 项目经理[\s\S]*?engine-txt unknown" title="读不到当前模型：没有权限">读不到当前模型</)
+  assert.doesNotMatch(root.innerHTML, /目录未同步/)
 
   panel.ui.omOpen = 'backend'
   panel.ui.omAgent = 'codex'
   panel.ui.omSearch = ''
   panel.render()
   assert.match(root.innerHTML, /id="om-popover"[\s\S]*?Search all models and agents\.\.\./)
-  assert.match(root.innerHTML, /data-act="om-agent" data-agent="codex"[\s\S]*?data-agent="claude"[\s\S]*?data-agent="antigravity"[\s\S]*?data-agent="grok"/)
-  assert.match(root.innerHTML, /data-act="om-pick-model"[\s\S]*?data-model="gpt-6\.2-sol"[\s\S]*?aria-pressed="true"/)
-  assert.match(root.innerHTML, /id="om-effort-label">High<[\s\S]*?id="om-effort-range"[^>]*value="3"/)
+  const rail = [...root.innerHTML.matchAll(/data-act="om-agent" data-agent="([^"]+)"/g)].map(m => m[1])
+  assert.deepEqual(rail, ['codex', 'claude', 'antigravity', 'grok', 'pi'])
+  assert.match(root.innerHTML, /data-model="gpt-6\.3-astra" aria-pressed="false"[\s\S]*?data-model="gpt-6\.2-sol" aria-pressed="true"/)
+  assert.match(root.innerHTML, /id="om-effort-label">High<[\s\S]*?id="om-effort-range"[^>]*max="1"[^>]*value="1"/)
+  assert.doesNotMatch(root.innerHTML, /Ultracode|快速/)
 
+  panel.ui.omOpen = 'frontend'
+  panel.ui.omAgent = 'antigravity'
+  panel.render()
+  assert.match(root.innerHTML, /id="om-effort-bar"><span class="om-effort-empty">No effort levels/)
+
+  panel.ui.omSearch = 'opus'
+  panel.render()
+  assert.match(root.innerHTML, /data-agent="claude" data-model="claude-opus-5-5"[\s\S]*?Opus 5\.5[\s\S]*?om-item-sub">Claude/)
   panel.ui.omSearch = 'my-custom-model-v9'
   panel.render()
-  assert.match(root.innerHTML, /使用自定义模型：my-custom-model-v9/)
+  assert.match(root.innerHTML, /无匹配模型/)
+
+  state = { ...state, modelCatalog: { ...catalog, synced: false, fetchedAt: Date.now() - 120000, error: '连不上 Orca' } }
+  panel.ui.omOpen = null
+  panel.ui.omSearch = ''
+  await panel.loadView()
+  assert.match(root.innerHTML, /catalog-state stale" title="连不上 Orca">目录未同步（缓存于 2分钟前）[\s\S]*?data-act="sync-catalog"/)
+  assert.match(root.innerHTML, /id="om-trigger-backend"[\s\S]*?GPT-6\.2-Sol/)
+
+  state = { ...state, modelCatalog: { agents: [], synced: false, fetchedAt: 0, error: '连不上 Orca' }, modelIssues: [] }
+  await panel.loadView()
+  assert.match(root.innerHTML, /目录未同步[\s\S]*?重新同步/)
+  assert.match(root.innerHTML, /id="om-trigger-backend"[\s\S]*?gpt-6\.2-sol/)
+  assert.doesNotMatch(root.innerHTML, /已失效/)
+  panel.ui.omOpen = 'backend'
+  panel.render()
+  assert.match(root.innerHTML, /读不到 Orca 的模型目录/)
 })

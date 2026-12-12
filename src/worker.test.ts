@@ -365,9 +365,12 @@ function createTestWorker(run: NonNullable<WorkerArgs[0]>, {
   botMetaLoader = name => ({ name, exists: name === '项目', agent: 'antigravity' }),
   modelConfigLoader = () => ({ config: defaultModelConfig() }),
   modelConfigSaver = () => { throw new Error('测试需要注入模型配置写入器') },
-  kernelFetch = async () => { throw new Error('测试需要注入内核连接') }
+  kernelFetch = async () => { throw new Error('测试需要注入内核连接') },
+  catalogLoader = async () => ({ agents: [], synced: true, fetchedAt: 0 }),
+  botLaunchLoader = async () => null
 }: TestWorkerOptions = {}) {
-  return createWorker(run, clock, readConfig, writeStage, writeArchived, { botMetaLoader, modelConfigLoader, modelConfigSaver, kernelFetch })
+  return createWorker(run, clock, readConfig, writeStage, writeArchived,
+    { botMetaLoader, modelConfigLoader, modelConfigSaver, kernelFetch, catalogLoader, botLaunchLoader })
 }
 
 test('识别决策、验收、Grill 盘点与盘清确认四类卡片并提取推荐项', () => {

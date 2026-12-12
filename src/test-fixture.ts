@@ -54,6 +54,20 @@ export const scenarios = {
     __mockSnapshot: { ...fixture, botLayers: [
       { name: '项目', agent: 'antigravity', exists: true },
       { name: '项目经理', agent: 'claude', exists: true }
-    ] }
+    ], botLaunches: {
+      项目: { model: 'gemini-4-neon', effort: 'high' },
+      项目经理: { model: '', effort: '' }
+    }, modelCatalog: { fetchedAt: now, agents: [
+      { id: 'codex', name: 'Codex', isDefault: true, models: [
+        { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] }
+      ] },
+      { id: 'claude', name: 'Claude', models: [
+        { id: 'claude-opus-5-5', label: 'Opus 5.5', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] }
+      ] },
+      { id: 'antigravity', name: 'Antigravity', models: [
+        { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] }
+      ] },
+      { id: 'grok', name: 'Grok', models: [{ id: 'grok-4.7', label: 'Grok 4.7', efforts: [] }] }
+    ] } }
   } }
 }

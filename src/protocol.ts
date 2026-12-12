@@ -76,6 +76,25 @@ export type ModelConfig = {
 export type BotLayerInfo = { name: string; exists: boolean; agent: string }
 export type WatchdogStats = { running: boolean; triggeredCount: number }
 
+/** One reasoning level a model offers, ordered and worded the way Orca's picker shows it. */
+export type CatalogEffort = { value: string; label: string; name: string }
+export type CatalogModel = { id: string; label: string; isDefault: boolean; efforts: CatalogEffort[]; defaultEffort?: string }
+export type CatalogAgent = { id: string; name: string; isDefault: boolean; models: CatalogModel[] }
+/** Orca's agent and model catalog. `synced` is false when it came from the plugin's cache. */
+export type ModelCatalog = { agents: CatalogAgent[]; synced: boolean; fetchedAt: number; error?: string; syncing?: boolean }
+export type ModelIssue = ModelSpec & { slot: string; label: string; reason: 'agent' | 'model' | 'effort' }
+/** A bot's current engine; `default` means the bot has no model of its own and follows Orca's default. */
+export type LayerEngine = {
+  name: string
+  agent: string
+  model: string
+  modelLabel: string
+  effort: string
+  effortLabel: string
+  state: 'set' | 'default' | 'unknown'
+  error?: string
+}
+
 export type Snapshot = {
   botName: string
   managerBotName: string
@@ -92,6 +111,9 @@ export type Snapshot = {
   revision: number
   staleThresholdDays: number
   kernelStatus?: KernelStatus
+  modelCatalog?: ModelCatalog
+  modelIssues?: ModelIssue[]
+  layerEngines?: LayerEngine[]
 }
 
 type ItemReference = { itemNumber: number; botName?: string; decisionId?: string }
@@ -157,6 +179,7 @@ declare module 'orca' {
     'queue.setArchived': Change<SetArchived>
     'queue.saveModelConfig': Change<ModelConfig>
     'queue.resetModelConfig': { output: QueueUpdate }
+    'queue.syncCatalog': { output: QueueUpdate }
   }
   interface PluginPanelEvents {
     'queue.updated': QueueUpdate
