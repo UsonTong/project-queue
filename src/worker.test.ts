@@ -184,6 +184,35 @@ test('内核转发随后台刷新启动，重启接续游标，不重发历史�
   } finally { await worker.deactivate(); kernel.cleanup() }
 })
 
+test('混合模式不打开面板也按时转发新卡，显式声明插件身份以免从临时目录猜测发件人', async () => {
+  const kernel = fakeKernel()
+  kernel.projects[0].autopilotEnabled = true
+  const sends: string[][] = []
+  const host = mockHost({
+    settings: { ...kernel.settings, dataSourceMode: 'hybrid', refreshSeconds: 5 },
+    storage: { ['kernelEventJournal:' + kernel.url]: { cursor: 673, sent: 0, receipts: [], seedBefore: 0, lastFailure: '' } }
+  })
+  const worker = await mountWorker(createTestWorker(async args => {
+    if (args[1] === 'chats') return { chats: [{ id: 'halo-owner', title: '项目: k-alpha 项目负责人' }] }
+    if (args[1] === 'send') {
+      sends.push(args)
+      if (!args.includes('--from')) throw Object.assign(new Error('多个工作区'), { code: 'selector_ambiguous' })
+    }
+    return emptySources()
+  }, { kernelFetch: kernel.fetcher, botMetaLoader: dualBotMeta }), { host })
+  try {
+    kernel.events.push({ seq: 674, eventId: 'new-card', ts: Date.now(), eventType: 'decision.opened',
+      entityId: '先确认/方案', taskId: '普通排队', payload: {} })
+    for (let i = 0; i < 75 && !worker.logs.some(line => line.includes('1/3 sent')); i++)
+      await new Promise(resolve => setTimeout(resolve, 100))
+    assert.deepEqual(kernel.cursors.slice(0, 2), [673, 673])
+    assert.equal(sends.length, 1)
+    assert.deepEqual(sends[0].slice(0, 10), ['orchestration', 'send', '--to', 'bot:项目经理',
+      '--chat', 'halo-owner', '--type', 'handoff', '--from', 'plugin:local.project-queue'])
+    assert.match(worker.logs.join(' '), /内核事件转发 #674 → bot:项目经理\/halo-owner 1\/3 sent/)
+  } finally { await worker.deactivate(); kernel.cleanup() }
+})
+
 test('内核项目没有匹配的 Bot 时，三个标签的视图和面板响应都符合严格 JSON', async () => {
   const kernel = fakeKernel()
   const sandbox = kernel.project('k-sandbox', 'e2e-sandbox', '/home/test/e2e-sandbox')

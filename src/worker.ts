@@ -22,7 +22,7 @@ import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
 import type { KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
-import { forwardKernelEvents } from './kernel-forward.ts'
+import { forwardErrorCode, forwardKernelEvents } from './kernel-forward.ts'
 import { emptyStallReport, STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
 
 type Execute = (args: string[]) => Promise<Row>
@@ -542,14 +542,16 @@ export function createWorker(
       const active = () => !stopped && mode !== 'bots' && manager === managerBot && path === kernelConfigPath
       const key = 'kernelEventJournal:' + client.url
       forwarding = forwardKernelEvents({
-        client, manager, active, clock, now, run: args => run(args, true),
+        client, manager, active, clock, now, run: args => run(args, true), log: message => orca.log(message),
         storage: { read: () => orca.storage.get(key), write: record => orca.storage.set(key, record) }
-      }).catch(() => ({
+      }).catch(error => ({
         running: false, sent: forwardStats?.sent ?? 0,
-        warnings: ['内核事件转发暂时中断，请检查内核连接、项目经理对话与本地回执。下次同步会重试。']
+        warnings: ['内核事件转发暂时中断（' + forwardErrorCode(error) + '），请检查内核连接、项目经理对话与本地回执。下次同步会重试。']
       })).then(async stats => {
         if (!active()) return
         if (JSON.stringify(stats) === JSON.stringify(forwardStats)) return
+        if (!stats.running) orca.log(stats.warnings[0])
+        else if (!forwardStats?.running) orca.log('内核事件转发已启动，已转发 ' + stats.sent + ' 条')
         forwardStats = stats
         await serialize(() => publish())
       }).finally(() => { forwarding = undefined })

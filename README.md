@@ -2,7 +2,9 @@
 
 点 Orca 底栏状态或按 `Ctrl+Shift+Q`（macOS 用 `⌘⇧Q`），打开待处理队列、项目总账与模型设置。
 
-## 内核事件转发
+## v0.6.0 内核事件转发
+
+后台发送 handoff 时显式使用插件自己的发件标识 `plugin:local.project-queue`，避免 Orca 从临时目录推断发件工作区。用 `orca plugin logs local.project-queue --json` 可查看启动和投递结果。日志记录事件序号、目标、次数、状态及错误码，省略问题和正文。升级保留原有游标与回执，已达到重试上限的事件不会自动重发。
 
 在 `hybrid` 和 `kernel` 模式下，后台随队列刷新读取内核事件。只转发 `autopilotEnabled: true` 的项目，排除 `e2e-sandbox`。首次同步跳过历史结案和已关闭的卡片，补发尚未答复的开卡事件。
 

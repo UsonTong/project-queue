@@ -101,24 +101,47 @@ test('先登记再发，失败下次单独补发，后续已成功事件和同�
   assert.deepEqual(states, ['reserved', 'reserved', 'reserved'])
   assert.deepEqual(h.sends[0], h.sends[2])
   assert.ok(!h.sends[0].includes('--chat'))
+  assert.equal(h.sends[0][h.sends[0].indexOf('--from') + 1], 'plugin:local.project-queue')
   assert.match(h.sends[0].join(' '), /项目：哈啰（halo-sfc）/)
 })
 
 test('三次发送失败后停止重试并持续显示面板告警', async () => {
   const h = harness([event(1)])
+  const logs: string[] = []
+  h.options.log = line => logs.push(line)
   const run = h.options.run
   h.options.run = async args => {
     const result = await run(args)
-    if (args[1] === 'send') throw new Error('发送失败')
+    if (args[1] === 'send') throw Object.assign(new Error('命令行含敏感内容'), { code: 'selector_ambiguous' })
     return result
   }
   for (let i = 1; i <= 4; i++) {
     const report = await h.poll()
     assert.equal(report.sent, 0)
     if (i < 3) assert.deepEqual(report.warnings, [])
-    else assert.match(report.warnings[0], /halo-sfc.*已尝试 3 次/)
+    else assert.match(report.warnings[0], /halo-sfc.*已尝试 3 次.*selector_ambiguous/)
   }
   assert.equal(h.sends.length, 3)
+  assert.equal(h.journal()?.receipts[0].errorCode, 'selector_ambiguous')
+  assert.equal(logs.length, 3)
+  assert.match(logs[2], /#1 .*3\/3 failed selector_ambiguous/)
+  assert.ok(!JSON.stringify([h.journal(), logs]).includes('敏感内容'))
+})
+
+test('CLI 超时返回结构化错误码，先核对已送达回执再决定是否重试', async () => {
+  const h = harness([event(674, 'decision.opened')])
+  const run = h.options.run
+  h.options.run = async args => {
+    const result = await run(args)
+    if (args[1] === 'send') throw Object.assign(new Error('超时'), { code: 'runtime_timeout' })
+    return result
+  }
+  await h.poll()
+  assert.equal(h.journal()?.receipts[0].state, 'reserved')
+  h.inbox.push({ type: 'handoff', subject: h.journal()?.receipts[0].subject })
+  assert.equal((await h.poll()).sent, 1)
+  assert.equal(h.journal()?.receipts[0].errorCode, undefined)
+  assert.equal(h.sends.length, 1)
 })
 
 test('投递后记账中断，重启核对收件箱，有回执不重发，无回执补发', async () => {

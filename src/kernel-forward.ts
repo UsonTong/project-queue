@@ -7,6 +7,9 @@ const PAGE_SIZE = 1000
 const MAX_ATTEMPTS = 3
 const MAX_SENDS_PER_POLL = 8
 const INBOX_LIMIT = 100
+// The trusted worker has no terminal or agent session. Letting the CLI infer
+// --from from tmpdir() can select a different workspace or fail before send.
+const PLUGIN_SENDER = 'plugin:local.project-queue'
 type Run = (args: string[]) => Promise<Row>
 
 function kindOf(event: KernelEvent) {
@@ -70,6 +73,7 @@ export function kernelHandoff(event: KernelEvent, ledger: KernelLedger) {
 type Receipt = {
   seq: number; eventId: string; projectId: string; subject: string; at: number; attempts: number
   state: 'reserved' | 'sent' | 'failed' | 'unknown'; target: string
+  errorCode?: string
 }
 type Journal = { cursor: number; sent: number; receipts: Receipt[]; seedBefore: number; lastFailure: string }
 type Options = {
@@ -77,6 +81,7 @@ type Options = {
   storage: { read(): Promise<unknown>; write(journal: Journal): Promise<void> }
   manager: string
   run: Run
+  log?(message: string): void
   active(): boolean
   clock(): number
   now: string
@@ -86,11 +91,18 @@ function retryable(r: Receipt) {
   return r.state === 'reserved' || (r.state === 'failed' && r.attempts < MAX_ATTEMPTS)
 }
 
+// execFile errors can embed the full CLI command, including the decision text.
+export function forwardErrorCode(error: unknown) {
+  const code = str(object(error).code)
+  return /^[a-z0-9_.-]{1,80}$/i.test(code) ? code : 'unknown_error'
+}
+
 function report(journal: Journal): ForwardStats {
   const warnings = journal.receipts.filter(r => r.state === 'unknown' || (r.state === 'failed' && !retryable(r)))
     .slice(-5).map(r => r.state === 'unknown'
       ? '内核事件转发结果未知：' + r.subject + ' 超出回执范围，请人工核对 ' + r.target + '。'
-      : '内核事件转发失败：' + r.subject + ' 已尝试 ' + MAX_ATTEMPTS + ' 次，请人工核对 ' + r.target + '。')
+      : '内核事件转发失败：' + r.subject + ' 已尝试 ' + MAX_ATTEMPTS + ' 次' +
+        (r.errorCode ? '（' + r.errorCode + '）' : '') + '，请人工核对 ' + r.target + '。')
   return { running: true, sent: journal.sent, warnings }
 }
 
@@ -139,7 +151,10 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
       const delivered = await wasDelivered(run, previous)
       if (delivered !== false) {
         previous.state = delivered ? 'sent' : 'unknown'
-        if (delivered) journal.sent++
+        if (delivered) {
+          delete previous.errorCode
+          journal.sent++
+        }
         await storage.write(journal)
         continue
       }
@@ -176,14 +191,18 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
     attempts++
     try {
       await run(['orchestration', 'send', '--to', target, ...(chat ? ['--chat', chat] : []),
-        '--type', 'handoff', '--subject', message.subject, '--body', message.body, '--json'])
+        '--type', 'handoff', '--from', PLUGIN_SENDER, '--subject', message.subject, '--body', message.body, '--json'])
       receipt.state = 'sent'
       journal.sent++
     } catch (error) {
-      // No parseable CLI response means the outcome is unknown. Reconcile on the next poll.
-      if (!object(error).uncertain) receipt.state = 'failed'
+      receipt.errorCode = forwardErrorCode(error)
+      // If the reply was lost, check the inbox before risking a second wake.
+      if (!object(error).uncertain && !['runtime_timeout', 'runtime_unavailable', 'operation_unknown'].includes(receipt.errorCode))
+        receipt.state = 'failed'
     }
     await storage.write(journal)
+    options.log?.('内核事件转发 #' + event.seq + ' → ' + receipt.target + ' ' +
+      receipt.attempts + '/' + MAX_ATTEMPTS + ' ' + receipt.state + (receipt.errorCode ? ' ' + receipt.errorCode : ''))
   }
   if (journal.seedBefore && events.length < PAGE_SIZE && (!events.length || journal.cursor === events.at(-1)?.seq)) {
     journal.seedBefore = 0
