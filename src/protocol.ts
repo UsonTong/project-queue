@@ -78,7 +78,8 @@ export type WatchdogStats = { running: boolean; triggeredCount: number }
 
 /** One reasoning level a model offers, ordered and worded the way Orca's picker shows it. */
 export type CatalogEffort = { value: string; label: string; name: string }
-export type CatalogModel = { id: string; label: string; isDefault: boolean; efforts: CatalogEffort[]; defaultEffort?: string }
+/** `legacy` models sit under Orca's "More models" toggle. */
+export type CatalogModel = { id: string; label: string; isDefault: boolean; efforts: CatalogEffort[]; defaultEffort?: string; legacy?: boolean }
 export type CatalogAgent = { id: string; name: string; isDefault: boolean; models: CatalogModel[] }
 /** Orca's agent and model catalog. `synced` is false when it came from the plugin's cache. */
 export type ModelCatalog = { agents: CatalogAgent[]; synced: boolean; fetchedAt: number; error?: string; syncing?: boolean }

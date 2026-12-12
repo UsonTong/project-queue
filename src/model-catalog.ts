@@ -52,14 +52,81 @@ function parseModel(raw: Row): CatalogModel | null {
     return { value, label: effortLabel(value, given), name: effortName(value, given) }
   }))
   const model: CatalogModel = { id, label: str(raw.label) || id, isDefault: raw.isDefault === true, efforts }
+  if (raw.legacy === true) model.legacy = true
   const preferred = str(raw.defaultEffort)
   if (preferred && efforts.some(e => e.value === preferred)) model.defaultEffort = preferred
   return model
 }
 
+type Rank = 'legacy' | 'hidden' | null
+const CODEX_ID = /^([a-z]+)-(\d+(?:\.\d+)*)(?:-([a-z][a-z0-9-]*))?$/
+const CLAUDE_ALIAS = /^([a-z]+)(\[1m\])?$/
+const CLAUDE_ID = /^claude-([a-z]+)-\d[\d-]*(\[1m\])?$/
+const compareVersions = (a: number[], b: number[]) => {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0)
+    if (d) return d
+  }
+  return 0
+}
+
+// Orca folds superseded Codex models under "More models" once a newer one of the same family or
+// major version exists, keeping the oldest still-current version on the main list.
+function codexRanks(models: Row[]): (model: Row) => Rank {
+  const parsed = new Map<string, { prefix: string; version: number[]; family: string }>()
+  const newest = new Map<string, number[]>(), major = new Map<string, number>()
+  for (const model of models) {
+    const m = CODEX_ID.exec(str(model.id))
+    if (!m) continue
+    const entry = { prefix: m[1], version: m[2].split('.').map(Number), family: m[3] ?? '' }
+    parsed.set(str(model.id), entry)
+    const key = entry.prefix + '\0' + entry.family, seen = newest.get(key)
+    if (!seen || compareVersions(entry.version, seen) > 0) newest.set(key, entry.version)
+    major.set(entry.prefix, Math.max(major.get(entry.prefix) ?? 0, entry.version[0]))
+  }
+  const superseded = (e: { prefix: string; version: number[]; family: string }) =>
+    compareVersions(newest.get(e.prefix + '\0' + e.family) ?? [], e.version) > 0 || (major.get(e.prefix) ?? 0) > e.version[0]
+  const oldestCurrent = new Map<string, number[]>()
+  for (const e of parsed.values()) {
+    const seen = oldestCurrent.get(e.prefix)
+    if (!superseded(e) && (!seen || compareVersions(e.version, seen) < 0)) oldestCurrent.set(e.prefix, e.version)
+  }
+  return model => {
+    const e = parsed.get(str(model.id))
+    return e && superseded(e) && compareVersions(e.version, oldestCurrent.get(e.prefix) ?? []) <= 0 ? 'legacy' : null
+  }
+}
+
+// Orca hides Claude aliases such as `opus` that resolve to a listed model of the same family.
+function claudeRanks(models: Row[]): (model: Row) => Rank {
+  const concrete = new Set<string>(), families = new Set<string>()
+  for (const model of models) {
+    if (str(model.resolvedModel) === str(model.id)) concrete.add(str(model.id))
+    const family = CLAUDE_ID.exec(str(model.id))
+    if (family) families.add(family[1] + (family[2] ?? ''))
+  }
+  const familyOf = (id: string) => { const m = CLAUDE_ID.exec(id); return m ? m[1] + (m[2] ?? '') : null }
+  return model => {
+    const alias = CLAUDE_ALIAS.exec(str(model.id))
+    const family = alias ? alias[1] + (alias[2] ?? '') : null
+    const resolved = str(model.resolvedModel)
+    if (resolved && resolved !== str(model.id)) {
+      if (!concrete.has(resolved)) return null
+      return family && familyOf(resolved) === family ? 'hidden' : 'legacy'
+    }
+    return family && families.has(family) ? 'legacy' : null
+  }
+}
+
 export function parseAgentModels(id: string, name: string, isDefault: boolean, result: Row): CatalogAgent {
   const seen = new Set<string>()
-  const models = rows(result.models).map(parseModel).filter((m): m is CatalogModel => {
+  const listed = rows(result.models)
+  const rank = id === 'codex' ? codexRanks(listed) : id === 'claude' ? claudeRanks(listed) : () => null
+  const models = listed.map(raw => {
+    const kind = raw.isDefault === true ? null : rank(raw)
+    if (kind === 'hidden') return null
+    return parseModel(kind === 'legacy' ? { ...raw, legacy: true } : raw)
+  }).filter((m): m is CatalogModel => {
     if (!m || seen.has(m.id)) return false
     seen.add(m.id)
     return true

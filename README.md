@@ -6,7 +6,7 @@
 
 「模型设置」里的选择器改为在运行时读取 Orca 自己的模型目录，和聊天输入框底部的原生选择器保持一致：
 
-- 工位来自 `orca agent installed`，各家模型和强度档位来自 `orca agent models --agent <id>`。工位顺序、强度排序和名称都按 Orca 原生规则处理，图标使用与 Orca 相同的图形。
+- 工位来自 `orca agent installed`，各家模型和强度档位来自 `orca agent models --agent <id>`。工位顺序、强度排序和名称都按 Orca 原生规则处理，Claude 的别名模型隐藏、Codex 的旧版模型收进「More models」，图标使用与 Orca 相同的图形。
 - 读不到 Orca 时退回上次同步的缓存，并在页面上标出「目录未同步」，可以点「重新同步」再试。
 - 已保存配置中，如果有 Orca 当前目录里已经没有的模型、Agent 或强度，会在对应选择器上标为「已失效」，并在上方逐项列出。
 - 第 1、2 层显示两个 Bot 在 Orca 里当前使用的模型和强度（只读），读不到时如实显示。

@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { defaultModelConfig, emptySources } from './queue-core'
 import type { Row } from './queue-core'
-import { botLaunchFrom, describeEngine, fallbackCatalog, fetchOrcaCatalog, findModelIssues, sortEfforts } from './model-catalog'
+import { botLaunchFrom, describeEngine, fallbackCatalog, fetchOrcaCatalog, findModelIssues, parseAgentModels, sortEfforts } from './model-catalog'
 import { createWorker, loadBotLaunch } from './worker'
 import type { ModelCatalog, ModelConfig } from './protocol'
 
@@ -204,4 +204,27 @@ test('面板快照携带运行时目录、缓存退回、失效标记与两层 B
     assert.deepEqual(view.modelCatalog, { agents: [], synced: false, fetchedAt: 0, error: 'Orca 没有运行' })
     assert.deepEqual(view.modelIssues, [])
   } finally { await w.deactivate() }
+})
+
+test('与原生一致：隐藏 Claude 别名，旧版 Codex 模型收进 More models', async () => {
+  const claude = parseAgentModels('claude', 'Claude', false, { models: [
+    { id: 'claude-opus-5-5', label: 'Opus 5.5', resolvedModel: 'claude-opus-5-5', isDefault: true },
+    { id: 'claude-fable-5-2', label: 'Fable 5.2', resolvedModel: 'claude-fable-5-2' },
+    { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5', resolvedModel: 'claude-sonnet-5-5' },
+    { id: 'claude-haiku-5-5', label: 'Haiku 5.5', resolvedModel: 'claude-haiku-5-5' },
+    { id: 'opus', label: 'Opus', resolvedModel: 'claude-opus-5-5' },
+    { id: 'fable', label: 'Fable', resolvedModel: 'claude-fable-5-2' },
+    { id: 'sonnet', label: 'Sonnet', resolvedModel: 'claude-sonnet-5-5' },
+    { id: 'haiku', label: 'Haiku', resolvedModel: 'claude-haiku-5-5' }
+  ] })
+  assert.deepEqual(claude.models.map(m => m.label), ['Opus 5.5', 'Fable 5.2', 'Sonnet 5.5', 'Haiku 5.5'])
+  assert.ok(claude.models.every(m => !m.legacy))
+
+  const ids = ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-luna']
+  const codex = parseAgentModels('codex', 'Codex', true, { models: ids.map((id, i) => ({ id, label: id, isDefault: i === 0 })) })
+  assert.deepEqual(codex.models.filter(m => !m.legacy).map(m => m.id),
+    ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-luna'])
+  assert.deepEqual(codex.models.filter(m => m.legacy).map(m => m.id), ['gpt-6-astra', 'gpt-6-sol', 'gpt-5.6-luna'])
+  const pi = parseAgentModels('pi', 'Pi', false, { models: [{ id: 'api/old-1', label: 'a' }, { id: 'api/old-2', label: 'b' }] })
+  assert.ok(pi.models.every(m => !m.legacy))
 })

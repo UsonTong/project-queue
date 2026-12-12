@@ -215,7 +215,8 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
           { value: 'low', label: 'Low', name: 'Low' }, { value: 'medium', label: 'Med', name: 'Medium' },
           { value: 'high', label: 'High', name: 'High' }, { value: 'xhigh', label: 'XHigh', name: 'Extra high' }] },
         { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', isDefault: false, efforts: [
-          { value: 'low', label: 'Low', name: 'Low' }, { value: 'high', label: 'High', name: 'High' }] }] },
+          { value: 'low', label: 'Low', name: 'Low' }, { value: 'high', label: 'High', name: 'High' }] },
+        { id: 'gpt-6-sol', label: 'GPT-6-Sol', isDefault: false, legacy: true, efforts: [] }] },
       { id: 'claude', name: 'Claude', isDefault: false, models: [
         { id: 'claude-opus-5-5', label: 'Opus 5.5', isDefault: true, efforts: [{ value: 'high', label: 'High', name: 'High' }] }] },
       { id: 'antigravity', name: 'Antigravity', isDefault: false, models: [
@@ -276,6 +277,12 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
   assert.match(root.innerHTML, /data-model="gpt-6\.3-astra" aria-pressed="false"[\s\S]*?data-model="gpt-6\.2-sol" aria-pressed="true"/)
   assert.match(root.innerHTML, /id="om-effort-label">High<[\s\S]*?id="om-effort-range"[^>]*max="1"[^>]*value="1"/)
   assert.doesNotMatch(root.innerHTML, /Ultracode|快速/)
+  assert.match(root.innerHTML, /data-act="om-more" aria-expanded="false"[\s\S]*?More models \(1\)/)
+  assert.doesNotMatch(root.innerHTML, /data-model="gpt-6-sol"/)
+  panel.ui.omMore = true
+  panel.render()
+  assert.match(root.innerHTML, /Fewer models[\s\S]*?data-model="gpt-6-sol"[\s\S]*?om-legacy-tag">Legacy/)
+  panel.ui.omMore = false
 
   panel.ui.omOpen = 'frontend'
   panel.ui.omAgent = 'antigravity'

@@ -909,6 +909,10 @@ html.light {
   color: var(--muted);
   flex-shrink: 0;
 }
+.om-item.om-more { color: var(--muted) }
+.om-more-chev { margin-left: auto; color: var(--muted); transition: transform .12s ease }
+.om-more-chev.open { transform: rotate(90deg) }
+.om-legacy-tag { flex-shrink: 0; border-radius: 4px; background: var(--om-active); padding: 1px 5px; font-size: 10.5px; line-height: 14px; color: var(--muted) }
 .om-item.custom { color: var(--muted) }
 .om-item.custom .om-item-name { color: var(--fg) }
 .om-chk { color: var(--fg); opacity: .88; flex-shrink: 0 }
@@ -1103,6 +1107,7 @@ const ui = {
   omOpen: null,
   omAgent: '',
   catalogSyncing: false,
+  omMore: false,
   omSearch: '',
   ddOpen: null,
 };
@@ -1683,16 +1688,29 @@ function renderOmModelList(spec) {
     }
   } else {
     const entry = catalogAgent(ui.omAgent) || agents[0];
-    for (const m of entry.models) items.push({ agent: entry.id, id: m.id, label: m.label });
+    const legacy = entry.models.filter(m => m.legacy);
+    for (const m of entry.models) if (!m.legacy) items.push({ agent: entry.id, id: m.id, label: m.label });
+    if (legacy.length) {
+      const open = ui.omMore || legacy.some(m => spec.agent === entry.id && spec.model === m.id);
+      items.push({ toggle: true, open, total: legacy.length });
+      if (open) for (const m of legacy) items.push({ agent: entry.id, id: m.id, label: m.label, legacy: true });
+    }
   }
   if (!items.length) return `<div class="om-empty">无匹配模型</div>`;
   return items.map(item => {
+    if (item.toggle) {
+      return `<button type="button" class="om-item om-more" data-act="om-more" aria-expanded="${item.open}">
+      <span class="om-item-main"><span class="om-item-name">${item.open ? 'Fewer models' : 'More models (' + item.total + ')'}</span></span>
+      <span class="om-more-chev ${item.open ? 'open' : ''}" aria-hidden="true">›</span>
+    </button>`;
+    }
     const selected = spec.agent === item.agent && spec.model === item.id;
     return `<button type="button" class="om-item ${selected ? 'selected' : ''}" data-act="om-pick-model"
       data-agent="${esc(item.agent)}" data-model="${esc(item.id)}" aria-pressed="${selected}">
       <span class="om-item-main">
         ${item.showAgent ? `<span class="om-ico" aria-hidden="true">${agentSvg(item.agent)}</span>` : ''}
         <span class="om-item-name">${esc(item.label)}</span>
+        ${item.legacy ? '<span class="om-legacy-tag">Legacy</span>' : ''}
         ${item.showAgent ? `<span class="om-item-sub">${esc(item.agentName)}</span>` : ''}
       </span>
       ${selected ? CHECK_MARK : ''}
@@ -2060,6 +2078,7 @@ document.addEventListener('click', (e) => {
       } else {
         ui.ddOpen = null;
         ui.omOpen = slot;
+        ui.omMore = false;
         const spec = currentSlotSpec(slot);
         const agents = catalogAgents();
         ui.omAgent = agents.some(a => a.id === spec.agent) ? spec.agent : (agents[0] ? agents[0].id : '');
@@ -2068,7 +2087,11 @@ document.addEventListener('click', (e) => {
         const searchInp = document.getElementById('om-search');
         if (searchInp) searchInp.focus({ preventScroll: true });
       }
+    } else if (act === 'om-more') {
+      ui.omMore = actBtn.getAttribute('aria-expanded') !== 'true';
+      refreshOmDom();
     } else if (act === 'om-agent') {
+      ui.omMore = false;
       ui.omAgent = actBtn.dataset.agent;
       ui.omSearch = '';
       const searchInp = document.getElementById('om-search');
