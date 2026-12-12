@@ -12,6 +12,16 @@ const INBOX_LIMIT = 100
 const PLUGIN_SENDER = 'plugin:local.project-queue'
 type Run = (args: string[]) => Promise<Row>
 
+export async function checkForwardChannel(run: Run) {
+  try {
+    const result = await run(['orchestration', 'send', '--to', 'bot:UT', '--type', 'status',
+      '--from', PLUGIN_SENDER, '--subject', '转发通道自检', '--body', '项目待处理队列启动自检，无需回复。', '--json'])
+    return str(result.messageId) ? '通过' : '未取得消息回执'
+  } catch (error) {
+    return '失败（' + forwardErrorCode(error) + '）'
+  }
+}
+
 function kindOf(event: KernelEvent) {
   switch (event.eventType) {
     case 'decision.opened': return '待决策'
@@ -74,12 +84,17 @@ type Receipt = {
   seq: number; eventId: string; projectId: string; subject: string; at: number; attempts: number
   state: 'reserved' | 'sent' | 'failed' | 'unknown'; target: string
   errorCode?: string
+  decisionId?: string
+  resolution?: 'manual' | 'closed'
+  resolvedAt?: number
 }
 type Journal = { cursor: number; sent: number; receipts: Receipt[]; seedBefore: number; lastFailure: string }
+export type ForwardStorage = { read(): Promise<unknown>; write(journal: Journal): Promise<void> }
 type Options = {
   client: Pick<KernelClient, 'pollEvents' | 'readLedger'>
-  storage: { read(): Promise<unknown>; write(journal: Journal): Promise<void> }
+  storage: ForwardStorage
   manager: string
+  snapshot?: Awaited<ReturnType<KernelClient['readLedger']>>
   run: Run
   log?(message: string): void
   active(): boolean
@@ -88,7 +103,7 @@ type Options = {
 }
 
 function retryable(r: Receipt) {
-  return r.state === 'reserved' || (r.state === 'failed' && r.attempts < MAX_ATTEMPTS)
+  return !r.resolution && (r.state === 'reserved' || (r.state === 'failed' && r.attempts < MAX_ATTEMPTS))
 }
 
 // execFile errors can embed the full CLI command, including the decision text.
@@ -97,13 +112,62 @@ export function forwardErrorCode(error: unknown) {
   return /^[a-z0-9_.-]{1,80}$/i.test(code) ? code : 'unknown_error'
 }
 
+function needsReview(r: Receipt) {
+  return !r.resolution && (r.state === 'unknown' || (r.state === 'failed' && !retryable(r)))
+}
+
 function report(journal: Journal): ForwardStats {
-  const warnings = journal.receipts.filter(r => r.state === 'unknown' || (r.state === 'failed' && !retryable(r)))
-    .slice(-5).map(r => r.state === 'unknown'
+  const alerts = journal.receipts.filter(needsReview)
+    .slice(-5).map(r => ({ eventId: r.eventId, message: r.state === 'unknown'
       ? '内核事件转发结果未知：' + r.subject + ' 超出回执范围，请人工核对 ' + r.target + '。'
       : '内核事件转发失败：' + r.subject + ' 已尝试 ' + MAX_ATTEMPTS + ' 次' +
-        (r.errorCode ? '（' + r.errorCode + '）' : '') + '，请人工核对 ' + r.target + '。')
-  return { running: true, sent: journal.sent, warnings }
+        (r.errorCode ? '（' + r.errorCode + '）' : '') + '，请人工核对 ' + r.target + '。' }))
+  return { running: true, sent: journal.sent, alerts }
+}
+
+export async function confirmForward(storage: ForwardStorage, eventId: string, now: number) {
+  const journal = await storage.read() as Journal | null
+  const receipt = journal?.receipts.find(r => r.eventId === eventId)
+  if (!journal || !receipt || (!receipt.resolution && !needsReview(receipt)))
+    throw new Error('转发记录已更新，请刷新后重试')
+  if (!receipt.resolution) {
+    receipt.resolution = 'manual'
+    receipt.resolvedAt = now
+    await storage.write(journal)
+  }
+  return report(journal)
+}
+
+function closed(snapshot: NonNullable<Options['snapshot']>, id: string) {
+  const { ledger, truncated, health } = snapshot
+  const decision = ledger.decisions.find(d => d.id === id)
+  return decision ? decision.status !== 'open' : !truncated && ledger.decisions.length >= health.pendingDecisions
+}
+
+async function resolveClosedAlerts(journal: Journal, options: Options) {
+  let dirty = false, snapshot = options.snapshot
+  for (const r of journal.receipts.filter(needsReview)) {
+    // Old receipts only stored the event ID. Never infer a card from a task or title.
+    if (!r.decisionId && r.subject.startsWith('[内核 待决策] ')) {
+      try {
+        const [event] = await options.client.pollEvents(r.seq - 1, 1)
+        if (event?.seq === r.seq && event.eventId === r.eventId && event.eventType === 'decision.opened') {
+          r.decisionId = event.entityId
+          dirty = true
+        }
+      } catch (error) {
+        options.log?.('回查内核事件 #' + r.seq + ' 失败 ' + forwardErrorCode(error))
+      }
+    }
+    if (!r.decisionId) continue
+    snapshot ??= await options.client.readLedger()
+    if (closed(snapshot, r.decisionId)) {
+      r.resolution = 'closed'
+      r.resolvedAt = options.clock()
+      dirty = true
+    }
+  }
+  return dirty
 }
 
 // A send can reach Orca just before a crash, timeout or failed storage write.
@@ -132,7 +196,7 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
   const events = await client.pollEvents(after, PAGE_SIZE)
   if (pending.some(r => !events.some(e => e.seq === r.seq && e.eventId === r.eventId)))
     throw new Error('内核事件流和未结回执不一致')
-  let ledger: KernelLedger | undefined, chats: Row[] | undefined
+  let snapshot: Options['snapshot'], chats: Row[] | undefined
   let dirty = false, attempts = 0
   for (const event of events) {
     if (!active() || attempts >= MAX_SENDS_PER_POLL) break
@@ -143,7 +207,8 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
     const kind = kindOf(event)
     if (!kind) continue
     // Read after the page, so even tasks created during a queue refresh have an owner.
-    ledger ??= (await client.readLedger()).ledger
+    snapshot ??= await client.readLedger()
+    const { ledger } = snapshot
     if (!previous && event.ts < journal.seedBefore &&
       !(kind === '待决策' && ledger.decisions.some(d => d.id === event.entityId))) continue
 
@@ -160,6 +225,14 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
       }
       previous.state = 'failed'
       if (!retryable(previous)) continue
+    }
+    if (event.eventType === 'decision.opened' && closed(snapshot, event.entityId)) {
+      if (previous) {
+        previous.decisionId = event.entityId
+        previous.resolution = 'closed'
+        previous.resolvedAt = clock()
+      }
+      continue
     }
     const message = kernelHandoff(event, ledger)
     if (!message) {
@@ -181,6 +254,7 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
     const target = 'bot:' + manager
     const receipt: Receipt = {
       eventId: event.eventId, seq: event.seq, subject: message.subject, projectId: message.projectId,
+      ...(event.eventType === 'decision.opened' ? { decisionId: event.entityId } : {}),
       attempts: (previous?.attempts ?? 0) + 1, state: 'reserved', at: clock(), target: target + '/' + (chat || 'Home')
     }
     if (previous) journal.receipts.splice(journal.receipts.indexOf(previous), 1)
@@ -208,6 +282,7 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
     journal.seedBefore = 0
     dirty = true
   }
+  if (active() && await resolveClosedAlerts(journal, { ...options, snapshot: snapshot ?? options.snapshot })) dirty = true
   if (dirty && active()) {
     // Keep recent audit entries and all retries. The cursor deduplicates older successes.
     journal.receipts = journal.receipts.filter((r, i, all) => retryable(r) || i >= all.length - 100)

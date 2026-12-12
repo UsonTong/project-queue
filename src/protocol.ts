@@ -75,7 +75,9 @@ export type ModelConfig = {
 }
 export type BotLayerInfo = { name: string; exists: boolean; agent: string }
 export type WatchdogStats = { running: boolean; triggeredCount: number }
-export type ForwardStats = { running: boolean; sent: number; warnings: string[] }
+export type ForwardStats = {
+  running: boolean; sent: number; alerts: { eventId: string; message: string }[]; error?: string
+}
 export type StallMode = 'dry-run' | 'active' | 'off'
 export type StallKind = 'quota' | 'interruption' | 'idle' | 'exited' | 'expired'
 export type StallAction = 'continue' | 'handoff'
@@ -135,6 +137,7 @@ export type Snapshot = {
   modelConfig: ModelConfig
   watchdogStats: WatchdogStats
   forwardStats?: ForwardStats
+  forwardCheck?: string
   stallReport?: StallReport
   activeQueue: QueueCard[]
   projects: Project[]
@@ -200,6 +203,7 @@ declare module 'orca' {
   interface PluginRequests {
     'queue.getState': { input: ViewRequest | undefined; output: QueueView }
     'queue.refresh': { output: QueueUpdate }
+    'queue.confirmForward': Change<{ eventId: string }>
     'queue.stallReport': { output: StallReport }
     'queue.defer': Change<ItemReference>
     'queue.respond': Change<Respond>

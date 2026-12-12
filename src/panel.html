@@ -298,6 +298,9 @@ html.light {
   line-height: 1.45;
 }
 .banner.warn { background: var(--warn-bg); color: var(--amber-fg) }
+.forward-alert { display: flex; gap: 8px; align-items: center; flex-wrap: wrap }
+.forward-alert span { flex: 1 1 190px; min-width: 0; overflow-wrap: anywhere }
+.forward-alert button { margin-left: auto }
 .banner.err { background: var(--red-bg); color: var(--red-fg) }
 .banner.ok { background: var(--ok-bg); color: var(--green-fg) }
 
@@ -1943,7 +1946,7 @@ function renderModelsView(s) {
       <div class="model-override-bar"><div class="model-controls">${projectPicker}${rolePicker}${omPill('override', '项目覆写', overrideSpec(cfg))}${addButton}</div></div>
     </section>
     <footer class="model-footer repo-txt">防漏回传兜底：${s.watchdogStats.running ? '运行中' : '暂未运行'}（目标前台：${esc(s.botName)} · 已兜底 ${s.watchdogStats.triggeredCount} 次）
-      <div>内核事件转发：${s.forwardStats?.running ? '运行中' : '暂未运行'}（已转发 ${s.forwardStats?.sent ?? 0} 条）</div>
+      <div>内核事件转发：${s.forwardStats?.running ? '运行中' : '暂未运行'}（已转发 ${s.forwardStats?.sent ?? 0} 条）${s.forwardCheck ? ' · 通道自检：' + esc(s.forwardCheck) : ''}</div>
     </footer>
     ${renderOmPopover(cfg)}
   </div>`;
@@ -2018,7 +2021,11 @@ function render() {
   const banners = [
     ui.error ? `<div class="banner err">${esc(ui.error)}</div>` : '',
     ui.notice ? `<div class="banner ok">${esc(ui.notice)}</div>` : '',
-    ...(s && s.warnings ? s.warnings.map(w => `<div class="banner warn">${esc(w)}</div>`) : [])
+    ...(s && s.warnings ? s.warnings.map(w => `<div class="banner warn">${esc(w)}</div>`) : []),
+    ...(s?.forwardStats?.alerts || []).map(alert => `<div class="banner warn forward-alert">
+      <span>${esc(alert.message)}</span>
+      <button type="button" class="btn xs" data-act="confirm-forward" data-event="${esc(alert.eventId)}" ${ui.busy ? 'disabled' : ''}>已人工核对</button>
+    </div>`)
   ].filter(Boolean).join('');
 
   let body = `<div class="empty-block">正在加载…</div>`;
@@ -2186,6 +2193,10 @@ document.addEventListener('click', (e) => {
       if (trig) trig.focus({ preventScroll: true });
     } else if (['save-models', 'reset-models', 'add-model-override', 'remove-model-override'].includes(act)) {
       void updateModels(act, actBtn.dataset.proj);
+    } else if (act === 'confirm-forward') {
+      void runAction(async () => {
+        await acceptUpdate(await request('queue.confirmForward', { eventId: actBtn.dataset.event }));
+      });
     } else if (act === 'refresh') {
       void runAction(async () => {
         await acceptUpdate(await request('queue.refresh', undefined, { timeoutMs: 120000 }));

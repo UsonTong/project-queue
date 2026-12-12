@@ -154,7 +154,7 @@ test('内核转发随后台刷新启动，重启接续游标，不重发历史�
   const host = mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } })
   const start = () => mountWorker(createTestWorker(async args => {
     if (args[1] === 'chats') return { chats: [{ id: 'owner', title: '项目: k-alpha 项目负责人' }] }
-    if (args[1] === 'send') sends.push(args)
+    if (args[1] === 'send' && args.includes('handoff')) sends.push(args)
     return {}
   }, { kernelFetch: kernel.fetcher }), { host })
   let worker = await start()
@@ -194,7 +194,7 @@ test('混合模式不打开面板也按时转发新卡，显式声明插件身�
   })
   const worker = await mountWorker(createTestWorker(async args => {
     if (args[1] === 'chats') return { chats: [{ id: 'halo-owner', title: '项目: k-alpha 项目负责人' }] }
-    if (args[1] === 'send') {
+    if (args[1] === 'send' && args.includes('handoff')) {
       sends.push(args)
       if (!args.includes('--from')) throw Object.assign(new Error('多个工作区'), { code: 'selector_ambiguous' })
     }
@@ -210,6 +210,51 @@ test('混合模式不打开面板也按时转发新卡，显式声明插件身�
     assert.deepEqual(sends[0].slice(0, 10), ['orchestration', 'send', '--to', 'bot:项目经理',
       '--chat', 'halo-owner', '--type', 'handoff', '--from', 'plugin:local.project-queue'])
     assert.match(worker.logs.join(' '), /内核事件转发 #674 → bot:项目经理\/halo-owner 1\/3 sent/)
+  } finally { await worker.deactivate(); kernel.cleanup() }
+})
+
+test('启动自检每次激活只发给 UT 一次，人工核对后刷新与重启均不恢复告警', async () => {
+  const kernel = fakeKernel()
+  const host = mockHost({
+    settings: { ...kernel.settings, dataSourceMode: 'kernel' },
+    storage: { ['kernelEventJournal:' + kernel.url]: { cursor: 717, sent: 7, seedBefore: 0, lastFailure: '', receipts: [
+      { seq: 713, eventId: 'closed-task', state: 'failed', attempts: 3, projectId: 'halo-sfc', target: 'owner',
+        subject: '[内核 任务完成] halo-sfc #713', at: 20 }
+    ] } }
+  })
+  const sends: string[][] = []
+  const start = () => mountWorker(createTestWorker(async args => {
+    sends.push(args)
+    if (sends.length > 1) throw Object.assign(new Error('失败'), { code: 'bot_not_found' })
+    return { messageId: 'msg_ut' }
+  }, { kernelFetch: kernel.fetcher }), { host })
+  let worker = await start()
+  const ready = async () => {
+    for (let i = 0; i < 60; i++) {
+      const state = await worker.request('queue.getState')
+      if (state.forwardStats?.running && state.forwardCheck !== '进行中') return state
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    throw new Error('等待内核转发状态超时')
+  }
+  try {
+    const first = await ready()
+    assert.equal(first.forwardCheck, '通过')
+    assert.match(worker.logs.join(' '), /转发通道自检 → bot:UT 通过/)
+    assert.equal(first.forwardStats?.alerts[0].eventId, 'closed-task')
+    await worker.request('queue.confirmForward', { eventId: 'closed-task' })
+    assert.deepEqual((await worker.request('queue.getState')).forwardStats?.alerts, [])
+    await worker.request('queue.refresh')
+    assert.equal(sends.length, 1)
+    await worker.deactivate()
+    worker = await start()
+    const second = await ready()
+    assert.deepEqual(second.forwardStats?.alerts, [])
+    assert.equal(second.forwardStats?.sent, 7)
+    assert.equal(second.forwardCheck, '失败（bot_not_found）')
+    assert.match(worker.logs.join(' '), /转发通道自检 → bot:UT 失败（bot_not_found）/)
+    assert.equal(sends.length, 2)
+    assert.ok(sends.every(a => a.includes('status') && a.includes('bot:UT') && a.includes('plugin:local.project-queue')))
   } finally { await worker.deactivate(); kernel.cleanup() }
 })
 
@@ -311,7 +356,7 @@ test('内核 HTTP 客户端携带授权，读取原始和包装列表，按真�
   } finally { kernel.cleanup() }
 })
 
-test('仅内核模式账本读写零 CLI，跳过按任务状态处理，回答后队头立即更新', async () => {
+test('仅内核模式只有一次启动通道自检，账本读写走 HTTP，回答后队头立即更新', async () => {
   const kernel = fakeKernel()
   const cli: string[][] = []
   const w = await mountWorker(createTestWorker(async args => {
@@ -368,7 +413,8 @@ test('仅内核模式账本读写零 CLI，跳过按任务状态处理，回答�
     const body = kernel.seen.at(-1)?.body
     assert.equal(String(body?.title).length, 499)
     assert.deepEqual(body?.spec, { description: longTask })
-    assert.deepEqual(cli, [])
+    assert.equal(cli.length, 1)
+    assert.ok(cli[0].includes('bot:UT') && cli[0].includes('status'))
 
     await w.request('queue.grillItem', ref(first))
     await w.request('queue.grill', { projectName: 'alpha', projectId: 'k-alpha' })
@@ -421,12 +467,13 @@ test('默认混合模式按仓库合并、按 ID 去重，内核离线时保留�
     const online = await w.request('queue.getState')
     assert.equal(online.activeCount, 4)
     assert.deepEqual(online.activeQueue.map(card => card.source), ['bot', 'kernel'])
-    assert.equal(cli.commands.length, 6)
+    assert.equal(cli.commands.length, 7)
+    assert.equal(cli.commands.filter(args => args.includes('bot:UT')).length, 1)
     assert.equal(cli.peak(), 2)
 
     await w.request('queue.addTask', { projectName: '双 Bot 项目', projectId: 'k-same-name', taskText: '指定内核项目' })
     assert.equal(kernel.tasks.at(-1)?.projectId, 'k-same-name')
-    assert.equal(cli.commands.length, 6)
+    assert.equal(cli.commands.length, 7)
     kernel.controls.offline = true
     await w.request('queue.refresh')
     const fallback = await w.request('queue.getState')
@@ -436,7 +483,7 @@ test('默认混合模式按仓库合并、按 ID 去重，内核离线时保留�
     assert.ok(fallback.activeQueue.every(card => card.source === 'bot'))
     assert.equal((await w.request('queue.getState', { tab: 'projects' })).projects.length, 2)
     assert.ok(!JSON.stringify(fallback).includes(kernel.token))
-    assert.equal(cli.commands.length, 12)
+    assert.equal(cli.commands.length, 13)
     assert.equal(cli.peak(), 2)
 
     kernel.controls.offline = false
@@ -1058,7 +1105,7 @@ test('完工兜底静默记录两 Bot 的历史基线，只补发缺失回传的
     const front = args[args.indexOf('--bot') + 1] === '项目'
     if (args[1] === 'item') return { items: front ? frontItems : managerItems }
     if (args[1] === 'chats') return { chats: [{ id: front ? 'front-home' : 'manager-home', home: true }] }
-    if (args[0] === 'orchestration') sends.push(args)
+    if (args[0] === 'orchestration' && args.includes('handoff')) sends.push(args)
     return emptySources()
   }
   const host = mockHost()
@@ -1097,7 +1144,7 @@ test('完工兜底发送失败会提示，下次刷新补发成功后停止重�
   const run = async (args: string[]): Promise<Row> => {
     if (args[1] === 'item') return { items }
     if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }, { id: 'front-alpha', title: 'alpha 负责人' }] }
-    if (args[0] === 'orchestration') {
+    if (args[0] === 'orchestration' && args.includes('handoff')) {
       sends.push(args)
       if (sends.length === 1) throw new Error('发送暂时失败')
     }

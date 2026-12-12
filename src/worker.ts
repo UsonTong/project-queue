@@ -22,7 +22,7 @@ import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
 import type { KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
-import { forwardErrorCode, forwardKernelEvents } from './kernel-forward.ts'
+import { checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, type ForwardStorage } from './kernel-forward.ts'
 import { emptyStallReport, STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
 
 type Execute = (args: string[]) => Promise<Row>
@@ -372,6 +372,8 @@ export function createWorker(
     let kernelConfigPath = str(prefs.kernelConfigPath) || DEFAULT_KERNEL_CONFIG
     let kernelStatus: KernelStatus | undefined, kernelClient: KernelClient | undefined, ledger: KernelLedger | undefined
     let forwardStats: ForwardStats | undefined, forwarding: Promise<void> | undefined
+    let forwardCheck: string | undefined
+    let forwardKey = ''
     let truncated = false
     const cardNumbers = new Map<string, number>()
     function kernelNumber(id: string) {
@@ -430,9 +432,10 @@ export function createWorker(
       })
       if (kernelStatus) {
         next.kernelStatus = { ...kernelStatus }
+        if (forwardCheck) next.forwardCheck = forwardCheck
         if (forwardStats) {
           next.forwardStats = { ...forwardStats, running: kernelStatus.connected && forwardStats.running }
-          next.warnings.push(...forwardStats.warnings)
+          if (forwardStats.error) next.warnings.push(forwardStats.error)
         }
         if (mode === 'kernel' && !kernelStatus.connected && kernelStatus.error) next.warnings.push(kernelStatus.error)
         if (truncated) next.warnings.push('内核的决策列表已达返回上限，处理当前卡片后会继续同步。')
@@ -443,7 +446,7 @@ export function createWorker(
         next.warnings.push('队列状态暂未保存，当前窗口已记住你的操作，下次同步会重试。')
       }
       const active = next.activeQueue.length
-      const hasWarnings = next.warnings.length > 0
+      const hasWarnings = next.warnings.length > 0 || Boolean(next.forwardStats?.alerts.length)
       const badge = {
         id: 'queue-status',
         icon: active ? 'bell' as const : hasWarnings ? 'warning' as const : 'check' as const,
@@ -536,29 +539,47 @@ export function createWorker(
       await checkDone()
     }
 
-    function scanEvents(client: KernelClient, now: string) {
+    function journalStorage(key: string): ForwardStorage {
+      return {
+        read: () => orca.storage.get(key),
+        write: record => orca.storage.set(key, record)
+      }
+    }
+
+    function scanEvents(client: KernelClient, data: Awaited<ReturnType<KernelClient['readLedger']>>) {
       if (stopped || forwarding) return
       const manager = managerBot, path = kernelConfigPath
       const active = () => !stopped && mode !== 'bots' && manager === managerBot && path === kernelConfigPath
       const key = 'kernelEventJournal:' + client.url
+      forwardKey = key
       forwarding = forwardKernelEvents({
-        client, manager, active, clock, now, run: args => run(args, true), log: message => orca.log(message),
-        storage: { read: () => orca.storage.get(key), write: record => orca.storage.set(key, record) }
+        client, manager, active, clock, now: data.health.now, snapshot: data,
+        run: args => run(args, true), log: message => orca.log(message), storage: journalStorage(key)
       }).catch(error => ({
-        running: false, sent: forwardStats?.sent ?? 0,
-        warnings: ['内核事件转发暂时中断（' + forwardErrorCode(error) + '），请检查内核连接、项目经理对话与本地回执。下次同步会重试。']
-      })).then(async stats => {
+        running: false, sent: forwardStats?.sent ?? 0, alerts: forwardStats?.alerts ?? [],
+        error: '内核事件转发暂时中断（' + forwardErrorCode(error) + '），请检查内核连接、项目经理对话与本地回执。下次同步会重试。'
+      })).then((stats: ForwardStats) => {
         if (!active()) return
         if (JSON.stringify(stats) === JSON.stringify(forwardStats)) return
-        if (!stats.running) orca.log(stats.warnings[0])
+        if (stats.error) orca.log(stats.error)
         else if (!forwardStats?.running) orca.log('内核事件转发已启动，已转发 ' + stats.sent + ' 条')
         forwardStats = stats
-        await serialize(() => publish())
+        // Manual confirmations hold the UI queue while waiting for this writer.
+        void serialize(() => publish()).catch(error => { if (!stopped) orca.log(errorText(error)) })
       }).finally(() => { forwarding = undefined })
       void forwarding.catch(error => { if (!stopped) orca.log(errorText(error)) })
     }
 
     async function loadKernelData() {
+      if (!forwardCheck) {
+        forwardCheck = '进行中'
+        void checkForwardChannel(args => run(args, true)).then(result => {
+          if (stopped) return
+          forwardCheck = result
+          orca.log('转发通道自检 → bot:UT ' + result)
+          return serialize(() => publish())
+        }).catch(error => { if (!stopped) orca.log(forwardErrorCode(error)) })
+      }
       let client: KernelClient | undefined
       try {
         client = await KernelClient.fromFile(kernelConfigPath, kernelFetch)
@@ -568,7 +589,7 @@ export function createWorker(
         kernelStatus = { mode, connected: true, url: client.url, activeTasks, pendingDecisions }
         ledger = result.ledger
         truncated = result.truncated
-        scanEvents(client, result.health.now)
+        scanEvents(client, result)
         if (watchMode !== 'off') {
           const repoPaths = [...new Set(ledger.projects.map(project => project.repoPath).filter(Boolean))].sort()
           if (JSON.stringify(repoPaths) !== JSON.stringify(kernelRepos)) {
@@ -935,6 +956,13 @@ export function createWorker(
     subscriptions.push(
       handlePanel('queue.getState', input => currentView(snapshot, input)),
       handlePanel('queue.refresh', async () => counts(await refresh())),
+      handlePanel('queue.confirmForward', ({ eventId }) => serialize(async () => {
+        await forwarding
+        if (!forwardKey || !forwardStats || !eventId) throw new Error('请先同步内核事件')
+        const updated = await confirmForward(journalStorage(forwardKey), eventId, clock())
+        forwardStats = { ...forwardStats, alerts: updated.alerts }
+        return counts(await publish())
+      })),
       handlePanel('queue.stallReport', async () => { await stallScan; return stallReport }),
       handlePanel('queue.defer', ({ itemNumber, botName, decisionId }) => serialize(async () => {
         const card = cardFor(itemNumber, botName, decisionId)

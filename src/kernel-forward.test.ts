@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { forwardKernelEvents, kernelHandoff, managerChat } from './kernel-forward'
+import { checkForwardChannel, confirmForward, forwardKernelEvents, kernelHandoff, managerChat } from './kernel-forward'
 import type { KernelEvent, KernelLedger } from './kernel-client'
 import type { Row } from './queue-core'
 
@@ -68,7 +68,7 @@ function harness(events: KernelEvent[]) {
         return events.filter(e => e.seq > after).slice(0, limit)
       },
       readLedger: async () => ({ ledger: data, truncated: false,
-        health: { status: 'ok', now: '', activeTasks: 0, pendingDecisions: 1 } })
+        health: { status: 'ok', now: '', activeTasks: 0, pendingDecisions: data.decisions.length } })
     },
     storage: { read: async () => structuredClone(record), write: async value => { record = structuredClone(value) } },
     manager: '项目经理', active: () => true, clock: () => 999, now: new Date(999).toISOString(),
@@ -81,6 +81,83 @@ function harness(events: KernelEvent[]) {
   }
   return { options, data, sends, cursors, inbox, poll: () => forwardKernelEvents(options), journal: () => record }
 }
+
+test('自检只向 UT 发 status，必须有消息回执，失败只展示错误码', async () => {
+  const commands: string[][] = []
+  assert.equal(await checkForwardChannel(async args => {
+    commands.push(args)
+    return { messageId: 'msg_test' }
+  }), '通过')
+  assert.deepEqual(commands, [['orchestration', 'send', '--to', 'bot:UT', '--type', 'status',
+    '--from', 'plugin:local.project-queue', '--subject', '转发通道自检', '--body', '项目待处理队列启动自检，无需回复。', '--json']])
+  assert.equal(await checkForwardChannel(async () => ({})), '未取得消息回执')
+  assert.equal(await checkForwardChannel(async () => {
+    throw Object.assign(new Error('敏感内容'), { code: 'consumer_fenced' })
+  }), '失败（consumer_fenced）')
+})
+
+test('旧版回执按序号和事件 ID 回查卡片，已答自动解决，人工核对只处理指定事件', async () => {
+  const events = [event(674, 'decision.opened'), event(676, 'task.failed'), event(705, 'decision.opened'), event(713)]
+  events[2].entityId = 'd2'
+  const h = harness(events)
+  await h.options.storage.write({ cursor: 717, sent: 2, seedBefore: 0, lastFailure: '', receipts: events.map(e => ({
+    seq: e.seq, eventId: e.eventId, projectId: 'halo-sfc', target: 'bot:项目经理/owner', attempts: 3, state: 'failed',
+    at: 500, subject: kernelHandoff(e, h.data)!.subject
+  })) })
+  const alerts = async () => (await h.poll()).alerts.map(a => a.eventId)
+  assert.deepEqual(await alerts(), ['ev-674', 'ev-676', 'ev-713'])
+  assert.deepEqual(h.cursors, [717, 673, 704])
+  h.data.decisions = []
+  assert.deepEqual(await alerts(), ['ev-676', 'ev-713'])
+  assert.deepEqual(h.cursors, [717, 673, 704, 717])
+  assert.equal(h.journal()?.receipts[0].resolution, 'closed')
+  await confirmForward(h.options.storage, 'ev-676', 1002)
+  await confirmForward(h.options.storage, 'ev-676', 1005)
+  await assert.rejects(confirmForward(h.options.storage, 'ev-missing', 1006), /已更新/)
+  assert.deepEqual(await alerts(), ['ev-713'])
+  assert.equal(h.journal()?.receipts[1].resolution, 'manual')
+  assert.equal(h.journal()?.receipts[1].resolvedAt, 1002)
+  assert.equal(h.journal()?.receipts[1].state, 'failed')
+  assert.equal(h.journal()?.cursor, 717)
+  assert.equal(h.journal()?.sent, 2)
+  assert.deepEqual(h.sends, [])
+})
+
+test('决策列表不完整或旧事件 ID 不匹配时保留告警', async () => {
+  const h = harness([event(10, 'decision.opened')])
+  await h.options.storage.write({ cursor: 10, sent: 0, seedBefore: 0, lastFailure: '', receipts: [
+    { seq: 10, eventId: 'ev-other', projectId: 'halo-sfc', target: 'owner', attempts: 3, state: 'failed',
+      at: 50, subject: '[内核 待决策] halo-sfc #10' },
+    { seq: 9, eventId: 'ev-9', projectId: 'halo-sfc', target: 'owner', attempts: 3, state: 'unknown',
+      at: 45, subject: '[内核 待决策] halo-sfc #9', decisionId: 'd9' }
+  ] })
+  h.data.decisions = []
+  h.options.snapshot = { ...await h.options.client.readLedger(), truncated: true }
+  assert.equal((await h.poll()).alerts.length, 2)
+  h.options.snapshot.truncated = false
+  h.options.snapshot.health.pendingDecisions = 1
+  assert.equal((await h.poll()).alerts.length, 2)
+  h.options.snapshot.health.pendingDecisions = 0
+  assert.deepEqual((await h.poll()).alerts.map(a => a.eventId), ['ev-other'])
+})
+
+test('卡片已答时停止重试，后续同步也不再投递或告警', async () => {
+  const h = harness([event(1, 'decision.opened')])
+  const run = h.options.run
+  h.options.run = async args => {
+    const result = await run(args)
+    if (args[1] === 'send') throw new Error('失败')
+    return result
+  }
+  await h.poll()
+  assert.equal(h.journal()?.receipts[0].decisionId, 'd1')
+  await assert.rejects(confirmForward(h.options.storage, 'ev-1', 50), /已更新/)
+  h.data.decisions[0].status = 'answered'
+  await h.poll()
+  assert.equal(h.journal()?.receipts[0].resolution, 'closed')
+  assert.deepEqual((await h.poll()).alerts, [])
+  assert.equal(h.sends.length, 1)
+})
 
 test('先登记再发，失败下次单独补发，后续已成功事件和同一次失败的两种记录都不重发', async () => {
   const payload = { toStatus: 'failed', reason: '冲突' }
@@ -118,8 +195,8 @@ test('三次发送失败后停止重试并持续显示面板告警', async () =>
   for (let i = 1; i <= 4; i++) {
     const report = await h.poll()
     assert.equal(report.sent, 0)
-    if (i < 3) assert.deepEqual(report.warnings, [])
-    else assert.match(report.warnings[0], /halo-sfc.*已尝试 3 次.*selector_ambiguous/)
+    if (i < 3) assert.deepEqual(report.alerts, [])
+    else assert.match(report.alerts[0].message, /halo-sfc.*已尝试 3 次.*selector_ambiguous/)
   }
   assert.equal(h.sends.length, 3)
   assert.equal(h.journal()?.receipts[0].errorCode, 'selector_ambiguous')
@@ -187,7 +264,7 @@ test('超出收件箱范围的未知结果提示人工核对，仍转发后续�
   h.inbox.push(...Array.from({ length: 100 }, () => ({ created_at: new Date(3000).toISOString() })))
   events.push(event(2))
   const report = await h.poll()
-  assert.match(report.warnings[0], /结果未知.*ev-1/)
+  assert.match(report.alerts[0].message, /结果未知.*ev-1/)
   assert.equal(report.sent, 1)
   assert.equal(h.sends.length, 2)
   assert.match(h.sends[1].join(' '), /ev-2/)

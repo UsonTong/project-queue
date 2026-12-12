@@ -110,6 +110,38 @@ test('面板首屏省略未选中的 tab，IPC 清理嵌套字段并保留可选
   assert.match(root.innerHTML, /没有匹配的项目/)
 })
 
+test('点击已人工核对只提交对应事件 ID，保留其他告警', async () => {
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  const confirmed: string[] = []
+  let click!: (event: unknown) => void
+  const request = async (name: string, input: { eventId: string }) => {
+    if (name === 'queue.confirmForward') {
+      confirmed.push(input.eventId)
+      return { revision: 2 }
+    }
+    return { tab: 'projects', page: 0, projects: [], activeCount: 0, revision: confirmed.length + 1,
+      warnings: ['其他告警'], forwardStats: { alerts: ['e676', 'e713'].filter(id => !confirmed.includes(id))
+        .map(eventId => ({ eventId, message: '核对 ' + eventId })) } }
+  }
+  const panel = runInNewContext(script + '\n({ loadView });', {
+    document: { addEventListener(name: string, handler: typeof click) { if (name === 'click') click = handler },
+      getElementById: (id: string) => id === 'app' ? root : null },
+    window: { orca: { on() {}, plugin: { on() {}, request } } },
+    setInterval() {}
+  })
+  await panel.loadView()
+  assert.equal(root.innerHTML.match(/已人工核对/g)?.length, 2)
+  click({ target: { closest: (selector: string) => selector === '[data-act]'
+    ? { dataset: { act: 'confirm-forward', event: 'e676' } } : null } })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(confirmed, ['e676'])
+  assert.ok(!root.innerHTML.includes('e676'))
+  assert.match(root.innerHTML, /其他告警[\s\S]*核对 e713/)
+  assert.equal(root.innerHTML.match(/已人工核对/g)?.length, 1)
+})
+
 test('Orca 原生无框极简 HTML 面板无页签、无常驻派活栏且无外链', () => {
   const html = readFileSync(htmlPath, 'utf8')
   assert.ok(html.startsWith('<!doctype html>'))
@@ -262,7 +294,8 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
       projectOverrides: {}
     },
     watchdogStats: { running: true, triggeredCount: 1 },
-    forwardStats: { running: true, sent: 7, warnings: [] },
+    forwardStats: { running: true, sent: 7, alerts: [{ eventId: 'e"<1', message: '转发失败 <卡片>' }] },
+    forwardCheck: '通过',
     projects: []
   }
   panel.ui.selectedTab = 'models'
@@ -270,6 +303,8 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
   assert.match(root.innerHTML, /topbar-back[^>]*data-act="toggle-models"[\s\S]*?←[\s\S]*?模型设置/)
   assert.match(root.innerHTML, /icon-btn on" data-act="toggle-models"/)
   assert.match(root.innerHTML, /内核事件转发：运行中（已转发 7 条）/)
+  assert.match(root.innerHTML, /通道自检：通过/)
+  assert.match(root.innerHTML, /转发失败 &lt;卡片&gt;[\s\S]*data-act="confirm-forward" data-event="e&quot;&lt;1"[^>]*>已人工核对/)
   assert.doesNotMatch(root.innerHTML, /data-act="toggle-filter"/)
   assert.match(root.innerHTML, /data-act="open-chat" data-chat="chat-front" data-bot="项目"[^>]*>打开去切换 ↗/)
   assert.match(root.innerHTML, /data-act="open-chat" data-chat="chat-mgr" data-bot="项目经理"[^>]*>打开去切换 ↗/)
