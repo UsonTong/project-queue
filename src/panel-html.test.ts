@@ -41,7 +41,12 @@ test('内核连接胶囊、来源与决策内容在单卡和总账视图中正�
     recentClosed: [], activeWorkers: [] }
   const kernel = { ...row, source: 'kernel', projectId: 'kernel-id' }
   const bot = { ...row, source: 'bot' }
-  state = { ...state, tab: 'projects', page: 0, projects: [kernel, bot] }
+  state = { ...state, tab: 'projects', page: 0, projects: [kernel, bot], stallReport: {
+    mode: 'dry-run', checkedAt: 1, errors: 0, stalled: [
+      { dispatchId: 'ctx_q', title: '交付检查', project: '项目 ＆ 设计', kind: 'quota', notification: null, resumes: [] },
+      { dispatchId: 'ctx_i', title: '重跑测试', project: '项目 A', kind: 'interruption', resumes: [{ state: 'sent' }], notification: null }
+    ]
+  } }
   panel.ui.selectedTab = 'projects'
   panel.ui.openRows[panel.projectKey(kernel)] = true
   await panel.loadView()
@@ -49,6 +54,9 @@ test('内核连接胶囊、来源与决策内容在单卡和总账视图中正�
   assert.equal(panel.findProject(panel.projectKey(bot)).source, 'bot')
   assert.match(root.innerHTML, /data-act="start-task"[^>]*kernel-id/)
   assert.match(root.innerHTML, /class="source-label">Bot<\/span>/)
+  assert.match(root.innerHTML, /停工巡检：运行中（仅识别）/)
+  assert.match(root.innerHTML, /已停工 · 额度用完/)
+  assert.match(root.innerHTML, /已停工 · 被中断 · 已自动续做 1\/2/)
 
   state = { ...state, projects: [bot], kernelStatus: { mode: 'hybrid', connected: false, error: '暂时连不上编排内核' } }
   await panel.loadView()

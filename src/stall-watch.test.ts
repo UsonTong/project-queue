@@ -1,0 +1,157 @@
+import { assert, test } from 'orca/testing'
+import type { Row } from './queue-core'
+import { STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
+
+const start = Date.parse('2026-12-11T12:00:00Z')
+const session = 'orca_session_id:11111111-2222-3333-4444-555555555555'
+
+function host() {
+  let now = start, journal: unknown = {}, failSend = false, waitingAtSend = false
+  const sends: string[][] = []
+  const workers: Row[] = [], messages: Row[] = [], gates: Row[] = []
+  const reads = new Map<string, Row>(), inspectionCount = new Map<string, number>()
+  const storage = {
+    read: async () => structuredClone(journal),
+    write: async (value: unknown) => { journal = structuredClone(value) }
+  }
+  function add(id: string, liveness: string, text: string, options: Row = {}) {
+    const terminal = 'structworker_' + id, taskId = 'task_' + id
+    const { at = start - 21 * 60_000, workspace = '/workspaces/sample/branch', ...fields } = options
+    const projection = { dispatchId: id, taskId, stage: { worker: 'ready' }, outcome: 'in_progress',
+      liveness: { verdict: liveness, observedAt: start }, attention: { categories: fields.interruption ? ['interruption'] : [] }, workspace: { id: workspace } }
+    workers.push({ dispatchId: id, taskId, workerState: 'ready', agentTerminalHandle: terminal, projection, ...fields })
+    reads.set(id, { projection, transcript: { messages: [{ role: 'assistant', timestamp: at, blocks: [{ type: 'text', text }] }] } })
+  }
+  async function run(args: string[]): Promise<Row> {
+    const arg = (flag: string) => args.includes(flag) ? args[args.indexOf(flag) + 1] : ''
+    const id = arg('--dispatch'), worker = workers.find(row => row.dispatchId === id)
+    switch (args[1]) {
+      case 'run-list': return arg('--cursor') ? { runs: [{ id: 'run_2' }] } :
+        { runs: [{ id: 'run_1', objective: '示例项目' }], nextCursor: 'page2' }
+      case 'worker-list': {
+        if (arg('--run') === 'run_2') return { workers: [] }
+        return arg('--cursor') ? { workers: workers.slice(1), page: { hasMore: false } } :
+          { workers: workers.slice(0, 1), page: workers.length > 1 ? { hasMore: true, nextCursor: 'workers2' } : {} }
+      }
+      case 'inbox': return { messages }
+      case 'gate-list': return { gates }
+      case 'task-list': return { tasks: workers.map(row => ({ id: row.taskId, title: row.dispatchId + ' task' })) }
+      case 'worker-show': {
+        const count = (inspectionCount.get(id) ?? 0) + 1
+        inspectionCount.set(id, count)
+        return { ...worker, ...(waitingAtSend && count === 2 ? { waitingOnHuman: true } : {}) }
+      }
+      case 'worker-read': return reads.get(id) ?? {}
+      case 'brief': return id === 'quota' ? { preamble: `You are a dispatched worker.\nYour coordinator's Orca session ID is: ${session}` } : {}
+      case 'send':
+        sends.push(args)
+        if (failSend) throw new Error('delivery timed out')
+        return { messageId: 'message_' + sends.length }
+      default: throw new Error('Unexpected command: ' + args.join(' '))
+    }
+  }
+  return { workers, messages, gates, reads, sends, add, run, storage, advance: (delta: number) => { now += delta },
+    failSend: () => { failSend = true }, waitAtSend: () => { waitingAtSend = true },
+    options: { run, storage, clock: () => now, active: () => true, kernelWorkspace: (workspace: string) => workspace.includes('/pilot/'),
+      projectName: () => '', fallback: '项目经理' } }
+}
+
+test('停工巡检按真实 CLI 字段分页识别四种停法，dry-run 零续做和通知', async () => {
+  const h = host()
+  h.add('quota', 'exited', '⚠ Individual quota reached. Resets in 39h50m5s.')
+  h.add('interrupt', 'exited', 'host problem', { interruption: true })
+  h.add('idle', 'live', '下一步编辑')
+  h.add('exited', 'exited', 'Provider process closed')
+  h.add('working', 'live', '正在工作', { at: start - 60_000 })
+  h.add('old-quota', 'exited', '')
+  h.reads.set('old-quota', { transcript: { messages: [
+    { role: 'assistant', timestamp: start - 1000, blocks: [{ type: 'text', text: 'Usage limit reached' }] },
+    { role: 'user', timestamp: start - 500, blocks: [{ type: 'text', text: 'Try again' }] },
+    { role: 'system', timestamp: start, blocks: [{ type: 'text', text: 'Provider disconnected' }] }
+  ] } })
+  const report = await sweepStalls({ ...h.options, mode: 'dry-run' })
+  assert.equal(report.runs, 2)
+  assert.equal(report.errors, 0)
+  assert.deepEqual(report.stalled.map(d => [d.dispatchId, d.kind]), [
+    ['exited', 'exited'], ['idle', 'idle'], ['interrupt', 'interruption'], ['old-quota', 'exited'], ['quota', 'quota']
+  ])
+  const quota = report.stalled.find(d => d.kind === 'quota')!
+  assert.equal(quota.recovery, '2026-12-13T03:29:05.000Z')
+  assert.equal(quota.recipient, session)
+  assert.equal(quota.title, 'quota task')
+  assert.equal(h.sends.length, 0)
+})
+
+test('跳过人工输入、尚未答复的 ask、待决 gate、已完工与非活跃 dispatch，已答复的 ask 可以处理', async () => {
+  const h = host()
+  for (const id of ['asked', 'replied', 'gate', 'done', 'ready']) h.add(id, 'exited', 'rate limit')
+  h.add('human', 'exited', 'exited', { observation: { agentWait: { kind: 'permission' } } })
+  h.add('settled', 'exited', 'exited', { workerState: 'succeeded' })
+  h.messages.push(
+    { id: 'msg_asked', type: 'question', read: 1, from_handle: 'dispatch:asked', payload: '{"dispatchId":"asked"}' },
+    { id: 'msg_replied', type: 'question', payload: { dispatchId: 'replied' } },
+    { id: 'msg_answer', type: 'status', thread_id: 'msg_replied' },
+    { id: 'msg_done', type: 'worker_done', payload: { dispatchId: 'done' } },
+    { id: 'msg_other', type: 'worker_done', payload: { dispatchId: 'prior', taskId: 'task_ready' } }
+  )
+  h.gates.push({ task_id: 'task_gate', status: 'pending' })
+  const report = await sweepStalls({ ...h.options, mode: 'dry-run' })
+  assert.deepEqual(report.waiting, ['asked', 'gate', 'human'])
+  assert.deepEqual(report.stalled.map(d => d.dispatchId), ['ready', 'replied'])
+})
+
+test('续做最多两次，拉开巡检间隔，手递通知一次并跨重启去重，内核 dispatch 只识别', async () => {
+  const h = host()
+  h.add('interrupt', 'exited', 'interrupted', { interruption: true })
+  h.add('quota', 'exited', 'Usage limit reached. Resets in 1h.')
+  h.add('kernel', 'exited', 'usage limit', { workspace: '/workspaces/pilot/a' })
+  const first = await sweepStalls({ ...h.options, mode: 'dry-run' })
+  assert.equal(first.stalled.find(d => d.dispatchId === 'kernel')?.kernel, true)
+  assert.equal(h.sends.length, 0)
+  const check = () => sweepStalls({ ...h.options, mode: 'active' })
+  await check()
+  await check()
+  assert.equal(h.sends.length, 2)
+  for (let count = 0; count < 3; count++) {
+    h.advance(STALL_INTERVAL)
+    await check()
+  }
+  const continuations = h.sends.filter(args => args.includes('dispatch:interrupt'))
+  const handoffs = h.sends.filter(args => args.includes('handoff'))
+  assert.equal(continuations.length, 2)
+  assert.equal(handoffs.length, 2)
+  assert.ok(handoffs.find(args => args.includes(session))?.some(arg => arg.includes('预计恢复') && arg.includes('Claude 或 Codex')))
+  assert.ok(handoffs.find(args => args.includes('bot:项目经理'))?.some(arg => arg.includes('已自动续做 2 次')))
+  const restarted = await check()
+  assert.equal(restarted.stalled.find(d => d.dispatchId === 'interrupt')?.notification?.state, 'sent')
+  assert.equal(h.sends.length, 4)
+})
+
+test('发出前复核人工输入，发送超时后重启保留通知记录', async () => {
+  const h = host()
+  h.add('exited', 'exited', 'abnormal exit')
+  h.waitAtSend()
+  const waiting = await sweepStalls({ ...h.options, mode: 'active' })
+  assert.deepEqual(waiting.waiting, ['exited'])
+  assert.equal(waiting.stalled.length, 0)
+  assert.equal(h.sends.length, 0)
+  h.failSend()
+  const timedOut = await sweepStalls({ ...h.options, mode: 'active' })
+  assert.equal(timedOut.stalled[0].notification?.state, 'failed')
+  await sweepStalls({ ...h.options, mode: 'active' })
+  assert.equal(h.sends.length, 1)
+})
+
+test('无时间戳的终端输出仅在内容持续未变超过 20 分钟时判为停一轮', async () => {
+  const h = host()
+  h.add('terminal', 'live', '')
+  h.reads.set('terminal', { terminal: { lines: ['下一步编辑'] } })
+  const check = () => sweepStalls({ ...h.options, mode: 'dry-run' })
+  assert.deepEqual((await check()).stalled, [])
+  h.advance(20 * 60_000)
+  assert.deepEqual((await check()).stalled, [])
+  h.advance(1)
+  assert.equal((await check()).stalled[0].kind, 'idle')
+  h.reads.set('terminal', { terminal: { lines: ['恢复进度了'] } })
+  assert.deepEqual((await check()).stalled, [])
+})

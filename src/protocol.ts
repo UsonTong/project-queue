@@ -22,7 +22,7 @@ export type QueueLocalState = {
 }
 
 export type Reply = { label: string; detail: string; recommended: boolean }
-export type ItemSummary = { number: number; title: string; at: number; source?: DataSource; status?: string }
+export type ItemSummary = { number: number; title: string; at: number; source?: DataSource; status?: string; dispatchIds?: string[] }
 
 export type QueueCard = ItemSummary & {
   eventId: string
@@ -75,6 +75,32 @@ export type ModelConfig = {
 }
 export type BotLayerInfo = { name: string; exists: boolean; agent: string }
 export type WatchdogStats = { running: boolean; triggeredCount: number }
+export type StallMode = 'dry-run' | 'active' | 'off'
+export type StallKind = 'quota' | 'interruption' | 'idle' | 'exited'
+export type StallAction = 'continue' | 'handoff'
+export type StallReceipt = { at: number; state: 'reserved' | 'sent' | 'failed'; to: string }
+export type StalledDispatch = {
+  dispatchId: string
+  runId: string
+  project: string
+  title: string
+  kind: StallKind
+  lastLine: string
+  recovery: string
+  kernel: boolean
+  action: StallAction | null
+  recipient: string
+  resumes: StallReceipt[]
+  notification: StallReceipt | null
+}
+export type StallReport = {
+  mode: StallMode
+  checkedAt: number
+  runs: number
+  waiting: string[]
+  stalled: StalledDispatch[]
+  errors: number
+}
 
 /** One reasoning level a model offers, ordered and worded the way Orca's picker shows it. */
 export type CatalogEffort = { value: string; label: string; name: string }
@@ -104,6 +130,7 @@ export type Snapshot = {
   botLayers: BotLayerInfo[]
   modelConfig: ModelConfig
   watchdogStats: WatchdogStats
+  stallReport?: StallReport
   activeQueue: QueueCard[]
   projects: Project[]
   warnings: string[]
@@ -168,6 +195,7 @@ declare module 'orca' {
   interface PluginRequests {
     'queue.getState': { input: ViewRequest | undefined; output: QueueView }
     'queue.refresh': { output: QueueUpdate }
+    'queue.stallReport': { output: StallReport }
     'queue.defer': Change<ItemReference>
     'queue.respond': Change<Respond>
     'queue.grillItem': Change<GrillItem>

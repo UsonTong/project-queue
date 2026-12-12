@@ -21,6 +21,37 @@ type TestWorkerOptions = NonNullable<WorkerArgs[5]> & {
   writeArchived?: WorkerArgs[4]
 }
 
+test('停工巡检在后台运行，巡检未返回时仍可读取和刷新面板', async () => {
+  let started!: () => void, release!: (value: Row) => void
+  const running = new Promise<void>(resolve => { started = resolve })
+  const blocked = new Promise<Row>(resolve => { release = resolve })
+  let cliActive = 0, cliPeak = 0
+  const w = await mountWorker(createTestWorker(async args => {
+    cliPeak = Math.max(cliPeak, ++cliActive)
+    try {
+      if (args[1] === 'run-list') {
+        started()
+        return await blocked
+      }
+      if (args[1] === 'worker-list') return { workers: [] }
+      return { repos: [], worktrees: [], items: [], chats: [] }
+    } finally { cliActive-- }
+  }), { host: mockHost({ settings: { dataSourceMode: 'bots', stallWatchMode: 'dry-run' } }) })
+  try {
+    await running
+    assert.equal((await w.request('queue.getState', { tab: 'projects' })).stallReport?.checkedAt, 0)
+    await w.request('queue.refresh')
+    release({ runs: [{ id: 'run_1' }] })
+    const report = await w.request('queue.stallReport')
+    assert.equal(report.mode, 'dry-run')
+    assert.equal(report.runs, 1)
+    assert.ok(cliPeak <= 2)
+  } finally {
+    release({ runs: [] })
+    await w.deactivate()
+  }
+})
+
 const dualBotMeta: NonNullable<TestWorkerOptions['botMetaLoader']> = name => ({
   name, exists: name === '项目' || name === '项目经理', agent: name === '项目' ? 'antigravity' : 'claude'
 })

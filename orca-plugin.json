@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "project-queue",
   "name": "项目待处理队列",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "集中查看各项目等你回复的事、盘一盘需求、防失联复盘，并给项目负责人发决定和新任务。",
   "engines": {
     "orca": ">=1.4.291"
@@ -105,6 +105,15 @@
         "maximum": 120,
         "title": "自动刷新间隔（秒）",
         "description": "后台静默同步间隔，不消耗 AI 额度。"
+      },
+      {
+        "key": "stallWatchMode",
+        "type": "string",
+        "default": "dry-run",
+        "enum": ["dry-run", "active", "off"],
+        "enumLabels": ["仅识别", "自动处理", "关闭"],
+        "title": "停工巡检",
+        "description": "每 5 分钟巡检。仅识别模式展示结果；自动处理模式可续做或通知协调者。"
       },
       {
         "key": "staleDays",

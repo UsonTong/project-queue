@@ -1046,6 +1046,11 @@ html.light {
 
 .model-actions { display: flex; align-items: center; gap: 8px; padding-top: 8px; flex-wrap: wrap }
 .model-footer { padding-top: 12px; border-top: 1px solid var(--line-soft); font-size: 12px; color: var(--muted) }
+.stall-status { padding: 7px 14px; border-bottom: 1px solid var(--line-soft); font-size: 11px; color: var(--muted) }
+.stall-list { margin-bottom: 12px }
+.stall-item { display: grid; gap: 3px; padding: 8px 12px; border-bottom: 1px solid var(--line-soft) }
+.stall-item:last-child { border-bottom: 0 }
+.stall-item .meta-txt { white-space: normal }
 
 @media (max-width: 560px) {
   .shell { padding: 14px 16px 28px }
@@ -1311,7 +1316,12 @@ function renderProjectRow(p, isArchived) {
 
     const runningBlock = (p.runningItems.length || p.activeWorkers.length)
       ? `<div class="kv-row"><div class="kv-k">进行中</div><div class="kv-v"><div class="flat-list">
-          ${p.runningItems.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span><span class="meta-txt">${esc(relTime(i.at))}</span></div>`).join('')}
+          ${p.runningItems.map(i => {
+            const stalled = ui.view?.stallReport?.stalled.filter(d => i.dispatchIds?.includes(d.dispatchId)) || [];
+            return `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span>${stalled.length
+              ? `<span class="meta-txt coral" title="${esc(stalled.map(stallLabel).join(' / '))}">已停工 ${stalled.length} 项</span>`
+              : `<span class="meta-txt">${esc(relTime(i.at))}</span>`}</div>`;
+          }).join('')}
           ${p.activeWorkers.map(w => `<div class="flat-item"><span class="flat-main"><span class="mono-id">${esc(w.agent === 'antigravity' ? 'AGY' : w.agent === 'codex' ? 'Codex' : w.agent)}</span><span>${esc(w.title)}</span></span></div>`).join('')}
         </div></div></div>` : '';
 
@@ -1377,6 +1387,29 @@ function renderProjectRow(p, isArchived) {
   </div>`;
 }
 
+function stallLabel(d) {
+  const reasons = { quota: '额度用完', interruption: '被中断', idle: '自己停一轮', exited: '异常退出' };
+  const parts = ['已停工', reasons[d.kind]];
+  if (d.kernel) parts.push('内核接管');
+  else if (d.notification) parts.push(d.notification.state === 'sent'
+    ? (d.notification.to === 'bot:项目经理' ? '已通知项目经理' : '已通知协调者') : '通知未确认');
+  else if (d.resumes.length) {
+    const delivered = d.resumes.filter(r => r.state === 'sent').length;
+    parts.push(delivered ? `已自动续做 ${delivered}/2` : '续做未确认');
+  }
+  return parts.filter(Boolean).join(' · ');
+}
+
+function renderStalls(report) {
+  if (!report?.stalled.length) return '';
+  return `<section class="sec-wrap stall-list"><div class="sec-title"><span>停工任务</span><span class="sec-count">${report.stalled.length}</span></div>
+    <div class="row-list">${report.stalled.map(d => `<div class="stall-item" title="${esc(d.dispatchId)}">
+      <span>${esc(d.title)}</span>
+      <span class="meta-txt">${esc(d.project)}</span>
+      <span class="meta-txt coral">${esc(stallLabel(d))}</span>
+    </div>`).join('')}</div></section>`;
+}
+
 function renderProjectsView(s) {
   const c = s.projectCounts || { total: 0, needsYou: 0, running: 0, planned: 0, stale: 0, idle: 0, archived: 0 };
   const filters = [
@@ -1430,7 +1463,7 @@ function renderProjectsView(s) {
         ${ui.showArchived ? `<div class="row-list">${archived.map(p => renderProjectRow(p, true)).join('')}</div>` : ''}
       </section>` : '';
 
-  return `${filterDrawer}${listSections}${pager}${archSection}`;
+  return `${renderStalls(s.stallReport)}${filterDrawer}${listSections}${pager}${archSection}`;
 }
 
 function renderQueueView(s) {
@@ -1979,6 +2012,9 @@ function render() {
 
   let body = `<div class="empty-block">正在加载…</div>`;
   if (s) body = ui.tab === 'queue' ? renderQueueView(s) : ui.tab === 'models' ? renderModelsView(s) : renderProjectsView(s);
+  const patrol = s?.stallReport;
+  const patrolStatus = patrol && (patrol.mode === 'off' ? '已关闭' :
+    `${patrol.checkedAt ? '运行中' : '正在巡检'}${patrol.mode === 'dry-run' ? '（仅识别）' : ''}${patrol.errors ? ' · 部分检查未完成' : ''}`);
 
   root.innerHTML = `
     <header class="topbar">
@@ -1990,6 +2026,7 @@ function render() {
         <button type="button" class="btn icon-btn" data-act="refresh" title="刷新 (R)" aria-label="刷新" ${ui.busy ? 'disabled' : ''}>${REFRESH}</button>
       </div>
     </header>
+    ${patrolStatus ? `<div class="stall-status">停工巡检：${patrolStatus}</div>` : ''}
     ${banners ? `<div class="banners">${banners}</div>` : ''}
     <div id="active-view">${body}</div>`;
 

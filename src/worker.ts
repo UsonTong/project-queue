@@ -16,11 +16,12 @@ import {
   homeChatFor, itemKey, localState, object, parseModelConfig, parseProjectConfig, rows, short, str
 } from './queue-core.ts'
 import type { ProjectConfig, ProjectGroup, Row, Sources } from './queue-core'
-import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SetArchived, SetStage, TabId } from './protocol'
+import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
 import { botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues, parseCachedCatalog } from './model-catalog.ts'
 import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
 import type { KernelLedger } from './kernel-client'
+import { emptyStallReport, STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
 
 type Execute = (args: string[]) => Promise<Row>
 type ConfigLoader = (botName: string) => ProjectConfig
@@ -39,6 +40,9 @@ type WorkerConfig = {
 }
 const CATALOG_CACHE_KEY = 'modelCatalogCache'
 const CATALOG_TTL_MS = 5 * 60 * 1000
+const STALL_JOURNAL_KEY = 'stallWatchJournal'
+const KERNEL_REPOS_KEY = 'stallWatchKernelRepos'
+const stallMode = (value: unknown): StallMode => value === 'active' || value === 'dry-run' ? value : 'off'
 
 function commandError(raw: unknown, fallback: string) {
   const detail = object(object(raw).error)
@@ -225,15 +229,15 @@ export async function loadBotLaunch(botName: string, botsRoot = join(homedir(), 
   } finally { db.close() }
 }
 
-function limitCli(executeCommand: Execute): Execute {
+function limitCli(executeCommand: Execute): (args: string[], lowPriority?: boolean) => Promise<Row> {
   let active = 0
-  const waiting: (() => void)[] = []
-  return async args => {
+  const waiting: (() => void)[] = [], background: (() => void)[] = []
+  return async (args, lowPriority = false) => {
     if (active < 2) active++
-    else await new Promise<void>(resolve => { waiting.push(resolve) })
+    else await new Promise<void>(resolve => { (lowPriority ? background : waiting).push(resolve) })
     try { return await executeCommand(args) }
     finally {
-      const next = waiting.shift()
+      const next = waiting.shift() ?? background.shift()
       if (next) next()
       else active--
     }
@@ -321,6 +325,7 @@ export function createWorker(
   const run = limitCli(executeCommand)
   const subscriptions: Disposable[] = []
   let poll: ReturnType<typeof setInterval> | undefined, configPoll: ReturnType<typeof setInterval> | undefined
+  let stallPoll: ReturnType<typeof setInterval> | undefined
   let debounce: ReturnType<typeof setTimeout> | undefined
   let stopped = false, chain: Promise<unknown> = Promise.resolve()
   function serialize<T>(fn: () => Promise<T>) {
@@ -333,6 +338,7 @@ export function createWorker(
     clearTimeout(debounce)
     clearInterval(poll)
     clearInterval(configPoll)
+    clearInterval(stallPoll)
     for (const subscription of subscriptions.splice(0)) subscription.dispose()
   }
   async function activate(orca: OrcaWorkerApi) {
@@ -355,6 +361,10 @@ export function createWorker(
     let bot = str(prefs.botName) || '项目', staleDays = Math.min(30, Math.max(1, Number(prefs.staleDays) || 2))
     let managerBot = str(prefs.managerBotName) || '项目经理'
     let mode = simulated ? 'bots' : sourceMode(prefs.dataSourceMode)
+    let watchMode = simulated ? 'off' : stallMode(prefs.stallWatchMode)
+    let stallReport = emptyStallReport(watchMode), stallScan: Promise<void> | undefined
+    const cachedKernelRepos = await orca.storage.get(KERNEL_REPOS_KEY)
+    let kernelRepos = Array.isArray(cachedKernelRepos) ? cachedKernelRepos.map(str).filter(Boolean) : []
     let kernelConfigPath = str(prefs.kernelConfigPath) || DEFAULT_KERNEL_CONFIG
     let kernelStatus: KernelStatus | undefined, kernelClient: KernelClient | undefined, ledger: KernelLedger | undefined
     let truncated = false
@@ -406,6 +416,7 @@ export function createWorker(
       next.initialTab = initialTab
       next.warnings = modelWarning ? [...warnings, modelWarning] : [...warnings]
       next.modelCatalog = catalog
+      next.stallReport = stallReport
       next.modelIssues = findModelIssues(modelConfig, catalog)
       next.layerEngines = botLayers.map((layer, i): LayerEngine => {
         const read = launches[i]
@@ -526,6 +537,14 @@ export function createWorker(
         kernelStatus = { mode, connected: true, url: client.url, activeTasks, pendingDecisions }
         ledger = result.ledger
         truncated = result.truncated
+        if (watchMode !== 'off') {
+          const repoPaths = [...new Set(ledger.projects.map(project => project.repoPath).filter(Boolean))].sort()
+          if (JSON.stringify(repoPaths) !== JSON.stringify(kernelRepos)) {
+            kernelRepos = repoPaths
+            try { await orca.storage.set(KERNEL_REPOS_KEY, repoPaths) }
+            catch { orca.log('停工巡检未能保存内核仓库索引') }
+          }
+        }
       } catch (error) {
         kernelClient = undefined
         kernelStatus = { mode, connected: false, url: client?.url ?? '', activeTasks: 0, pendingDecisions: 0, error: errorText(error) }
@@ -595,6 +614,43 @@ export function createWorker(
     function refresh() {
       if (!refreshing) refreshing = serialize(refreshState).finally(() => { refreshing = undefined })
       return refreshing
+    }
+
+    const pathKey = (path: string) => path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
+    function isKernelWorkspace(workspace: string) {
+      if (!workspace) return false
+      const [repoId, location = repoId] = workspace.split('::')
+      const path = pathKey(location)
+      const repo = source.repos.find(repo => repo.id === repoId)
+      const known = [...kernelRepos, ...(ledger?.projects.map(project => project.repoPath) ?? [])]
+      return known.some(root => {
+        const key = pathKey(root), name = key.split('/').at(-1)
+        return key && (path === key || path.startsWith(key + '/') || pathKey(str(repo?.path)) === key ||
+          Boolean(name && path.includes('/workspaces/' + name + '/')))
+      })
+    }
+
+    function scanStalls() {
+      if (stopped || watchMode === 'off' || stallScan) return
+      const sampledMode = watchMode
+      const projectName = (id: string, workspace: string) => {
+        const project = snapshot.projects.find(p => p.runningItems.some(item => item.dispatchIds?.includes(id)))
+        const repo = source.repos.find(repo => str(repo.id) === workspace.split('::')[0])
+        return project?.name || str(repo?.name) || workspace.replaceAll('\\', '/').match(/\/workspaces\/([^/]+)\//)?.[1] || ''
+      }
+      stallScan = sweepStalls({
+        run: args => run(args, true), clock, mode: sampledMode, active: () => !stopped && watchMode === 'active',
+        kernelWorkspace: isKernelWorkspace, projectName, fallback: managerBot,
+        storage: { read: () => orca.storage.get(STALL_JOURNAL_KEY), write: record => orca.storage.set(STALL_JOURNAL_KEY, record) }
+      }).then(report => {
+        if (watchMode === sampledMode) stallReport = report
+      }).catch(error => {
+        if (watchMode === sampledMode) stallReport = { ...stallReport, checkedAt: clock(), errors: stallReport.errors + 1 }
+        if (!stopped) orca.log('停工巡检失败：' + errorText(error))
+      }).then(() => {
+        if (!stopped) return serialize(() => publish()).then(() => {})
+      }).finally(() => { stallScan = undefined; if (watchMode !== sampledMode) scanStalls() })
+      void stallScan.catch(error => { if (!stopped) orca.log(errorText(error)) })
     }
 
     const background = () => { void refresh().catch(e => { if (!stopped) orca.log(String(e)) }) }
@@ -847,6 +903,7 @@ export function createWorker(
     subscriptions.push(
       handlePanel('queue.getState', input => currentView(snapshot, input)),
       handlePanel('queue.refresh', async () => counts(await refresh())),
+      handlePanel('queue.stallReport', async () => { await stallScan; return stallReport }),
       handlePanel('queue.defer', ({ itemNumber, botName, decisionId }) => serialize(async () => {
         const card = cardFor(itemNumber, botName, decisionId)
         if (card.taskId !== undefined) {
@@ -908,6 +965,15 @@ export function createWorker(
         debounce = setTimeout(background, 1500)
       }),
       orca.settings.onDidChange(({ key }) => {
+        if (key === 'stallWatchMode' && !simulated) {
+          void orca.settings.get(key).then(value => {
+            watchMode = stallMode(value)
+            stallReport = { ...stallReport, mode: watchMode, stalled: watchMode === 'off' ? [] : stallReport.stalled }
+            scanStalls()
+            return serialize(() => publish())
+          }).catch(error => { if (!stopped) orca.log(String(error)) })
+          return
+        }
         void serialize(async () => {
           if (!simulated && (key === 'dataSourceMode' || key === 'kernelConfigPath')) {
             const previous = mode
@@ -952,6 +1018,10 @@ export function createWorker(
       })
     )
     schedule(prefs.refreshSeconds)
+    if (!simulated) {
+      stallPoll = setInterval(scanStalls, STALL_INTERVAL)
+      scanStalls()
+    }
   }
   return { default: activate, deactivate }
 }

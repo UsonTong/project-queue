@@ -1,4 +1,4 @@
-import type { BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueLocalState, Reply, QueueView, ViewRequest, Snapshot } from './protocol'
+import type { BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueLocalState, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
 import type { KernelDecision, KernelLedger } from './kernel-client'
 
 export type Row = Record<string, unknown>
@@ -415,7 +415,10 @@ export function aggregate(
     const title = str(item.title) || '项目待办 ' + number
     const info: ItemSummary = { number, title, at: activity(item) }
     p.lastActiveAt = Math.max(p.lastActiveAt, info.at)
-    if (item.status === 'in_progress') p.runningItems.push(info)
+    if (item.status === 'in_progress') {
+      const dispatchIds = rows(item.links).filter(link => link.kind === 'dispatch').map(link => str(link.latest) || str(link.ref)).filter(Boolean)
+      p.runningItems.push(dispatchIds.length ? { ...info, dispatchIds } : info)
+    }
     if (item.status === 'planned') p.plannedItems.push({ ...info, at: time(item.createdAt) || info.at })
     if (item.status === 'waiting') waiting.add(p)
     if (['done', 'canceled', 'cancelled'].includes(str(item.status))) p.recentClosed.push({ ...info, at: time(item.closedAt) || info.at })
