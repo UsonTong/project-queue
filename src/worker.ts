@@ -21,6 +21,8 @@ import { botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrca
 import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
 import type { KernelLedger } from './kernel-client'
+import type { ForwardStats } from './protocol'
+import { forwardKernelEvents } from './kernel-forward.ts'
 import { emptyStallReport, STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
 
 type Execute = (args: string[]) => Promise<Row>
@@ -194,7 +196,9 @@ const executeWithin = (timeout: number): Execute => args => new Promise((resolve
   execFile(resolveOrcaCli(), args, { cwd: tmpdir(), env: childEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout, maxBuffer: 12 * 1024 * 1024 },
     (failure: Error | null, stdout: string) => {
       let raw
-      try { raw = JSON.parse(stdout) } catch { return reject(failure || new Error('Orca 没有返回有效数据')) }
+      try { raw = JSON.parse(stdout) } catch {
+        return reject(Object.assign(failure || new Error('Orca 没有返回有效数据'), { uncertain: true }))
+      }
       if (failure || raw.ok !== true) return reject(commandError(raw, failure?.message || 'Orca 未能完成请求'))
       resolve(object(raw.result))
     })
@@ -367,6 +371,7 @@ export function createWorker(
     let kernelRepos = Array.isArray(cachedKernelRepos) ? cachedKernelRepos.map(str).filter(Boolean) : []
     let kernelConfigPath = str(prefs.kernelConfigPath) || DEFAULT_KERNEL_CONFIG
     let kernelStatus: KernelStatus | undefined, kernelClient: KernelClient | undefined, ledger: KernelLedger | undefined
+    let forwardStats: ForwardStats | undefined, forwarding: Promise<void> | undefined
     let truncated = false
     const cardNumbers = new Map<string, number>()
     function kernelNumber(id: string) {
@@ -425,6 +430,10 @@ export function createWorker(
       })
       if (kernelStatus) {
         next.kernelStatus = { ...kernelStatus }
+        if (forwardStats) {
+          next.forwardStats = { ...forwardStats, running: kernelStatus.connected && forwardStats.running }
+          next.warnings.push(...forwardStats.warnings)
+        }
         if (mode === 'kernel' && !kernelStatus.connected && kernelStatus.error) next.warnings.push(kernelStatus.error)
         if (truncated) next.warnings.push('内核的决策列表已达返回上限，处理当前卡片后会继续同步。')
       }
@@ -527,6 +536,26 @@ export function createWorker(
       await checkDone()
     }
 
+    function scanEvents(client: KernelClient, now: string) {
+      if (stopped || forwarding) return
+      const manager = managerBot, path = kernelConfigPath
+      const active = () => !stopped && mode !== 'bots' && manager === managerBot && path === kernelConfigPath
+      const key = 'kernelEventJournal:' + client.url
+      forwarding = forwardKernelEvents({
+        client, manager, active, clock, now, run: args => run(args, true),
+        storage: { read: () => orca.storage.get(key), write: record => orca.storage.set(key, record) }
+      }).catch(() => ({
+        running: false, sent: forwardStats?.sent ?? 0,
+        warnings: ['内核事件转发暂时中断，请检查内核连接、项目经理对话与本地回执。下次同步会重试。']
+      })).then(async stats => {
+        if (!active()) return
+        if (JSON.stringify(stats) === JSON.stringify(forwardStats)) return
+        forwardStats = stats
+        await serialize(() => publish())
+      }).finally(() => { forwarding = undefined })
+      void forwarding.catch(error => { if (!stopped) orca.log(errorText(error)) })
+    }
+
     async function loadKernelData() {
       let client: KernelClient | undefined
       try {
@@ -537,6 +566,7 @@ export function createWorker(
         kernelStatus = { mode, connected: true, url: client.url, activeTasks, pendingDecisions }
         ledger = result.ledger
         truncated = result.truncated
+        scanEvents(client, result.health.now)
         if (watchMode !== 'off') {
           const repoPaths = [...new Set(ledger.projects.map(project => project.repoPath).filter(Boolean))].sort()
           if (JSON.stringify(repoPaths) !== JSON.stringify(kernelRepos)) {
@@ -980,10 +1010,12 @@ export function createWorker(
             if (key === 'dataSourceMode') mode = sourceMode(await orca.settings.get(key))
             else {
               kernelConfigPath = str(await orca.settings.get(key)) || DEFAULT_KERNEL_CONFIG
+              forwardStats = undefined
               if (mode === 'bots') return
             }
             if (mode === 'bots') {
               kernelStatus = undefined
+              forwardStats = undefined
               kernelClient = undefined
               ledger = undefined
               truncated = false

@@ -11,7 +11,7 @@ import { aggregate, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, 
 import type { Row } from './queue-core'
 import { createWorker, loadBotMeta, loadModelConfig, loadProjectConfig, loadProjectGroups, resolveOrcaCli, saveModelConfig, saveProjectArchived, saveProjectStage } from './worker'
 import { fixture, scenarios } from './test-fixture'
-import { KernelClient } from './kernel-client'
+import { KernelClient, type KernelEvent } from './kernel-client'
 
 type WorkerArgs = Parameters<typeof createWorker>
 type TestWorkerOptions = NonNullable<WorkerArgs[5]> & {
@@ -73,7 +73,7 @@ function fakeKernel() {
   const url = 'http://127.0.0.1:7420'
   writeFileSync(kernelConfigPath, JSON.stringify({ url, token }), 'utf8')
   const project = (id: string, name: string, repoPath: string, status = 'active') =>
-    ({ id, name, repoPath, status, createdAt: 10, updatedAt: 20 })
+    ({ id, name, repoPath, status, createdAt: 10, updatedAt: 20, autopilotEnabled: false })
   const task = (id: string, status: string, priority = 0, queueOrder = 1) =>
     ({ id, projectId: 'k-alpha', title: id, status, priority, queueOrder, createdAt: 10, updatedAt: 20 })
   const decision = (id: string, taskId: string | null, createdAt: number) => ({
@@ -89,6 +89,7 @@ function fakeKernel() {
   const decisions = [decision('先确认/方案', '普通排队', 100), decision('再确认', '正在施工', 200), decision('独立问题', null, 300)]
   const seen: { route: string; body: Record<string, unknown>; authenticated: boolean; format: string | null; redirect?: string }[] = []
   const settings = { kernelConfigPath }
+  const events: KernelEvent[] = [], cursors: number[] = []
   const controls = { offline: false, unauthorized: false, invalidResponse: false, conflict: false }
   const fetcher: typeof fetch = async (input, init) => {
     const address = new URL(String(input))
@@ -107,6 +108,11 @@ function fakeKernel() {
       case 'GET /health': return Response.json(status)
       case 'GET /api/projects': return Response.json(projects)
       case 'GET /api/tasks': return Response.json({ tasks })
+      case 'GET /api/events': {
+        const after = Number(address.searchParams.get('afterSeq'))
+        cursors.push(after)
+        return Response.json(events.filter(event => event.seq > after).slice(0, Number(address.searchParams.get('limit'))))
+      }
       case 'GET /api/decisions': return Response.json(decisions.filter(card => card.status === 'open'))
       case 'POST /api/tasks': {
         const row = { ...task('new-' + tasks.length, 'queued', Number(body.priority ?? 0), tasks.length + 1),
@@ -133,8 +139,50 @@ function fakeKernel() {
     return Response.json({ error: token }, { status: 404 })
   }
   const cleanup = () => rmSync(root, { recursive: true, force: true })
-  return { seen, token, url, kernelConfigPath, settings, controls, fetcher, projects, tasks, decisions, project, decision, cleanup }
+  return { seen, token, url, kernelConfigPath, settings, controls, fetcher, projects, tasks, decisions, project, decision, events, cursors, cleanup }
 }
+
+test('内核转发随后台刷新启动，重启接续游标，不重发历史完工或已投递事件', async () => {
+  const kernel = fakeKernel()
+  kernel.projects[0].autopilotEnabled = true
+  const done = (seq: number): KernelEvent => ({
+    seq, eventId: 'done-' + seq, ts: 1, eventType: 'task.completed', entityId: '正在施工', taskId: '正在施工',
+    payload: { delivery: { branch: 'kernel/修复', commit: 'c0ffee' }, verdict: 'verified' }
+  })
+  kernel.events.push(done(1))
+  const sends: string[][] = []
+  const host = mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } })
+  const start = () => mountWorker(createTestWorker(async args => {
+    if (args[1] === 'chats') return { chats: [{ id: 'owner', title: '项目: k-alpha 项目负责人' }] }
+    if (args[1] === 'send') sends.push(args)
+    return {}
+  }, { kernelFetch: kernel.fetcher }), { host })
+  let worker = await start()
+  const settled = async (sent: number) => {
+    for (let i = 0; i < 50; i++) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      const stats = (await worker.request('queue.getState')).forwardStats
+      if (stats?.running && stats.sent === sent) return
+    }
+    throw new Error('转发状态未更新')
+  }
+  try {
+    await settled(0)
+    kernel.events.push(done(2))
+    await worker.request('queue.refresh')
+    await settled(1)
+    await worker.deactivate()
+    kernel.events.push(done(3))
+    worker = await start()
+    await settled(2)
+    assert.deepEqual(kernel.cursors, [0, 1, 2])
+    assert.equal(sends.length, 2)
+    assert.deepEqual(sends[0].slice(0, 8), ['orchestration', 'send', '--to', 'bot:项目经理', '--chat', 'owner', '--type', 'handoff'])
+    assert.match(sends[0].join(' '), /done-2/)
+    assert.match(sends[1].join(' '), /done-3/)
+    assert.ok(kernel.seen.filter(call => call.route === 'GET /api/events').every(call => call.authenticated))
+  } finally { await worker.deactivate(); kernel.cleanup() }
+})
 
 test('内核项目没有匹配的 Bot 时，三个标签的视图和面板响应都符合严格 JSON', async () => {
   const kernel = fakeKernel()

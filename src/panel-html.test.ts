@@ -262,12 +262,14 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
       projectOverrides: {}
     },
     watchdogStats: { running: true, triggeredCount: 1 },
+    forwardStats: { running: true, sent: 7, warnings: [] },
     projects: []
   }
   panel.ui.selectedTab = 'models'
   await panel.loadView()
   assert.match(root.innerHTML, /topbar-back[^>]*data-act="toggle-models"[\s\S]*?←[\s\S]*?模型设置/)
   assert.match(root.innerHTML, /icon-btn on" data-act="toggle-models"/)
+  assert.match(root.innerHTML, /内核事件转发：运行中（已转发 7 条）/)
   assert.doesNotMatch(root.innerHTML, /data-act="toggle-filter"/)
   assert.match(root.innerHTML, /data-act="open-chat" data-chat="chat-front" data-bot="项目"[^>]*>打开去切换 ↗/)
   assert.match(root.innerHTML, /data-act="open-chat" data-chat="chat-mgr" data-bot="项目经理"[^>]*>打开去切换 ↗/)

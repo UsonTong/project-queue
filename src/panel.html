@@ -1942,7 +1942,9 @@ function renderModelsView(s) {
       ${overrideRows ? `<div class="row-list">${overrideRows}</div>` : ''}
       <div class="model-override-bar"><div class="model-controls">${projectPicker}${rolePicker}${omPill('override', '项目覆写', overrideSpec(cfg))}${addButton}</div></div>
     </section>
-    <footer class="model-footer repo-txt">防漏回传兜底：${s.watchdogStats.running ? '运行中' : '暂未运行'}（目标前台：${esc(s.botName)} · 已兜底 ${s.watchdogStats.triggeredCount} 次）</footer>
+    <footer class="model-footer repo-txt">防漏回传兜底：${s.watchdogStats.running ? '运行中' : '暂未运行'}（目标前台：${esc(s.botName)} · 已兜底 ${s.watchdogStats.triggeredCount} 次）
+      <div>内核事件转发：${s.forwardStats?.running ? '运行中' : '暂未运行'}（已转发 ${s.forwardStats?.sent ?? 0} 条）</div>
+    </footer>
     ${renderOmPopover(cfg)}
   </div>`;
 }

@@ -200,15 +200,19 @@ const kernelKinds: Record<CardKind, string> = {
   decide: '等你决策', review: '等你验收', grill: 'Grill me 盘点中', grill_confirm: '盘清确认'
 }
 
-function kernelQuestion(decision: KernelDecision) {
-  const options: unknown[] = Array.isArray(decision.options) ? decision.options : []
-  const replies: Reply[] = options.flatMap(option => {
+export function kernelReplies(options: unknown, recommendedOption: string | null): Reply[] {
+  if (!Array.isArray(options)) return []
+  return options.flatMap(option => {
     const row = object(option)
     const label = typeof option === 'string' ? option : str(row.label) || str(row.text) || str(row.value)
     return label ? [{ label, detail: str(row.detail) || str(row.description),
-      recommended: row.recommended === true || (decision.recommendedOption != null &&
-        [label, row.id, row.value].includes(decision.recommendedOption)) }] : []
+      recommended: row.recommended === true || (recommendedOption != null &&
+        [label, row.id, row.value].includes(recommendedOption)) }] : []
   })
+}
+
+function kernelQuestion(decision: KernelDecision) {
+  const replies = kernelReplies(decision.options, decision.recommendedOption)
   const kind = Object.hasOwn(kernelKinds, decision.kind) ? decision.kind as CardKind : 'decide'
   return { kind, kindLabel: kernelKinds[kind], replies, question: decision.question, summary: decision.contextMd }
 }

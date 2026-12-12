@@ -10,10 +10,15 @@ export const DEFAULT_KERNEL_CONFIG = '~/.config/agent-kernel/client.json'
 export type KernelHealth = { status: string; now: string; activeTasks: number; pendingDecisions: number }
 export type KernelProject = {
   id: string; name: string; repoPath: string; status: string; createdAt: number; updatedAt: number
+  autopilotEnabled?: boolean
+}
+export type KernelEvent = {
+  seq: number; eventId: string; ts: number; entityId: string; taskId: string | null
+  eventType: string; payload: unknown; fencingToken?: number | null
 }
 export type KernelTask = {
   id: string; projectId: string; title: string; status: string; priority: number; queueOrder: number
-  createdAt: number; updatedAt: number
+  createdAt: number; updatedAt: number; verdict?: string | null
 }
 export type KernelDecision = {
   id: string; projectId: string; taskId: string | null; kind: string; title: string; contextMd: string
@@ -112,6 +117,18 @@ export class KernelClient {
 
   async listTasks() {
     return list(await this.request('/api/tasks'), 'tasks', parseTask)
+  }
+
+  async pollEvents(afterSeq: number, limit = 1000) {
+    const query = new URLSearchParams({ afterSeq: String(afterSeq), limit: String(limit) })
+    let previous = afterSeq
+    return list(await this.request('/api/events?' + query), 'events', row => {
+      const event = record<KernelEvent>(row, ['eventId', 'eventType', 'entityId'], ['seq', 'ts'])
+      if (!Number.isSafeInteger(event.seq) || event.seq <= previous || !event.eventId)
+        throw new Error('内核事件游标异常')
+      previous = event.seq
+      return event
+    })
   }
 
   async listDecisions(projectId?: string) {
