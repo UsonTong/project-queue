@@ -131,6 +131,12 @@ function fakeKernel() {
       card.answerText = body.answer
       return Response.json(card)
     }
+    if (parts[4] === 'pause' || parts[4] === 'resume') {
+      const row = tasks.find(task => task.id === id)
+      if (!row) return Response.json({}, { status: 404 })
+      row.status = parts[4] === 'pause' ? 'paused' : 'queued'
+      return Response.json(row)
+    }
     if (parts[4] === 'defer') {
       const row = tasks.find(task => task.id === id)
       if (!row || controls.conflict) return Response.json({ error: token }, { status: 409 })
@@ -433,6 +439,59 @@ test('仅内核模式只有一次启动通道自检，账本读写走 HTTP，回
     await w.deactivate()
     kernel.cleanup()
   }
+})
+
+test('画布同步、决策与轻操作不等后台轮询，拒绝非法状态和重复提交', async () => {
+  const kernel = fakeKernel(), reading = gate(), blocked = gate()
+  let hold = false
+  const calls: string[][] = []
+  const worker = await mountWorker(createTestWorker(async args => {
+    calls.push(args)
+    return { chats: [{ id: 'home', home: true }] }
+  }, { kernelFetch: async (input, init) => {
+    if (hold && new URL(String(input)).pathname === '/api/tasks') {
+      hold = false
+      reading.release()
+      await blocked.ready
+    }
+    return kernel.fetcher(input, init)
+  } }), { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    hold = true
+    const refresh = worker.request('queue.refresh')
+    await promptly(reading.ready)
+    const state = await promptly(worker.request('canvas.getState'))
+    assert.equal(state.totals.decisions, 3)
+    assert.equal(state.projects[0].tasks.find(t => t.id === '普通排队')?.tone, 'decision')
+    assert.deepEqual(nonJsonPaths(state), [])
+    const taskId = '另一条排队'
+    const pause = { action: 'pause' as const, taskId }
+    const results = await promptly(Promise.allSettled([
+      worker.request('canvas.taskAction', pause), worker.request('canvas.taskAction', pause)
+    ]))
+    assert.deepEqual(results.map(r => r.status), ['fulfilled', 'rejected'])
+    const paused = await worker.request('canvas.refresh')
+    assert.equal(paused.projects[0].tasks.find(t => t.id === taskId)?.tone, 'paused')
+    await assert.rejects(worker.request('canvas.taskAction', { action: 'defer', taskId }), /任务状态/)
+    await worker.request('canvas.taskAction', { action: 'resume', taskId })
+    await worker.request('canvas.getState')
+    await worker.request('canvas.taskAction', { action: 'defer', taskId })
+    assert.deepEqual(kernel.seen.filter(c => c.route.startsWith('POST')).map(c => c.route),
+      ['pause', 'resume', 'defer'].map(action => 'POST /api/tasks/' + encodeURIComponent(taskId) + '/' + action))
+    await promptly(worker.request('canvas.openChat', { projectId: 'k-alpha' }))
+    await promptly(worker.request('canvas.openQueue'))
+    assert.ok(calls.some(args => args[2] === 'open' && args[3] === 'home' && args.includes('项目')))
+    assert.ok(calls.some(args => args[0] === 'plugin' && args.includes('project-queue')))
+    assert.ok(calls.every(args => !args.includes('项目经理')))
+    blocked.release()
+    await refresh
+    const good = await worker.request('canvas.refresh')
+    kernel.controls.offline = true
+    const stale = await worker.request('canvas.refresh')
+    assert.equal(stale.connected, false)
+    assert.equal(stale.syncedAt, good.syncedAt)
+    assert.deepEqual(stale.projects, good.projects)
+  } finally { blocked.release(); await worker.deactivate(); kernel.cleanup() }
 })
 
 function parallelBotCommands() {

@@ -1,14 +1,23 @@
 {
   "name": "project-queue",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "private": true,
   "scripts": {
     "test": "orca plugin test .",
     "check": "orca plugin check .",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit false --rewriteRelativeImportExtensions --outDir .orca/build"
+    "build": "tsc --noEmit false --rewriteRelativeImportExtensions --outDir .orca/build && node build-canvas.mjs"
   },
   "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "@dagrejs/dagre": "^3.1.5",
+    "@xyflow/react": "^12.12.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   }
 }

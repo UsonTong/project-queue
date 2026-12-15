@@ -1,0 +1,132 @@
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  --base: var(--background,var(--orca-background,#111315));
+  --ink: var(--foreground,var(--orca-foreground,#ededee));
+  --surface: var(--card,var(--orca-card,#1c1e21));
+  --soft: var(--muted,var(--orca-muted,#26292d));
+  --sub: var(--muted-foreground,var(--orca-muted-foreground,#a2a6ad));
+  --line: var(--border,var(--orca-border,#33363a));
+  --hover: var(--accent,var(--orca-accent,#303339));
+  --hover-ink: var(--accent-foreground,var(--orca-accent-foreground,#fff));
+  --round: var(--radius,var(--orca-radius,8px));
+  --mono: var(--font-mono,var(--orca-font-mono,Consolas,monospace));
+  --dots: color-mix(in srgb,var(--ink) 16%,transparent);
+  --blue: #64afff;
+  --green: #42c99b;
+  --violet: #b09afa;
+  --gold: #eeb561;
+  --red: #fa8188;
+  --map-running: var(--blue);
+  --map-done: var(--green);
+  --map-queued: var(--violet);
+  --map-decision: var(--gold);
+  --map-paused: var(--sub);
+  --map-failed: var(--red);
+  color: var(--ink);
+  background: var(--base);
+  font: 13px/1.45 var(--font-sans,var(--orca-font-sans,"Segoe UI","Microsoft YaHei",sans-serif));
+  -webkit-font-smoothing: antialiased;
+}
+html.light body, html[data-theme="light"] body {
+  --blue: #186fc4; --green: #098264; --violet: #7953bd; --gold: #ad6709; --red: #c03d45;
+}
+#canvas { display:flex; flex-direction:column; height:100dvh; overflow:hidden }
+main { flex:1; min-height:0; position:relative }
+button { color:inherit; background:transparent; border:0; font:inherit; cursor:pointer; border-radius:6px; padding:6px 9px; white-space:nowrap }
+button:hover, .switch button[aria-pressed=true] { color:var(--hover-ink); background:var(--hover) }
+button:disabled { opacity:.5; cursor:wait }
+button:focus-visible { outline:2px solid var(--blue) }
+h2,h3,h4,p { margin:0 }
+button, header, footer, .tools, .switch, .metrics, .metrics span, .sync, .groupName, .badge, .line, small, .actions { display:flex; align-items:center; gap:6px }
+header,footer { background:var(--surface); padding:12px 18px; font-size:12px; gap:14px }
+header { border-bottom:1px solid var(--line); justify-content:space-between; flex-wrap:wrap }
+footer { border-top:1px solid var(--line); padding:5px 12px; color:var(--sub) }
+footer button { color:var(--ink); font-weight:600 }
+footer span, .groupName strong, .detail, code { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.metrics { gap:18px; white-space:nowrap }
+.metrics b { font:600 17px var(--mono); margin-left:2px }
+.metrics button { padding:4px 0 }
+.sync { white-space:nowrap; color:var(--sub) }
+.switch { background:var(--base); border:1px solid var(--line); border-radius:var(--round); padding:2px; margin-right:6px; gap:2px; color:var(--sub) }
+.switch button { padding:5px 11px }
+.switch button[aria-pressed=true] { font-weight:600; box-shadow:0 1px 3px #0002 }
+time, small { font:12px var(--mono); color:var(--sub) }
+.running { --tone:var(--blue) }
+.done { --tone:var(--green) }
+.queued { --tone:var(--violet) }
+.paused { --tone:var(--sub) }
+.decision { --tone:var(--gold) }
+.failed { --tone:var(--red) }
+i { width:7px; height:7px; border-radius:50%; background:var(--tone); display:inline-block }
+.running i { animation:breathe 2.4s ease-in-out infinite }
+@keyframes breathe { 50% { box-shadow:0 0 0 4px color-mix(in srgb,var(--tone) 19%,transparent) } }
+.group,article { height:100%; border-radius:calc(var(--round) + 4px); border:1px solid var(--line) }
+.group { background:color-mix(in srgb,var(--surface) 68%,transparent); padding:14px 16px; pointer-events:none }
+.groupName { gap:8px; font-size:16px }
+.groupName svg { color:var(--sub); width:18px; height:18px; flex:none }
+code { font:11px var(--mono); background:color-mix(in srgb,var(--ink) 6%,transparent); color:var(--sub); padding:3px 6px; border-radius:4px }
+.groupName code { margin-left:auto; flex:none }
+.summary { color:var(--sub); margin-top:5px; font-size:12px }
+.summary b { color:var(--ink); font-family:var(--mono) }
+.summary span { color:var(--gold) }
+.emptyGroup { padding:18px 0; text-align:center; color:var(--sub) }
+article {
+  background:color-mix(in srgb,var(--surface) 96%,var(--ink));
+  box-shadow:0 3px 8px #0001; border-color:color-mix(in srgb,var(--ink) 13%,transparent);
+  padding:11px 15px; cursor:pointer; border-radius:var(--round);
+}
+article.running,article.decision,.selected article,article:hover { border-color:var(--tone); box-shadow:0 0 0 2px color-mix(in srgb,var(--tone) 14%,transparent) }
+.line { justify-content:space-between }
+.badge { border-radius:20px; font-size:12px; line-height:20px; font-weight:600; padding:0 9px; color:var(--tone); background:color-mix(in srgb,var(--tone) 12%,transparent) }
+.badge i { width:6px; height:6px }
+h3 { font-size:14px; line-height:20px; height:40px; font-weight:600; margin:6px 0 2px; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere }
+.detail { color:var(--sub); font-size:12px }
+.running .detail,.decision .detail { color:var(--tone) }
+.steps { display:flex; gap:5px; font-size:11px; color:var(--sub); margin:10px 0 7px; text-align:center }
+.steps span { flex:1; border-top:3px solid var(--line); padding-top:3px }
+.steps .reached { border-color:var(--tone) }
+.steps [aria-current] { color:var(--tone); font-weight:600 }
+.line code { max-width:70% }
+.react-flow .react-flow__handle { border:none; width:6px; height:6px; background:var(--tone); opacity:0 }
+.react-flow .react-flow__handle.connected { opacity:1 }
+.react-flow .react-flow__controls, .react-flow .react-flow__minimap { border:1px solid var(--line); border-radius:var(--round); overflow:hidden; box-shadow:0 4px 16px #0002 }
+.react-flow .react-flow__controls-button { background:var(--surface); border-color:var(--line); color:var(--ink); border-radius:0; width:32px; height:32px }
+.react-flow .react-flow__controls-button:hover { background:var(--hover) }
+.react-flow .react-flow__edge.animated path { animation-duration:1s }
+.blank,output { position:absolute; top:42%; left:50%; transform:translateX(-50%); color:var(--sub); pointer-events:none }
+output { top:14px; z-index:10; background:var(--surface); color:var(--ink); padding:10px 14px; border:1px solid var(--line); border-radius:var(--round); box-shadow:0 6px 24px #0003 }
+aside { position:absolute; right:0; top:0; bottom:0; width:min(390px,100%); overflow:auto; background:var(--surface); border-left:1px solid var(--line); box-shadow:-8px 0 40px #0002; padding:20px; animation:enter .18s ease-out; overflow-wrap:anywhere }
+@keyframes enter { from { transform:translateX(100%) } }
+h2 { font-size:17px; margin:14px 0 6px }
+aside p,dt { color:var(--sub) }
+aside .steps { margin:22px 0 16px; font-size:13px }
+.dynamic { color:var(--tone) }
+dl { font-size:12px; border-block:1px solid var(--line); padding:10px 0; margin:18px 0 }
+dl div { display:flex; padding:5px 0 }
+dt { flex:0 0 74px }
+dd { margin:0; font-family:var(--mono) }
+.actions { flex-wrap:wrap }
+.actions button { border:1px solid var(--line); background:var(--soft) }
+.actions button:hover { background:var(--hover) }
+h4 { margin:24px 0 10px }
+.event { display:flex; align-items:baseline; gap:12px; padding:7px 0 }
+@media(max-width:1100px) {
+  header { gap:6px; padding:8px 12px }
+  .tools { order:3; width:100%; flex-wrap:wrap }
+  .metrics { gap:12px }
+}
+@media(max-width:580px) {
+  header { font-size:11px }
+  .metrics { width:100%; gap:4px; justify-content:space-between }
+  .metrics b { font-size:14px }
+  .metrics i { display:none }
+  .tools { gap:2px }
+  .tools button { padding:5px 6px }
+  .switch { order:-1; margin-right:auto }
+  .tools svg { display:none }
+  .sync { margin-left:auto }
+}
+@media(prefers-reduced-motion:reduce) {
+  .running i,aside,.react-flow .react-flow__edge.animated path { animation:none }
+}

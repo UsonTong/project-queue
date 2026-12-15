@@ -1285,6 +1285,7 @@ function rightMeta(p, isArchived) {
     return `<span class="meta-txt run">${esc(lbl)}${tail}</span>`;
   }
   if (p.status === 'needs_you') return `<span class="meta-txt amber">等你处理</span>`;
+  if (p.runningItems.some(i => i.source === 'kernel')) return `<span class="meta-txt run">进行中 ${p.runningItems.length}</span>`;
   if (p.plannedItems.length) return `<span class="meta-txt">排队 ${p.plannedItems.length}</span>`;
   if (p.waitingItems?.length) return `<span class="meta-txt">暂停或待推进 ${p.waitingItems.length}</span>`;
   if (p.isStale) return `<span class="meta-txt coral">${p.staleDays > 0 ? p.staleDays + '天未动' : '久未开工'}</span>`;

@@ -21,6 +21,8 @@ import type { QueueCard, QueueUpdate } from './protocol'
 import { botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues, parseCachedCatalog } from './model-catalog.ts'
 import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
+import { CanvasHistory, canvasState } from './canvas-core.ts'
+import type { CanvasState } from './protocol'
 import type { KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
 import { checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
@@ -1060,9 +1062,89 @@ export function createWorker(
       })
     }
 
+    // The canvas owns its reads and cursor. It never runs the Bot CLI scan,
+    // waits for serialize(), or consumes the notification journal's receipts.
+    let history = new CanvasHistory()
+    let canvas: CanvasState | undefined, reading: Promise<CanvasState> | undefined
+    let canvasClient: KernelClient | undefined
+    function invalidateCanvas() {
+      canvas = reading = canvasClient = undefined
+      history = new CanvasHistory()
+    }
+    function offlineCanvas(error: string): CanvasState {
+      return { projects: [], syncedAt: 0, totals: { running: 0, queued: 0, decisions: 0, delivered: 0 },
+        ...canvas, connected: false, error }
+    }
+    async function readCanvas(events: CanvasHistory) {
+      if (mode === 'bots') return offlineCanvas('当前仅使用机器人数据，请在设置中启用内核')
+      const version = kernelWrites
+      try {
+        const client = await KernelClient.fromFile(kernelConfigPath, kernelFetch)
+        async function readEvents() {
+          if (!events.cursor) {
+            const saved = object(await orca.storage.get('kernelEventJournal:' + client.url))
+            if (typeof saved.cursor === 'number') events.cursor = Math.max(0, saved.cursor - 4000)
+          }
+          for (let i = 0; i < 5; i++) {
+            const page = await client.pollEvents(events.cursor)
+            events.append(page)
+            if (page.length < 1000) break
+          }
+        }
+        const [data, eventError] = await Promise.all([client.readLedger(), readEvents().catch(() => '事件同步延迟')])
+        if (history !== events || version !== kernelWrites || stopped) return canvas ?? offlineCanvas('正在重新同步')
+        canvasClient = client
+        canvas = canvasState(data.ledger, events, clock(), snapshot.projects)
+        if (eventError) canvas.error = eventError
+        if (data.truncated) canvas.error = '决策卡列表已达上限'
+        return canvas
+      } catch (error) {
+        if (events === history && version === kernelWrites) {
+          canvasClient = undefined
+          canvas = offlineCanvas(errorText(error))
+        }
+        return canvas ?? offlineCanvas('等待同步')
+      }
+    }
+    function refreshCanvas() {
+      if (!reading) {
+        const pending = readCanvas(history).finally(() => { if (reading === pending) reading = undefined })
+        reading = pending
+      }
+      return reading
+    }
+    function taskAction({ taskId, action }: PluginRequestInput<'canvas.taskAction'>) {
+      return interact('canvas/' + taskId, async () => {
+        const task = canvas?.projects.flatMap(p => p.tasks).find(t => t.id === taskId)
+        const client = canvasClient
+        if (!client || mode === 'bots' || !task?.actions.includes(action)) throw new Error('任务状态已变化，请刷新后重试')
+        if (action === 'defer') await client.deferTask(task.id)
+        else await client.setPaused(task.id, action === 'pause')
+        kernelWrites++
+        reading = undefined
+        canvas = undefined
+        refreshAfterAction()
+        return { message: action === 'defer' ? '已排到队尾' : action === 'pause' ? '已暂停任务' : '已恢复任务' }
+      })
+    }
+    async function openQueue() {
+      if (!simulated) await deliver(['plugin', 'open', 'local.project-queue', '--panel', 'project-queue', '--json'])
+      return '已打开项目待处理队列'
+    }
+
     await refresh()
     if (stopped) return
     subscriptions.push(
+      handlePanel('canvas.getState', () => canvas && clock() - canvas.syncedAt < 3000 ? canvas : refreshCanvas()),
+      handlePanel('canvas.refresh', refreshCanvas),
+      handlePanel('canvas.taskAction', taskAction),
+      handlePanel('canvas.openQueue', async () => ({ message: await openQueue() })),
+      handlePanel('canvas.openChat', ({ projectId }) => interact('canvas/chat', async () => {
+        const project = snapshot.projects.find(p => p.projectId === projectId || p.kernelProjectIds?.includes(projectId))
+        const target = project?.primaryChatId || await frontChat()
+        if (!simulated) await deliver(['bot', 'chats', 'open', target, '--bot', bot, '--focus', '--json'])
+        return { message: '已打开项目对话' }
+      })),
       handlePanel('queue.getState', input => currentView(snapshot, input)),
       handlePanel('queue.refresh', async () => counts(await refresh())),
       handlePanel('queue.confirmForward', ({ eventId }) => serialize(async () => {
@@ -1121,10 +1203,7 @@ export function createWorker(
         if (!simulated) await run(['bot', 'chats', 'open', chatId, '--bot', belongsTo(matches[0], bot), '--focus', '--json'])
         return { message: '已打开项目对话' }
       })),
-      orca.commands.register('project-queue.open', async () => {
-        if (!simulated) await run(['plugin', 'open', 'local.project-queue', '--panel', 'project-queue', '--json'])
-        return '已打开项目待处理队列'
-      }),
+      orca.commands.register('project-queue.open', openQueue),
       orca.commands.register('project-queue.refresh', async () => {
         const updated = await refresh()
         return '待处理 ' + updated.activeQueue.length + ' 条'
@@ -1146,6 +1225,7 @@ export function createWorker(
         }
         void changeSetting(key, async () => {
           if (!simulated && (key === 'dataSourceMode' || key === 'kernelConfigPath')) {
+            invalidateCanvas()
             const previous = mode
             if (key === 'dataSourceMode') mode = sourceMode(await orca.settings.get(key))
             else {

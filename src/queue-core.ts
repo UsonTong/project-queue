@@ -238,15 +238,49 @@ function mergeKernel(
     const key = repoKey(project.repoPath)
     pathCounts.set(key, (pathCounts.get(key) ?? 0) + 1)
   }
+  // Reserve exact paths before considering mirrors. Each repository (including
+  // a member of a group) may match at most one kernel row, in either direction.
+  const matches = new Map<string, Project>()
+  const leaf = (value: string) => repoKey(value).split('/').at(-1)!.trim().normalize('NFC').toLowerCase()
+  const aliases = new Map<string, string[]>()
+  for (const [path, bots] of botPaths) {
+    if (pathCounts.has(path) || bots.size !== 1 || !leaf(path)) continue
+    const name = leaf(path)
+    aliases.set(name, [...(aliases.get(name) ?? []), path])
+  }
+  const claims = new Map<string, string[]>()
+  for (const row of ledger.projects) {
+    const key = repoKey(row.repoPath)
+    if (key && pathCounts.get(key) !== 1) continue
+    const exact = botPaths.get(key)
+    if (exact) {
+      if (exact.size === 1) matches.set(row.id, [...exact][0])
+      continue
+    }
+    const paths = new Set([leaf(row.id), leaf(key)].flatMap(name => aliases.get(name) ?? []))
+    if (paths.size !== 1) continue
+    const path = [...paths][0]
+    claims.set(path, [...(claims.get(path) ?? []), row.id])
+  }
+  for (const [path, ids] of claims) {
+    if (ids.length === 1) matches.set(ids[0], [...botPaths.get(path)!][0])
+  }
   const botStatuses = new Map<Project, Project['status']>()
   for (const row of ledger.projects) {
     if (kernelProjects.has(row.id)) continue
     const path = row.repoPath.replace(/[/\\]+$/, '')
-    const key = repoKey(row.repoPath)
-    const candidates = botPaths.get(key)
-    const bot = path && pathCounts.get(key) === 1 && candidates?.size === 1 ? [...candidates][0] : undefined
-    // One Bot group can contain multiple repositories. Keep it intact when it could match multiple kernel projects.
-    const matched = bot && bot.repos.length === 1 ? bot : undefined
+    const matched = matches.get(row.id)
+    if (matched && matched.repos.length > 1) {
+      // Keep group-level actions routed to the Bot, never to an arbitrary member.
+      if (!matched.kernelProjectIds) {
+        botStatuses.set(matched, matched.status)
+        matched.kernelProjectIds = []
+      }
+      matched.kernelProjectIds.push(row.id)
+      matched.lastActiveAt = Math.max(matched.lastActiveAt, row.createdAt, row.updatedAt)
+      kernelProjects.set(row.id, matched)
+      continue
+    }
     const project: Project = {
       ...(matched ?? newProject(row.name, snapshot.botName)), name: row.name, source: 'kernel', projectId: row.id,
       runningItems: [...(matched?.runningItems ?? [])], plannedItems: [...(matched?.plannedItems ?? [])],
@@ -293,13 +327,13 @@ function mergeKernel(
       at: Math.max(task.createdAt, task.updatedAt)
     }
     project.lastActiveAt = Math.max(project.lastActiveAt, item.at)
-    if (['claimed', 'running', 'verifying', 'merging'].includes(task.status)) project.runningItems.push(item)
+    if (['claimed', 'running', 'verifying', 'reviewing', 'merging'].includes(task.status)) project.runningItems.push(item)
     else if (['queued', 'rework_queued'].includes(task.status)) project.plannedItems.push(item)
     else if (['done', 'failed', 'cancelled'].includes(task.status)) project.recentClosed.push(item)
     else (project.waitingItems ??= []).push(item)
   }
 
-  for (const project of kernelProjects.values()) {
+  for (const project of new Set(kernelProjects.values())) {
     project.status = project.activeNeedsYouCount ? 'needs_you'
       : project.runningItems.length || project.activeWorkers.length ? 'running'
       : project.plannedItems.length || project.waitingItems?.length ? 'paused' : 'dormant'
@@ -313,7 +347,7 @@ function mergeKernel(
     project.isStale = !project.archived && (project.status === 'idle' || project.status === 'dormant') &&
       (project.staleDays < 0 || project.staleDays >= snapshot.staleThresholdDays)
   }
-  snapshot.projects = [...snapshot.projects.filter(project => !merged.has(project)), ...kernelProjects.values()]
+  snapshot.projects = [...new Set([...snapshot.projects.filter(project => !merged.has(project)), ...kernelProjects.values()])]
 }
 
 const needsYou = (r: Row) => r.status === 'needs_you' || r.status === 'needs-you'

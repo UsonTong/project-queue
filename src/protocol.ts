@@ -61,6 +61,7 @@ export type Project = {
   archived: boolean
   source?: DataSource
   projectId?: string
+  kernelProjectIds?: string[]
   botProjectName?: string
   ledgerArchived?: boolean
 }
@@ -199,8 +200,52 @@ export type QueueView = Snapshot & QueueUpdate & {
 
 type Change<T> = { input: T; output: QueueUpdate }
 
+export type CanvasAction = 'pause' | 'resume' | 'defer'
+export type CanvasTask = {
+  id: string
+  projectId: string
+  title: string
+  status: string
+  step: 1 | 2 | 3 | 4 | 5
+  label: string
+  tone: 'running' | 'queued' | 'decision' | 'paused' | 'done' | 'failed'
+  detail: string
+  elapsed: string
+  provider: string
+  model: string
+  branch: string
+  headCommit: string
+  heartbeat: number
+  events: { at: number; text: string }[]
+  actions: CanvasAction[]
+  predecessors: string[]
+}
+export type CanvasProject = {
+  id: string
+  name: string
+  members: { id: string; name: string; environment: string }[]
+  active: boolean
+  running: number
+  queued: number
+  delivered: number
+  decisions: number
+  tasks: CanvasTask[]
+}
+export type CanvasState = {
+  connected: boolean
+  syncedAt: number
+  error?: string
+  projects: CanvasProject[]
+  totals: { running: number; queued: number; delivered: number; decisions: number }
+}
+
 declare module 'orca' {
   interface PluginRequests {
+    'canvas.getState': { output: CanvasState }
+    'canvas.refresh': { output: CanvasState }
+    'canvas.taskAction': { input: { taskId: string; action: CanvasAction }; output: { message: string } }
+    'canvas.openChat': { input: { projectId: string }; output: { message: string } }
+    'canvas.openQueue': { output: { message: string } }
     'queue.getState': { input: ViewRequest | undefined; output: QueueView }
     'queue.refresh': { output: QueueUpdate }
     'queue.confirmForward': Change<{ eventId: string }>

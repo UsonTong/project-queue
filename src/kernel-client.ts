@@ -11,6 +11,8 @@ export type KernelHealth = { status: string; now: string; activeTasks: number; p
 export type KernelProject = {
   id: string; name: string; repoPath: string; status: string; createdAt: number; updatedAt: number
   autopilotEnabled?: boolean
+  executionEnvironment?: string
+  execution_environment?: string
 }
 export type KernelEvent = {
   seq: number; eventId: string; ts: number; entityId: string; taskId: string | null
@@ -19,6 +21,7 @@ export type KernelEvent = {
 export type KernelTask = {
   id: string; projectId: string; title: string; status: string; priority: number; queueOrder: number
   createdAt: number; updatedAt: number; verdict?: string | null
+  dependsOn?: string[]; spec?: { dependsOn?: string[] }
 }
 export type KernelDecision = {
   id: string; projectId: string; taskId: string | null; kind: string; title: string; contextMd: string
@@ -161,6 +164,10 @@ export class KernelClient {
 
   async addTask(task: TaskInput) {
     return parseTask(await this.request('/api/tasks', task))
+  }
+
+  async setPaused(id: string, paused: boolean) {
+    await this.request('/api/tasks/' + encodeURIComponent(id) + (paused ? '/pause' : '/resume'), {})
   }
 
   async deferTask(id: string) {
