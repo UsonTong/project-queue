@@ -1444,3 +1444,82 @@ test('完工兜底发送失败会提示，下次刷新补发成功后停止重�
     assert.equal(sends.length, 2)
   } finally { await w.deactivate() }
 })
+
+test('画布一键去拍板优先聚焦指定决策卡、推送队列聚焦事件，并在宿主无法切面板时安全降级', async () => {
+  const kernel = fakeKernel()
+  let failOpenPanel = false
+  const calls: string[][] = []
+  const w = await mountWorker(createTestWorker(async args => {
+    calls.push(args)
+    if (args[0] === 'plugin' && args[1] === 'open') {
+      if (failOpenPanel) throw new Error('no_workspace')
+      return { opened: true }
+    }
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    return emptySources()
+  }, { kernelFetch: kernel.fetcher }), { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    // 初始队头是「先确认/方案」，点击第二张卡「再确认」去拍板应直接把它提到队头并推送 queue.focus
+    const before = await w.request('queue.getState')
+    assert.equal(before.activeQueue[0].decisionId, '先确认/方案')
+
+    const res = await w.request('canvas.openQueue', { decisionId: '再确认' })
+    assert.equal(res.opened, true)
+    assert.equal(res.focused, true)
+    assert.match(res.message, /已定位该决策卡/)
+    assert.ok(w.posts.some(p => p.event === 'queue.focus' && (p.payload as { decisionId?: string })?.decisionId === '再确认'))
+    assert.ok(calls.some(a => a[0] === 'plugin' && a[1] === 'open' && a.includes('project-queue')))
+
+    const focused = await w.request('queue.getState')
+    assert.equal(focused.activeQueue[0].decisionId, '再确认')
+
+    // 当宿主拒绝跨面板打开（如 no_workspace）时，安全降级不抛错并给出清晰引导文案
+    failOpenPanel = true
+    const degraded = await w.request('canvas.openQueue', { decisionId: '独立问题' })
+    assert.equal(degraded.opened, false)
+    assert.equal(degraded.focused, true)
+    assert.match(degraded.message, /请点顶栏「项目待处理队列」直接拍板/)
+    assert.equal((await w.request('queue.getState')).activeQueue[0].decisionId, '独立问题')
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
+test('混合模式画布透传 bot:项目 waiting 待办，后台接管任务不误报等你拍板', async () => {
+  const kernel = fakeKernel()
+  const aidouProj = kernel.project('aidou-ev-platform', 'aidou-ev-platform', '/repos/aidou-ev-platform')
+  const aidouTaskId = '95e3b13c-2256-4954-a8b9-c3fb6d6b0b32'
+  kernel.projects.splice(0, kernel.projects.length, aidouProj)
+  kernel.tasks.splice(0, kernel.tasks.length, {
+    id: aidouTaskId, projectId: aidouProj.id, title: 'Role A 买家端 5 类车型改造',
+    status: 'needs_decision', priority: 1, queueOrder: 1, createdAt: 100, updatedAt: 200
+  })
+  kernel.decisions.splice(0, kernel.decisions.length, {
+    ...kernel.decision('dec-95e3b13c', aidouTaskId, 150),
+    projectId: aidouProj.id
+  })
+  const w = await mountWorker(createTestWorker(async args => {
+    if (args[0] === 'repo') return { repos: [{ id: 'r1', kind: 'git', path: '/repos/aidou-ev-platform', displayName: 'aidou-ev-platform' }] }
+    if (args[1] === 'item') return {
+      items: [{
+        number: 226, status: 'waiting', title: 'aidou-ev-platform 阶段 3 冲刺',
+        wait: { text: '买家端改造（95e3b13c）等内核修好后自动复验；UT 回复即唤醒。' }
+      }]
+    }
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    return emptySources()
+  }, { kernelFetch: kernel.fetcher }), { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'hybrid' } }) })
+  try {
+    const state = await w.request('canvas.getState')
+    assert.equal(state.totals.decisions, 0)
+    const card = state.projects[0].tasks.find(t => t.id === aidouTaskId)!
+    assert.equal(card.tone, 'paused')
+    assert.equal(card.label, '后台处理中')
+    assert.equal(card.backgroundHandled, true)
+    assert.equal(card.decision?.id, 'dec-95e3b13c')
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})

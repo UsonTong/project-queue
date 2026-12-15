@@ -201,6 +201,14 @@ export type QueueView = Snapshot & QueueUpdate & {
 type Change<T> = { input: T; output: QueueUpdate }
 
 export type CanvasAction = 'pause' | 'resume' | 'defer'
+export type CanvasDecisionInfo = {
+  id: string
+  title: string
+  question: string
+  reason: string
+  contextMd?: string
+  options: string[]
+}
 export type CanvasTask = {
   id: string
   projectId: string
@@ -210,6 +218,9 @@ export type CanvasTask = {
   label: string
   tone: 'running' | 'queued' | 'decision' | 'paused' | 'done' | 'failed'
   detail: string
+  backgroundNote?: string
+  backgroundHandled?: boolean
+  decision?: CanvasDecisionInfo
   deliveredAt?: string
   elapsed: string
   provider: string
@@ -242,6 +253,7 @@ export type CanvasState = {
 }
 
 export type CanvasStateRequest = { includeProbes?: boolean } | undefined
+export type CanvasOpenQueueRequest = { decisionId?: string } | undefined
 
 declare module 'orca' {
   interface PluginRequests {
@@ -249,7 +261,7 @@ declare module 'orca' {
     'canvas.refresh': { input: CanvasStateRequest; output: CanvasState }
     'canvas.taskAction': { input: { taskId: string; action: CanvasAction }; output: { message: string } }
     'canvas.openChat': { input: { projectId: string }; output: { message: string } }
-    'canvas.openQueue': { output: { message: string } }
+    'canvas.openQueue': { input: CanvasOpenQueueRequest; output: { message: string; opened?: boolean; focused?: boolean } }
     'queue.getState': { input: ViewRequest | undefined; output: QueueView }
     'queue.refresh': { output: QueueUpdate }
     'queue.confirmForward': Change<{ eventId: string }>
@@ -270,5 +282,6 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'queue.updated': QueueUpdate
+    'queue.focus': { decisionId?: string }
   }
 }

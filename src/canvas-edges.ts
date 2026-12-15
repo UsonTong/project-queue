@@ -17,6 +17,13 @@ export type LaneBuckets = {
   hasOverflow: boolean
 }
 
+export function isFocusTask(task: CanvasTask): boolean {
+  return task.tone === 'running'
+    || task.tone === 'decision'
+    || task.backgroundHandled === true
+    || (task.tone === 'paused' && Boolean(task.decision))
+}
+
 export function partitionProject(project: CanvasProject, expanded = false): LaneBuckets {
   const done: CanvasTask[] = []
   const failed: CanvasTask[] = []
@@ -25,7 +32,7 @@ export function partitionProject(project: CanvasProject, expanded = false): Lane
   for (const task of project.tasks) {
     if (task.tone === 'done') done.push(task)
     else if (task.tone === 'failed') failed.push(task)
-    else if (task.tone === 'running' || task.tone === 'decision') focus.push(task)
+    else if (isFocusTask(task)) focus.push(task)
     else backlog.push(task)
   }
   // Display newest delivery on top inside the compact summary card.
@@ -114,7 +121,7 @@ export function swimlaneConnections(project: CanvasProject, expanded = false): E
       for (const predId of explicit) {
         const pred = focus.find(t => t.id === predId) ?? visibleBacklog.find(t => t.id === predId)
         if (pred && pred.projectId === task.projectId) {
-          add(taskId(pred), taskId(task), pred.tone === 'running' || pred.tone === 'decision' ? 'running' : 'queued')
+          add(taskId(pred), taskId(task), pred.tone === 'running' ? 'running' : 'queued')
         }
       }
       linkedBacklogByRepo.add(task.projectId)
@@ -122,7 +129,7 @@ export function swimlaneConnections(project: CanvasProject, expanded = false): E
     }
     const active = lastFocusByRepo.get(task.projectId)
     if (active && !linkedBacklogByRepo.has(task.projectId)) {
-      add(taskId(active), taskId(task), 'running')
+      add(taskId(active), taskId(task), active.tone === 'running' ? 'running' : 'queued')
       linkedBacklogByRepo.add(task.projectId)
     }
   }

@@ -18,12 +18,12 @@ export const ZONE_GAP = 32
 export const CARD_GAP_X = 10
 export const CARD_GAP_Y = 12
 
-export const FOCUS_W = 346
-export const FOCUS_H = 180
+export const FOCUS_W = 356
+export const FOCUS_H = 204
 export const COMPACT_W = 246
-export const COMPACT_H = 84 // 2 rows: 84 + 12 + 84 = 180 === FOCUS_H
+export const COMPACT_H = 96 // 2 rows: 96 + 12 + 96 = 204 === FOCUS_H
 export const DELIVERED_W = 238
-export const DELIVERED_SOLO_W = 346
+export const DELIVERED_SOLO_W = 356
 export const DELIVERED_H_1 = 96
 export const DELIVERED_H_2 = 148
 export const EMPTY_LANE_W = 420
@@ -85,6 +85,8 @@ export function arrange(projects: CanvasProject[], expanded: ReadonlySet<string>
           height: deliveredH,
           position: { x: cursorX, y },
           data: { project, tasks: done },
+          draggable: false,
+          selectable: false,
           ariaLabel: `${project.name} 已交付汇总`
         })
         cursorX += deliveredW
@@ -103,6 +105,8 @@ export function arrange(projects: CanvasProject[], expanded: ReadonlySet<string>
             height: COMPACT_H,
             position: { x: cursorX + col * (COMPACT_W + CARD_GAP_X), y: startY + row * (COMPACT_H + CARD_GAP_Y) },
             data: { task, tier: 'compact', showRepo },
+            draggable: false,
+            selectable: false,
             ariaLabel: task.title
           })
         })
@@ -110,7 +114,7 @@ export function arrange(projects: CanvasProject[], expanded: ReadonlySet<string>
       }
     }
 
-    // Zone 2: Center A-tier focus cards (running / verifying / reviewing / needs_decision)
+    // Zone 2: Center A-tier focus cards (running / verifying / reviewing / decision / background)
     if (hasFocus) {
       advanceZone()
       const y = LANE_PAD_Y + Math.round((contentH - FOCUS_H) / 2)
@@ -123,6 +127,8 @@ export function arrange(projects: CanvasProject[], expanded: ReadonlySet<string>
           height: FOCUS_H,
           position: { x: cursorX + index * (FOCUS_W + CARD_GAP_X), y },
           data: { task, tier: 'focus', showRepo },
+          draggable: false,
+          selectable: false,
           ariaLabel: task.title
         })
       })
@@ -144,6 +150,8 @@ export function arrange(projects: CanvasProject[], expanded: ReadonlySet<string>
           height: COMPACT_H,
           position: { x: cursorX + col * (COMPACT_W + CARD_GAP_X), y: startY + row * (COMPACT_H + CARD_GAP_Y) },
           data: { task, tier: 'compact', queueIndex: task.tone === 'queued' ? index + 1 : undefined, showRepo },
+          draggable: false,
+          selectable: false,
           ariaLabel: task.title
         })
       })
@@ -159,6 +167,8 @@ export function arrange(projects: CanvasProject[], expanded: ReadonlySet<string>
           height: COMPACT_H,
           position: { x: cursorX + col * (COMPACT_W + CARD_GAP_X), y: startY + row * (COMPACT_H + CARD_GAP_Y) },
           data: { projectId: project.id, hiddenCount, expanded: isExpanded },
+          draggable: false,
+          selectable: false,
           ariaLabel: isExpanded ? '收起多余排队' : `展开其余 ${hiddenCount} 条排队`
         })
       }

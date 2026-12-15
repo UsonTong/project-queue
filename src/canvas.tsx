@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Background, Controls, Handle, MiniMap, Position, ReactFlow, useNodesState,
-  type NodeProps, type ReactFlowInstance } from '@xyflow/react'
+  type NodeChange, type NodeProps, type ReactFlowInstance } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import './canvas.css'
 import type { CanvasAction, CanvasProject, CanvasState, CanvasTask } from './protocol'
@@ -18,15 +18,16 @@ type CanvasContextValue = {
   selectedId: string
   selectTask: (id: string) => void
   toggleExpand: (projectId: string) => void
+  openDecision: (decisionId?: string) => void
 }
 const CanvasContext = createContext<CanvasContextValue>({
   selectedId: '',
   selectTask: () => {},
-  toggleExpand: () => {}
+  toggleExpand: () => {},
+  openDecision: () => {}
 })
 
 const icons = {
-  align: 'M3 4h7v6H3z M14 4h7v6h-7z M3 14h7v6H3z M14 14h7v6h-7z',
   fit: 'M3 9V4h5 M16 4h5v5 M21 15v5h-5 M8 20H3v-5 M9 9h6v6H9z',
   refresh: 'M20 10a8 8 0 1 0-1 7 M20 4v6h-6',
   project: 'M3 6a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z',
@@ -45,7 +46,9 @@ function taskTitle(t: CanvasTask) {
 }
 
 function liveActivityText(t: CanvasTask) {
-  if (t.tone === 'decision') return '等待你在队列中处理决策卡'
+  if (t.tone === 'decision') return t.decision?.reason || t.detail || '需要你确认下一步方案'
+  if (t.backgroundHandled) return '后台处理中 · 无需你操作'
+  if (t.status === 'paused') return '已暂挂 · 暂无需你操作'
   if (t.tone === 'running') {
     if (t.step === 2) {
       const prefix = t.provider ? t.provider + ' 正在编码' : '正在编码'
@@ -79,19 +82,19 @@ function Badge({ label, tone }: { label: string; tone: CanvasTask['tone'] }) {
 
 function Group({ data: { project: p, headerWidth } }: NodeProps<GroupNode>) {
   const environments = [...new Set(p.members.map(m => m.environment))]
-  const hasActive = p.running > 0 || p.decisions > 0
+  const hasActive = p.running > 0 || p.decisions > 0 || p.tasks.some(t => t.backgroundHandled)
+  const envTooltip = `${p.name}（执行环境：${environments.join(' / ')}）`
   return <div className={'lane ' + (hasActive ? 'laneActive' : 'laneQuiet')}>
-    <div className="laneHead" style={{ width: headerWidth }}>
+    <div className="laneHead" style={{ width: headerWidth }} title={envTooltip}>
       <div className="laneTitle">
         <Icon name="project" size={15}/>
-        <strong title={p.name}>{p.name}</strong>
+        <strong title={envTooltip}>{p.name}</strong>
       </div>
-      <div className="laneEnv"><code>{environments.join(' / ')}</code></div>
       <div className="laneStats">
         <span className={p.running ? 'stat running' : 'stat muted'}><i/>进行中 <b>{p.running}</b></span>
+        {!!p.decisions && <span className="stat decision"><i/>等你拍板 <b>{p.decisions}</b></span>}
         <span className={p.queued ? 'stat queued' : 'stat muted'}><i/>排队 <b>{p.queued}</b></span>
         <span className={p.delivered ? 'stat done' : 'stat muted'}><i/>今日交付 <b>{p.delivered}</b></span>
-        {!!p.decisions && <span className="stat decision"><i/>待决策 <b>{p.decisions}</b></span>}
       </div>
     </div>
     <div className="laneTrack">
@@ -114,7 +117,7 @@ function Delivered({ data: { project, tasks } }: NodeProps<DeliveredNode>) {
         <button
           key={t.id}
           type="button"
-          className={'deliveredRow nodrag' + (selectedId === t.id ? ' active' : '')}
+          className={'deliveredRow nopan nodrag' + (selectedId === t.id ? ' active' : '')}
           title={taskTitle(t)}
           onClick={e => { e.stopPropagation(); selectTask(t.id) }}
         >
@@ -128,7 +131,7 @@ function Delivered({ data: { project, tasks } }: NodeProps<DeliveredNode>) {
 }
 
 function Task({ data: { task: t, tier, queueIndex, showRepo } }: NodeProps<TaskNode>) {
-  const { selectedId } = useContext(CanvasContext)
+  const { selectedId, openDecision } = useContext(CanvasContext)
   const active = selectedId === t.id
 
   if (tier === 'compact') {
@@ -146,19 +149,40 @@ function Task({ data: { task: t, tier, queueIndex, showRepo } }: NodeProps<TaskN
     </article>
   }
 
-  const modelText = t.model || t.provider || '模型分配中'
-  return <article className={'card focus ' + t.tone + (active ? ' isSelected' : '')}>
+  const isDecision = t.tone === 'decision'
+  const isBackground = t.backgroundHandled === true
+  const headline = liveActivityText(t)
+  const subNote = isBackground ? t.backgroundNote : ''
+  const modelText = t.model || t.provider || (isBackground ? '后台跟进中' : t.status === 'paused' ? '已暂挂' : '模型分配中')
+  return <article className={'card focus ' + t.tone + (isBackground ? ' isBackground' : '') + (active ? ' isSelected' : '')}>
     <Handle type="target" position={Position.Left}/>
     <div className="line">
       <Badge label={t.label} tone={t.tone}/>
       <small><Icon name="time" size={12}/>{t.elapsed}</small>
     </div>
     <h3 className="focusTitle" title={t.title}>{taskTitle(t)}</h3>
-    <div className="liveBox" title={t.detail}><i/><span>{liveActivityText(t)}</span></div>
+    <div className={'liveBox' + (isDecision || subNote ? ' multiline' : '')} title={subNote ? `${headline}：${subNote}` : headline}>
+      <i/>
+      <div className="liveText">
+        <span>{headline}</span>
+        {subNote && <p className="liveSub">{subNote}</p>}
+      </div>
+    </div>
     <Steps task={t}/>
     <div className="line focusFoot">
-      <code className="modelChip">{modelText}</code>
-      {showRepo && <small className="repoTag">{t.projectId}</small>}
+      <div className="footMeta">
+        <code className="modelChip">{modelText}</code>
+        {showRepo && <small className="repoTag">{t.projectId}</small>}
+      </div>
+      {isDecision && (
+        <button
+          type="button"
+          className="decideBtn nopan nodrag"
+          onClick={e => { e.stopPropagation(); openDecision(t.decision?.id) }}
+        >
+          去拍板 ↗
+        </button>
+      )}
     </div>
     <Handle type="source" position={Position.Right}/>
   </article>
@@ -168,7 +192,7 @@ function Overflow({ data: { projectId, hiddenCount, expanded } }: NodeProps<Over
   const { toggleExpand } = useContext(CanvasContext)
   return <button
     type="button"
-    className="overflowCard nodrag"
+    className="overflowCard nopan nodrag"
     onClick={e => { e.stopPropagation(); toggleExpand(projectId) }}
   >
     <strong>{expanded ? '收起多余排队 ▴' : `+ 还有 ${hiddenCount} 条排队`}</strong>
@@ -180,31 +204,75 @@ const nodeTypes = { project: Group, delivered: Delivered, task: Task, overflow: 
 const aria = {
   'controls.zoomIn.ariaLabel': '放大', 'controls.zoomOut.ariaLabel': '缩小', 'controls.fitView.ariaLabel': '适配视野',
   'controls.ariaLabel': '画布控制', 'minimap.ariaLabel': '缩略图', 'handle.ariaLabel': '连接点',
-  'node.a11yDescription.default': '按回车键查看任务，使用方向键移动。', 'edge.a11yDescription.default': '任务流转',
-  'node.a11yDescription.ariaLiveMessage': ({ x, y }: { x: number; y: number }) => '移动至 ' + x + '，' + y
+  'node.a11yDescription.default': '按回车键查看任务详情。', 'edge.a11yDescription.default': '任务流转',
+  'node.a11yDescription.ariaLiveMessage': ({ x, y }: { x: number; y: number }) => '位置 ' + x + '，' + y
 }
 
 type Operation = CanvasAction | 'chat' | 'queue'
 function Drawer({ task: t, project, close, act, disabled, offline }: {
-  task: CanvasTask; project: CanvasProject; close: () => void; act: (action: Operation) => void; disabled: boolean; offline: boolean
+  task: CanvasTask; project: CanvasProject; close: () => void; act: (action: Operation, decisionId?: string) => void; disabled: boolean; offline: boolean
 }) {
   const member = project.members.find(m => m.id === t.projectId) ?? project.members[0]
-  return <aside className={t.tone}>
-    <div className="line"><Badge label={t.label} tone={t.tone}/><button onClick={close} aria-label="关闭详情"><Icon name="close"/></button></div>
-    <h2 title={t.title}>{taskTitle(t)}</h2>
-    <p className="drawerSub">{member.name} · {member.environment}</p>
-    <Steps task={t}/>
-    <div className="liveBox drawerLive"><i/><span>{t.tone === 'running' || t.tone === 'decision' ? liveActivityText(t) : t.detail}</span></div>
-    <dl>{[['当前模型', [t.provider, t.model].filter(Boolean).join(' · ')], ['分支', t.branch],
-      ['提交', t.headCommit], ['耗时', t.elapsed], ['最近心跳', t.heartbeat ? clock(t.heartbeat) : ''], ['任务编号', t.id]]
-      .map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value || '暂无'}</dd></div>)}</dl>
-    <div className="actions">
-      {t.actions.map(a => <button key={a} disabled={disabled || offline} onClick={() => act(a)}>{actionLabel[a]}</button>)}
-      {(t.tone === 'decision' || project.decisions > 0) && <button disabled={disabled} onClick={() => act('queue')}>去队列处理决策卡</button>}
-      <button disabled={disabled} onClick={() => act('chat')}>打开项目对话 ↗</button>
+  const isDecision = t.tone === 'decision'
+  const showDecideBtn = isDecision || project.decisions > 0
+  return <aside className={t.tone + (t.backgroundHandled ? ' isBackground' : '')}>
+    <div className="line">
+      <Badge label={t.label} tone={t.tone}/>
+      <button onClick={close} aria-label="关闭详情"><Icon name="close"/></button>
     </div>
-    <h4>最近事件</h4>
-    {t.events.length ? t.events.map((event, i) => <div className="event" key={i}><time title={new Date(event.at).toLocaleString('zh-CN')}>{clock(event.at)}</time><span>{event.text}</span></div>) : <p className="drawerSub">尚无事件记录</p>}
+    <h2 title={t.title}>{taskTitle(t)}</h2>
+    <p className="drawerSub">{member.name} · 已用时 {t.elapsed}</p>
+
+    <div className="liveBox drawerLive multiline">
+      <i/>
+      <div className="liveText">
+        <span>{liveActivityText(t)}</span>
+        {t.backgroundNote && <p className="liveSub">{t.backgroundNote}</p>}
+      </div>
+    </div>
+
+    <div className="actions drawerActions">
+      {showDecideBtn && (
+        <button className="primaryDecide" disabled={disabled} onClick={() => act('queue', t.decision?.id)}>
+          去拍板 ↗
+        </button>
+      )}
+      <button disabled={disabled} onClick={() => act('chat')}>打开项目对话 ↗</button>
+      {t.actions.map(a => (
+        <button key={a} disabled={disabled || offline} onClick={() => act(a)}>{actionLabel[a]}</button>
+      ))}
+    </div>
+
+    <Steps task={t}/>
+
+    {t.decision && (
+      <section className="decisionCardBox">
+        <h4>{isDecision ? '待拍板详情' : '关联原决策卡（后台处理中）'}</h4>
+        <p className="decisionQuestion">{t.decision.question || t.decision.reason}</p>
+        {t.decision.options.length > 0 && (
+          <div className="decisionOpts">
+            {t.decision.options.map((opt, i) => <span key={i} className="decisionOpt">{opt}</span>)}
+          </div>
+        )}
+      </section>
+    )}
+
+    <h4>最近动态</h4>
+    {t.events.length
+      ? t.events.map((event, i) => <div className="event" key={i}><time title={new Date(event.at).toLocaleString('zh-CN')}>{clock(event.at)}</time><span>{event.text}</span></div>)
+      : <p className="drawerSub">尚无动态记录</p>}
+
+    <details className="techDetails">
+      <summary>技术详情（执行环境、分支与编号）</summary>
+      <dl>{[
+        ['执行环境', member.environment],
+        ['当前模型', [t.provider, t.model].filter(Boolean).join(' · ')],
+        ['分支', t.branch],
+        ['提交', t.headCommit],
+        ['最近心跳', t.heartbeat ? clock(t.heartbeat) : ''],
+        ['任务编号', t.id]
+      ].map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value || '暂无'}</dd></div>)}</dl>
+    </details>
   </aside>
 }
 
@@ -217,7 +285,7 @@ function App() {
   const [message, notify] = useState('')
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState(false)
-  const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>([])
+  const [nodes, setNodes, rawOnNodesChange] = useNodesState<FlowNode>([])
   const [flow, setFlow] = useState<ReactFlowInstance<FlowNode>>()
   const mainRef = useRef<HTMLElement>(null)
   const generation = useRef(0)
@@ -225,6 +293,12 @@ function App() {
   const includeProbes = all && showProbes
   const includeProbesRef = useRef(includeProbes)
   includeProbesRef.current = includeProbes
+
+  // Hard lock: drop any position/selection mutation so cards can never drift or overlap.
+  const onNodesChange = useCallback((changes: NodeChange<FlowNode>[]) => {
+    const safe = changes.filter(c => c.type !== 'position' && c.type !== 'select' && c.type !== 'remove')
+    if (safe.length) rawOnNodesChange(safe)
+  }, [rawOnNodesChange])
 
   const load = useCallback(async (force = false, probesOverride?: boolean) => {
     const probes = probesOverride ?? includeProbesRef.current
@@ -292,65 +366,59 @@ function App() {
     })
   }, [])
 
-  const previousIds = useRef(new Set<string>())
-  const prevFilter = useRef({ all, includeProbes })
-  const prevExpanded = useRef(expanded)
+  const fitSafeViewport = useCallback((arranged: FlowNode[]) => {
+    if (!flow) return
+    const rect = mainRef.current?.getBoundingClientRect()
+    const vw = rect?.width || window.innerWidth
+    const vh = rect?.height || Math.max(300, window.innerHeight - 90)
+    void flow.setViewport(computeSafeViewport(arranged, vw, vh))
+  }, [flow])
 
-  const align = useCallback((reset: boolean, targetProjects = projects, targetExpanded = expanded) => {
-    const arranged = arrange(targetProjects, targetExpanded)
-    setNodes(arranged)
-    if (reset && flow) {
-      const rect = mainRef.current?.getBoundingClientRect()
-      const vw = rect?.width || window.innerWidth
-      const vh = rect?.height || Math.max(300, window.innerHeight - 90)
-      void flow.setViewport(computeSafeViewport(arranged, vw, vh))
-    }
-  }, [projects, expanded, flow, setNodes])
+  const hadNodes = useRef(false)
+  const prevFilter = useRef({ all, includeProbes })
 
   useLayoutEffect(() => {
     if (!flow) return
+    // Always apply fresh deterministic layout coordinates from arrange(); never retain dragged positions.
     const nextArranged = arrange(projects, expanded)
-    const nextMap = new Map(nextArranged.map(n => [n.id, n]))
-    const nextIds = new Set(nextMap.keys())
+    setNodes(nextArranged)
     const filterChanged = prevFilter.current.all !== all || prevFilter.current.includeProbes !== includeProbes
-    const expandedChanged = prevExpanded.current !== expanded
-    const firstLoad = !previousIds.current.size && nextIds.size > 0
-    const structureChanged = nextIds.size !== previousIds.current.size || [...nextIds].some(id => !previousIds.current.has(id))
-
+    const firstLoad = !hadNodes.current && nextArranged.length > 0
     if (firstLoad || filterChanged) {
-      align(true, projects, expanded)
-    } else if (expandedChanged || structureChanged) {
-      setNodes(nextArranged)
-    } else {
-      // Preserve user zoom/pan and manually dragged node coordinates across polling updates.
-      setNodes(current => current.filter(n => nextMap.has(n.id)).map(n => {
-        const fresh = nextMap.get(n.id)!
-        return { ...n, data: fresh.data } as FlowNode
-      }))
+      fitSafeViewport(nextArranged)
     }
-    previousIds.current = nextIds
+    hadNodes.current = nextArranged.length > 0
     prevFilter.current = { all, includeProbes }
-    prevExpanded.current = expanded
     if (!task) select('')
-  }, [projects, expanded, all, includeProbes, flow, align, setNodes, task])
+  }, [projects, expanded, all, includeProbes, flow, fitSafeViewport, setNodes, task])
 
-  async function act(action: Operation) {
+  const act = useCallback(async (action: Operation, decisionId?: string) => {
     if (busy) return
     setBusy(true)
     try {
-      const result = action === 'queue' ? await rpc.request('canvas.openQueue')
-        : action === 'chat' ? await rpc.request('canvas.openChat', { projectId: task!.projectId })
-        : await rpc.request('canvas.taskAction', { taskId: task!.id, action })
-      await load(true)
+      const result = action === 'queue'
+        ? await rpc.request('canvas.openQueue', decisionId ? { decisionId } : undefined)
+        : action === 'chat'
+          ? await rpc.request('canvas.openChat', { projectId: task!.projectId })
+          : await rpc.request('canvas.taskAction', { taskId: task!.id, action })
+      if (action !== 'queue') await load(true)
       notify(result.message)
     } catch {
       notify('操作未完成，请核对任务状态和内核连接')
       void load()
     } finally { setBusy(false) }
-  }
+  }, [busy, load, task])
 
-  const contextValue = useMemo(() => ({ selectedId: selected, selectTask: select, toggleExpand }), [selected, toggleExpand])
+  const openDecision = useCallback((decisionId?: string) => {
+    void act('queue', decisionId)
+  }, [act])
+
+  const contextValue = useMemo(
+    () => ({ selectedId: selected, selectTask: select, toggleExpand, openDecision }),
+    [selected, toggleExpand, openDecision]
+  )
   const totals = state?.totals
+  const decisionCount = totals?.decisions ?? 0
   const idle = (state?.projects.length ?? 0) - projects.length
   const online = !!state?.connected && !failure
   const canToggleProbes = all && ((state?.hiddenProbes ?? 0) > 0 || showProbes)
@@ -358,9 +426,15 @@ function App() {
   return <CanvasContext.Provider value={contextValue}>
     <header>
       <div className="metrics">
-        <span className="running"><i/>运行/验收 <b>{totals?.running ?? '–'}</b></span>
+        <span className="running"><i/>进行中 <b>{totals?.running ?? '–'}</b></span>
+        <button
+          className={decisionCount > 0 ? 'decision decisionActive' : 'decisionQuiet'}
+          onClick={() => openDecision()}
+          title={decisionCount > 0 ? '打开队列处理待拍板事项' : '打开项目待处理队列'}
+        >
+          <i/>等你拍板 <b>{totals?.decisions ?? '–'}</b>
+        </button>
         <span className="queued"><i/>排队 <b>{totals?.queued ?? '–'}</b></span>
-        <button className="decision" onClick={() => act('queue')} title="去队列处理决策卡"><i/>待决策 <b>{totals?.decisions ?? '–'}</b></button>
         <span className="done"><i/>今日已交付 <b>{totals?.delivered ?? '–'}</b></span>
       </div>
       <div className="tools">
@@ -378,8 +452,7 @@ function App() {
             title="默认隐藏系统只读冒烟探测任务，可在此临时展开"
           >含系统冒烟</button>
         )}
-        <button onClick={() => align(true)}><Icon name="align"/>自动对齐</button>
-        <button onClick={() => flow?.fitView({ padding: { top: '16px', right: '20px', bottom: '86px', left: '20px' }, maxZoom: 1, duration: 260 })}><Icon name="fit"/>适配视野</button>
+        <button onClick={() => fitSafeViewport(arrange(projects, expanded))}><Icon name="fit"/>适配视野</button>
         <button onClick={() => load(true)}><Icon name="refresh"/>立即刷新</button>
       </div>
       <div className={'sync ' + (online ? 'done' : 'decision')}><i/>{online ? '内核在线' : failure || state ? '内核离线' : '连接中'}
@@ -398,7 +471,10 @@ function App() {
           else select('')
         }}
         onPaneClick={() => select('')}
+        nodesDraggable={false}
         nodesConnectable={false}
+        elementsSelectable={false}
+        panOnDrag={true}
         edgesFocusable={false}
         deleteKeyCode={null}
         minZoom={0.2}

@@ -368,3 +368,45 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
   panel.render()
   assert.match(root.innerHTML, /读不到 Orca 的模型目录/)
 })
+
+test('收到 queue.focus 事件后无论当前在哪一页都自动切回待处理队列并刷新', async () => {
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  const listeners = new Map<string, (payload: unknown) => void>()
+  const requests: unknown[][] = []
+  const panel = runInNewContext(script + '\n({ loadView, ui });', {
+    document: { addEventListener() {}, getElementById: (id: string) => id === 'app' ? root : null },
+    window: {
+      orca: {
+        on() {},
+        plugin: {
+          on(event: string, fn: (payload: unknown) => void) { listeners.set(event, fn) },
+          request(name: string, input: unknown) {
+            requests.push([name, input])
+            return Promise.resolve({
+              tab: (input as { tab?: string })?.tab || 'queue',
+              activeCount: 1, page: 0, projects: [],
+              activeQueue: [{
+                source: 'kernel', decisionId: 'd-focus', number: -1, title: '聚焦卡片',
+                question: '现在拍板吗？', summary: '背景', projectName: '示例项目',
+                kind: 'decide', at: 0, replies: [{ label: '确认', recommended: true }], decisionCount: 1
+              }]
+            })
+          }
+        }
+      }
+    },
+    setInterval() {}
+  })
+  panel.ui.selectedTab = 'projects'
+  await panel.loadView()
+  assert.equal(panel.ui.tab, 'projects')
+  const onFocus = listeners.get('queue.focus')
+  assert.ok(onFocus)
+  onFocus!({ decisionId: 'd-focus' })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(panel.ui.selectedTab, 'queue')
+  assert.equal(panel.ui.tab, 'queue')
+  assert.match(root.innerHTML, /现在拍板吗？/)
+})

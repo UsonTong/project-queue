@@ -403,6 +403,7 @@ export function createWorker(
     let projectArchived: string[] = []
     let source = emptySources()
     let resolvedHome: string | undefined
+    let focusedDecisionId = ''
     let state: QueueLocalState, snapshot: Snapshot
     let refreshing: Promise<Snapshot> | undefined
     const storageKey = 'queueState'
@@ -478,6 +479,15 @@ export function createWorker(
         }
         if (mode === 'kernel' && !kernelStatus.connected && kernelStatus.error) next.warnings.push(kernelStatus.error)
         if (truncated) next.warnings.push('内核的决策列表已达返回上限，处理当前卡片后会继续同步。')
+      }
+      if (focusedDecisionId) {
+        const focusedIndex = next.activeQueue.findIndex(c => c.decisionId === focusedDecisionId)
+        if (focusedIndex > 0) {
+          const [card] = next.activeQueue.splice(focusedIndex, 1)
+          next.activeQueue.unshift(card)
+        } else if (focusedIndex < 0 && kernelStatus?.connected) {
+          focusedDecisionId = ''
+        }
       }
       const current = commit(next, force)
       return enqueueWrite(() => syncHost(current)).then(() => snapshot)
@@ -893,6 +903,7 @@ export function createWorker(
             ledger.decisions = ledger.decisions.filter(decision => decision.id !== card.decisionId)
             kernelStatus.pendingDecisions = Math.max(0, kernelStatus.pendingDecisions - 1)
           }
+          if (card.decisionId === focusedDecisionId) focusedDecisionId = ''
           delete state.tailOrder[cardKey(card, bot)]
           for (const item of source.items.filter(item => item.decisionId === card.decisionId && validNumber(item))) {
             state.pendingHandled[itemKey(Number(item.number), belongsTo(item, bot), bot)] = {
@@ -1075,7 +1086,11 @@ export function createWorker(
       history = new CanvasHistory()
     }
     function buildCanvas(data: KernelLedger, at: number, includeProbes: boolean, error?: string): CanvasState {
-      const next = canvasState(data, history, at, snapshot.projects, { includeProbes })
+      const next = canvasState(data, history, at, snapshot.projects, {
+        includeProbes,
+        botItems: source.items,
+        frontBotName: bot
+      })
       if (error) next.error = error
       canvasIncludeProbes = includeProbes
       canvas = next
@@ -1138,9 +1153,36 @@ export function createWorker(
         return { message: action === 'defer' ? '已排到队尾' : action === 'pause' ? '已暂停任务' : '已恢复任务' }
       })
     }
-    async function openQueue() {
-      if (!simulated) await deliver(['plugin', 'open', 'local.project-queue', '--panel', 'project-queue', '--json'])
-      return '已打开项目待处理队列'
+    async function openQueue(decisionId?: string): Promise<{ message: string; opened: boolean; focused: boolean }> {
+      const targetId = str(decisionId)
+      let focused = false
+      if (targetId) {
+        focusedDecisionId = targetId
+        delete state.tailOrder['kernel/' + targetId]
+        const existsInQueue = snapshot.activeQueue.some(c => c.decisionId === targetId)
+        focused = true
+        if (existsInQueue) {
+          await publish(true)
+        } else {
+          refreshAfterAction()
+        }
+      }
+      try { postPanel('queue.focus', targetId ? { decisionId: targetId } : {}) }
+      catch (error) { if (!stopped) orca.log('队列聚焦推送失败：' + errorText(error)) }
+
+      let opened = true
+      if (!simulated) {
+        try {
+          await deliver(['plugin', 'open', 'local.project-queue', '--panel', 'project-queue', '--json'])
+        } catch (error) {
+          opened = false
+          if (!stopped) orca.log('跨面板打开队列降级：' + errorText(error))
+        }
+      }
+      const message = opened
+        ? (targetId ? '已定位该决策卡，可直接在队列拍板' : '已打开项目待处理队列')
+        : (targetId ? '已定位该决策卡，请点顶栏「项目待处理队列」直接拍板' : '已切好队列视图，请点顶栏「项目待处理队列」查看')
+      return { message, opened, focused }
     }
 
     await refresh()
@@ -1156,7 +1198,7 @@ export function createWorker(
       }),
       handlePanel('canvas.refresh', input => refreshCanvas(input?.includeProbes === true)),
       handlePanel('canvas.taskAction', taskAction),
-      handlePanel('canvas.openQueue', async () => ({ message: await openQueue() })),
+      handlePanel('canvas.openQueue', input => openQueue(input?.decisionId)),
       handlePanel('canvas.openChat', ({ projectId }) => interact('canvas/chat', async () => {
         const project = snapshot.projects.find(p => p.projectId === projectId || p.kernelProjectIds?.includes(projectId))
         const target = project?.primaryChatId || await frontChat()
@@ -1189,6 +1231,7 @@ export function createWorker(
             }
           }
         }
+        if (card.decisionId && card.decisionId === focusedDecisionId) focusedDecisionId = ''
         deferItem(state, cardKey(card, bot), clock())
         return publishAction()
       })),
@@ -1221,7 +1264,7 @@ export function createWorker(
         if (!simulated) await run(['bot', 'chats', 'open', chatId, '--bot', belongsTo(matches[0], bot), '--focus', '--json'])
         return { message: '已打开项目对话' }
       })),
-      orca.commands.register('project-queue.open', openQueue),
+      orca.commands.register('project-queue.open', async () => (await openQueue()).message),
       orca.commands.register('project-queue.refresh', async () => {
         const updated = await refresh()
         return '待处理 ' + updated.activeQueue.length + ' 条'

@@ -21,13 +21,14 @@ body {
   --blue: #58a6ff;
   --green: #38c996;
   --violet: #a78bfa;
-  --gold: #f0b44c;
+  --gold: #f59e0b;
+  --slate: #8298b2;
   --red: #f87171;
   --map-running: var(--blue);
   --map-done: var(--green);
   --map-queued: var(--violet);
   --map-decision: var(--gold);
-  --map-paused: var(--sub);
+  --map-paused: var(--slate);
   --map-failed: var(--red);
   color: var(--ink);
   background: var(--base);
@@ -43,7 +44,8 @@ html.light body, html[data-theme="light"] body {
   --blue: #1668c4;
   --green: #0b8461;
   --violet: #6d48ba;
-  --gold: #a86208;
+  --gold: #c26a06;
+  --slate: #5c728a;
   --red: #c23842;
 }
 
@@ -55,7 +57,7 @@ button:disabled { opacity: .48; cursor: wait }
 button:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px }
 h2, h3, h4, p { margin: 0 }
 
-button, header, footer, .tools, .switch, .metrics, .metrics span, .sync, .laneTitle, .badge, .line, small, .actions, .deliveredHead, .liveBox, .stat {
+button, header, footer, .tools, .switch, .metrics, .metrics span, .sync, .laneTitle, .badge, .line, small, .actions, .deliveredHead, .stat, .footMeta {
   display: flex; align-items: center; gap: 6px;
 }
 
@@ -67,8 +69,19 @@ footer span, code { white-space: nowrap; overflow: hidden; text-overflow: ellips
 
 .metrics { gap: 18px; white-space: nowrap; color: var(--sub) }
 .metrics b { font: 600 16px var(--mono); color: var(--ink-strong); margin-left: 2px }
-.metrics button { padding: 3px 4px; color: var(--sub) }
+.metrics button { padding: 3px 6px; color: var(--sub); border: 1px solid transparent }
 .metrics button:hover { color: var(--ink) }
+.metrics button.decisionActive {
+  color: var(--gold);
+  background: color-mix(in srgb, var(--gold) 13%, transparent);
+  border-color: color-mix(in srgb, var(--gold) 36%, transparent);
+  font-weight: 600;
+}
+.metrics button.decisionActive b { color: var(--gold) }
+.metrics button.decisionQuiet { color: var(--sub) }
+.metrics button.decisionQuiet i { background: var(--line-strong) }
+.metrics button.decisionQuiet b { color: var(--sub); font-weight: 500 }
+
 .sync { white-space: nowrap; color: var(--sub) }
 .switch { background: var(--base); border: 1px solid var(--line); border-radius: var(--round); padding: 2px; margin-right: 4px; gap: 2px; color: var(--sub) }
 .switch button { padding: 4px 10px; font-size: 12px }
@@ -80,7 +93,7 @@ time, small { font: 11.5px var(--mono); color: var(--sub) }
 .running { --tone: var(--blue) }
 .done { --tone: var(--green) }
 .queued { --tone: var(--violet) }
-.paused { --tone: var(--sub) }
+.paused { --tone: var(--slate) }
 .decision { --tone: var(--gold) }
 .failed { --tone: var(--red) }
 
@@ -112,8 +125,8 @@ i { width: 7px; height: 7px; border-radius: 50%; background: var(--tone); displa
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 8px;
-  padding: 14px 14px 14px 16px;
+  gap: 10px;
+  padding: 16px 14px 16px 16px;
   border-right: 1px solid var(--line-soft);
   background: color-mix(in srgb, var(--base) 26%, transparent);
 }
@@ -121,7 +134,7 @@ i { width: 7px; height: 7px; border-radius: 50%; background: var(--tone); displa
   align-items: flex-start;
   gap: 7px;
   font-size: 14.5px;
-  line-height: 1.3;
+  line-height: 1.32;
   color: var(--ink-strong);
 }
 .laneTitle svg { color: var(--sub); flex: none; margin-top: 2px }
@@ -133,7 +146,6 @@ i { width: 7px; height: 7px; border-radius: 50%; background: var(--tone); displa
   overflow: hidden;
   overflow-wrap: anywhere;
 }
-.laneEnv { display: flex }
 code {
   font: 11px var(--mono);
   background: color-mix(in srgb, var(--ink) 6%, transparent);
@@ -144,8 +156,7 @@ code {
 .laneStats {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  margin-top: 2px;
+  gap: 6px;
   font-size: 12px;
 }
 .stat { color: var(--ink-soft); gap: 6px }
@@ -154,7 +165,7 @@ code {
 .stat.muted { color: var(--sub) }
 .stat.muted i { background: var(--line-strong); animation: none }
 .stat.muted b { color: var(--sub); font-weight: 500 }
-.stat.decision { color: var(--gold) }
+.stat.decision { color: var(--gold); font-weight: 600 }
 .stat.decision b { color: var(--gold) }
 
 .laneTrack {
@@ -176,6 +187,7 @@ code {
   background: color-mix(in srgb, var(--green) 5%, var(--card-compact));
   padding: 9px 11px;
   gap: 6px;
+  overflow: hidden;
 }
 .deliveredHead {
   font-size: 12px;
@@ -240,8 +252,12 @@ article.card {
   flex-direction: column;
   border-radius: var(--round);
   cursor: pointer;
+  overflow: hidden;
   transition: border-color .14s, box-shadow .14s, background .14s;
 }
+.react-flow__node { cursor: grab }
+.react-flow__node:active { cursor: grabbing }
+.react-flow__node-task, .react-flow__node-overflow { cursor: pointer }
 .line { justify-content: space-between; gap: 8px }
 .badge {
   border-radius: 999px;
@@ -255,24 +271,30 @@ article.card {
 }
 .badge i { width: 6px; height: 6px }
 
-/* ── A-Tier: Focus Hero Card (Running / Verifying / Reviewing / Decision) ── */
+/* ── A-Tier: Focus Hero Card (Running / Decision / Background) ── */
 article.focus {
   position: relative;
   background: var(--card-focus);
-  border: 1px solid color-mix(in srgb, var(--tone) 60%, var(--line));
+  border: 1px solid color-mix(in srgb, var(--tone) 58%, var(--line));
   border-left: 3.5px solid var(--tone);
-  box-shadow: 0 4px 18px rgba(0, 0, 0, .24), 0 0 0 1px color-mix(in srgb, var(--tone) 18%, transparent);
-  padding: 12px 14px 11px 14px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, .24), 0 0 0 1px color-mix(in srgb, var(--tone) 16%, transparent);
+  padding: 11px 14px 10px 14px;
   gap: 7px;
 }
-article.focus:hover, article.focus.isSelected, .selected article.focus {
+article.focus.isBackground, article.focus.paused {
+  background: color-mix(in srgb, var(--slate) 6%, var(--surface));
+  border-color: color-mix(in srgb, var(--slate) 38%, var(--line));
+  border-left: 3.5px solid var(--slate);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, .18);
+}
+article.focus:hover, article.focus.isSelected {
   border-color: var(--tone);
   box-shadow: 0 6px 22px rgba(0, 0, 0, .28), 0 0 0 2px color-mix(in srgb, var(--tone) 26%, transparent);
 }
 .focusTitle {
-  font-size: 14px;
-  line-height: 1.38;
-  min-height: 38px;
+  font-size: 13.5px;
+  line-height: 1.35;
+  min-height: 36px;
   font-weight: 650;
   color: var(--ink-strong);
   display: -webkit-box;
@@ -282,19 +304,52 @@ article.focus:hover, article.focus.isSelected, .selected article.focus {
   overflow-wrap: anywhere;
 }
 .liveBox {
+  display: flex;
+  align-items: center;
   gap: 7px;
-  padding: 5px 9px;
+  padding: 6px 9px;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--tone) 15%, var(--base));
-  border: 1px solid color-mix(in srgb, var(--tone) 32%, transparent);
+  background: color-mix(in srgb, var(--tone) 14%, var(--base));
+  border: 1px solid color-mix(in srgb, var(--tone) 30%, transparent);
   color: color-mix(in srgb, var(--tone) 42%, var(--ink-strong));
   font-size: 12px;
   font-weight: 550;
-  line-height: 1.3;
+  line-height: 1.35;
   min-width: 0;
 }
+article.focus.isBackground .liveBox, article.focus.paused .liveBox {
+  background: color-mix(in srgb, var(--slate) 11%, var(--base));
+  border-color: color-mix(in srgb, var(--slate) 26%, transparent);
+  color: var(--ink-soft);
+}
+.liveBox.multiline { align-items: flex-start }
+.liveBox.multiline i { margin-top: 5px }
 .liveBox i { width: 6px; height: 6px }
-.liveBox span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.liveText {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.liveBox span {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.liveSub {
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.32;
+  color: var(--sub);
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
 
 .steps { display: flex; gap: 6px; margin-top: 1px }
 .steps span { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px }
@@ -314,24 +369,44 @@ article.focus:hover, article.focus.isSelected, .selected article.focus {
 .steps .reached em { color: color-mix(in srgb, var(--ink) 74%, var(--sub)) }
 .steps [aria-current] em { color: var(--tone); font-weight: 700 }
 
-.focusFoot { margin-top: auto }
+.focusFoot { margin-top: auto; min-height: 24px }
+.footMeta { min-width: 0; flex: 1; overflow: hidden }
 .modelChip {
-  max-width: 68%;
+  max-width: 100%;
   font-size: 11px;
   padding: 2px 7px;
   color: var(--ink-soft);
   background: color-mix(in srgb, var(--ink) 7%, transparent);
 }
-.repoTag { max-width: 32%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.repoTag { max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.decideBtn {
+  flex: none;
+  padding: 3px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 6px;
+  color: #1a1204;
+  background: var(--gold);
+  border: 1px solid color-mix(in srgb, var(--gold) 85%, #ffffff 15%);
+}
+html.light body .decideBtn, html[data-theme="light"] body .decideBtn { color: #ffffff }
+.decideBtn:hover {
+  color: #1a1204;
+  background: color-mix(in srgb, var(--gold) 88%, #ffffff 12%);
+}
+html.light body .decideBtn:hover, html[data-theme="light"] body .decideBtn:hover {
+  color: #ffffff;
+  background: color-mix(in srgb, var(--gold) 86%, #000000 14%);
+}
 
 /* ── B-Tier: Compact Queued / Paused / Failed Card (Right) ── */
 article.compact {
   background: var(--card-compact);
   border: 1px solid var(--line);
-  padding: 9px 12px;
-  gap: 6px;
+  padding: 10px 12px;
+  gap: 7px;
 }
-article.compact:hover, article.compact.isSelected, .selected article.compact {
+article.compact:hover, article.compact.isSelected {
   border-color: color-mix(in srgb, var(--tone) 75%, var(--line));
   background: color-mix(in srgb, var(--tone) 6%, var(--surface));
 }
@@ -344,7 +419,7 @@ article.compact .badge {
 .compactHead { min-height: 18px }
 .compactTitle {
   font-size: 12.5px;
-  line-height: 1.38;
+  line-height: 1.4;
   font-weight: 500;
   color: var(--ink-soft);
   display: -webkit-box;
@@ -401,7 +476,7 @@ article.compact .badge {
 .blank, output { position: absolute; top: 42%; left: 50%; transform: translateX(-50%); color: var(--sub); pointer-events: none }
 output {
   top: 14px;
-  z-index: 10;
+  z-index: 30;
   background: var(--surface);
   color: var(--ink);
   padding: 9px 14px;
@@ -429,19 +504,74 @@ aside {
 @keyframes enter { from { transform: translateX(100%) } }
 h2 { font-size: 16.5px; line-height: 1.4; margin: 12px 0 6px; color: var(--ink-strong) }
 .drawerSub, dt { color: var(--sub); font-size: 12px }
-aside .steps { margin: 18px 0 14px }
+aside .steps { margin: 16px 0 14px }
 aside .steps em { font-size: 11.5px }
-.drawerLive { margin-bottom: 14px; padding: 7px 10px }
-.drawerLive span { white-space: normal }
-dl { font-size: 12px; border-block: 1px solid var(--line); padding: 10px 0; margin: 16px 0 }
-dl div { display: flex; padding: 5px 0; gap: 8px }
-dt { flex: 0 0 72px }
-dd { margin: 0; font-family: var(--mono); color: var(--ink-soft) }
+.drawerLive { margin: 14px 0; padding: 8px 10px }
+.drawerLive span, .drawerLive .liveSub { -webkit-line-clamp: unset; display: block; white-space: normal }
+.drawerActions { margin: 12px 0 4px }
 .actions { flex-wrap: wrap; gap: 8px }
 .actions button { border: 1px solid var(--line); background: var(--soft); padding: 6px 11px; font-size: 12.5px }
 .actions button:hover { background: var(--hover); border-color: var(--line-strong) }
-h4 { margin: 22px 0 10px; font-size: 13px; color: var(--ink-strong) }
+.actions button.primaryDecide {
+  background: var(--gold);
+  border-color: var(--gold);
+  color: #1a1204;
+  font-weight: 600;
+}
+html.light body .actions button.primaryDecide, html[data-theme="light"] body .actions button.primaryDecide { color: #ffffff }
+.actions button.primaryDecide:hover {
+  background: color-mix(in srgb, var(--gold) 88%, #ffffff 12%);
+  color: #1a1204;
+}
+html.light body .actions button.primaryDecide:hover, html[data-theme="light"] body .actions button.primaryDecide:hover {
+  color: #ffffff;
+  background: color-mix(in srgb, var(--gold) 86%, #000000 14%);
+}
+
+.decisionCardBox {
+  margin: 14px 0;
+  padding: 10px 12px;
+  border-radius: var(--round);
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--base) 52%, transparent);
+}
+.decisionCardBox h4 { margin: 0 0 6px; font-size: 12.5px; color: var(--ink-strong) }
+.decisionQuestion { font-size: 12.5px; line-height: 1.48; color: var(--ink-soft) }
+.decisionOpts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px }
+.decisionOpt {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--ink-soft);
+}
+
+h4 { margin: 18px 0 8px; font-size: 13px; color: var(--ink-strong) }
 .event { display: flex; align-items: baseline; gap: 12px; padding: 6px 0; font-size: 12.5px; color: var(--ink-soft) }
+
+.techDetails {
+  margin-top: 18px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.techDetails summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--sub);
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.techDetails summary::before { content: '▸'; font-size: 11px; transition: transform .14s }
+.techDetails[open] summary::before { transform: rotate(90deg) }
+.techDetails summary:hover { color: var(--ink) }
+dl { font-size: 12px; padding: 8px 0 0; margin: 6px 0 0 }
+dl div { display: flex; padding: 4px 0; gap: 8px }
+dt { flex: 0 0 72px }
+dd { margin: 0; font-family: var(--mono); color: var(--ink-soft) }
 
 @media (max-width: 1100px) {
   header { gap: 8px; padding: 8px 12px }

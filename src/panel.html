@@ -2527,6 +2527,15 @@ document.addEventListener('keydown', (e) => {
 });
 
 window.orca.plugin.on('queue.updated', (upd) => { void acceptUpdate(upd); });
+window.orca.plugin.on('queue.focus', () => {
+  ui.omOpen = null;
+  ui.omSearch = '';
+  ui.ddOpen = null;
+  ui.selectedTab = 'queue';
+  ui.returnTab = null;
+  ui.error = '';
+  void loadView().catch(err => { ui.error = String(err); render(); });
+});
 window.orca.on('theme', () => { render(); });
 if (typeof window.addEventListener === 'function') {
   window.addEventListener('resize', positionPopovers);
