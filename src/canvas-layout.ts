@@ -6,8 +6,8 @@ export type TaskTier = 'focus' | 'compact'
 
 export type GroupNode = Node<{ project: CanvasProject; headerWidth: number }, 'project'>
 export type DeliveredNode = Node<{ project: CanvasProject; tasks: CanvasTask[] }, 'delivered'>
-export type TaskNode = Node<{ task: CanvasTask; tier: TaskTier; queueIndex?: number; showRepo?: boolean }, 'task'>
-export type OverflowNode = Node<{ projectId: string; hiddenCount: number; expanded: boolean }, 'overflow'>
+export type TaskNode = Node<{ task: CanvasTask; tier: TaskTier; fullHeight?: boolean; queueIndex?: number; showRepo?: boolean }, 'task'>
+export type OverflowNode = Node<{ projectId: string; hiddenCount: number; expanded: boolean; fullHeight?: boolean }, 'overflow'>
 export type FlowNode = GroupNode | DeliveredNode | TaskNode | OverflowNode
 
 export const LANE_HEADER_W = 184
@@ -15,24 +15,28 @@ export const LANE_PAD_X = 14
 export const LANE_PAD_Y = 12
 export const LANE_GAP = 12
 export const ZONE_GAP = 32
-export const CARD_GAP_X = 10
+export const CARD_GAP_X = 12
 export const CARD_GAP_Y = 12
 
-export const FOCUS_W = 356
-export const FOCUS_H = 204
-export const COMPACT_W = 246
-export const COMPACT_H = 96 // 2 rows: 96 + 12 + 96 = 204 === FOCUS_H
-export const DELIVERED_W = 238
-export const DELIVERED_SOLO_W = 356
-export const DELIVERED_H_1 = 96
-export const DELIVERED_H_2 = 148
-export const EMPTY_LANE_W = 420
-export const EMPTY_LANE_H = 108
+// Strict uniform grid: every card column is 300px wide and 168px tall.
+// Stacked 2-row compact columns split 168px exactly: 78 + 12 + 78 = 168.
+export const CARD_W = 300
+export const CARD_H = 168
+export const FOCUS_W = CARD_W
+export const FOCUS_H = CARD_H
+export const COMPACT_W = CARD_W
+export const COMPACT_H = 78
+export const DELIVERED_W = CARD_W
+export const DELIVERED_SOLO_W = CARD_W
+export const DELIVERED_H_1 = CARD_H
+export const DELIVERED_H_2 = CARD_H
+export const EMPTY_LANE_W = LANE_HEADER_W + LANE_PAD_X * 2 + CARD_W
+export const EMPTY_LANE_H = CARD_H + LANE_PAD_Y * 2
 
 export const groupId = (p: CanvasProject) => 'project:' + p.id
 
-// Horizontal project swimlanes stacked vertically:
-// [Left: Project Header] | [Delivered Summary] -> [Active Focus Cards] -> [Compact Backlog 2-row Grid + Overflow]
+// Horizontal project swimlanes stacked vertically on a strict 300x168 uniform grid:
+// [Left: Project Header] | [Failed -> Delivered Summary] -> [Active Focus Cards] -> [Backlog Columns + Overflow]
 export function arrange(projects: CanvasProject[], expanded: ReadonlySet<string> = new Set()): FlowNode[] {
   const nodes: FlowNode[] = []
   let laneY = 0
@@ -43,25 +47,15 @@ export function arrange(projects: CanvasProject[], expanded: ReadonlySet<string>
     const showRepo = project.members.length > 1
     const hasLeft = done.length > 0 || failed.length > 0
     const hasFocus = focus.length > 0
-    const rightItems = visibleBacklog.length + (hasOverflow ? 1 : 0)
-    const hasRight = rightItems > 0
-
-    // Measure each horizontal zone so shorter zones vertically center cleanly.
-    const soloDelivered = done.length > 0 && !failed.length && !hasFocus && !hasRight
-    const deliveredW = soloDelivered ? DELIVERED_SOLO_W : DELIVERED_W
-    const deliveredH = done.length === 1 ? DELIVERED_H_1 : DELIVERED_H_2
-    const failedCols = failed.length > 0 ? Math.ceil(failed.length / 2) : 0
-    const failedH = failed.length >= 2 ? COMPACT_H * 2 + CARD_GAP_Y : failed.length === 1 ? COMPACT_H : 0
-    const leftH = Math.max(done.length > 0 ? deliveredH : 0, failedH)
-
-    const focusH = hasFocus ? FOCUS_H : 0
-    const rightRows = Math.min(2, rightItems)
-    const rightCols = rightItems > 0 ? Math.ceil(rightItems / 2) : 0
-    const rightH = rightRows === 2 ? COMPACT_H * 2 + CARD_GAP_Y : rightRows === 1 ? COMPACT_H : 0
-
+    const rightEntries: ({ kind: 'task'; task: CanvasTask; index: number } | { kind: 'overflow' })[] = [
+      ...visibleBacklog.map((task, index) => ({ kind: 'task' as const, task, index })),
+      ...(hasOverflow ? [{ kind: 'overflow' as const }] : [])
+    ]
+    const hasRight = rightEntries.length > 0
     const hasContent = hasLeft || hasFocus || hasRight
-    const minContentH = project.kernelProjectId ? 132 : 96
-    const contentH = hasContent ? Math.max(leftH, focusH, rightH, minContentH) : Math.max(EMPTY_LANE_H - LANE_PAD_Y * 2, minContentH)
+
+    // Every swimlane shares the exact same 168px slot height so all rows align flush top-to-bottom.
+    const contentH = CARD_H
     const laneH = contentH + LANE_PAD_Y * 2
 
     const parent = groupId(project)
@@ -73,107 +67,121 @@ export function arrange(projects: CanvasProject[], expanded: ReadonlySet<string>
       zones++
     }
 
-    // Zone 1: Left closed / delivered summary
+    // Helper: lay out a sequence of items into 300px columns of 168px total height.
+    // Pairs stack 78 + 12 + 78 = 168; a solo/orphan item fills the full 300x168 slot.
+    const placeColumnar = <T,>(
+      items: T[],
+      buildNode: (item: T, x: number, y: number, height: number, fullHeight: boolean) => FlowNode
+    ) => {
+      const cols = Math.ceil(items.length / 2)
+      for (let col = 0; col < cols; col++) {
+        const first = items[col * 2]
+        const second = items[col * 2 + 1]
+        const x = cursorX + col * (CARD_W + CARD_GAP_X)
+        if (second === undefined) {
+          children.push(buildNode(first, x, LANE_PAD_Y, CARD_H, true))
+        } else {
+          children.push(buildNode(first, x, LANE_PAD_Y, COMPACT_H, false))
+          children.push(buildNode(second, x, LANE_PAD_Y + COMPACT_H + CARD_GAP_Y, COMPACT_H, false))
+        }
+      }
+      cursorX += cols * CARD_W + Math.max(0, cols - 1) * CARD_GAP_X
+    }
+
+    // Zone 1: Failed cards leftmost, Delivered summary rightmost (immediately adjacent to Focus zone
+    // so Delivered -> Focus edges cross only the pure 32px ZONE_GAP and never cross a failed card).
     if (hasLeft) {
       advanceZone()
+      if (failed.length > 0) {
+        placeColumnar(failed, (task, x, y, height, fullHeight) => ({
+          id: taskId(task),
+          type: 'task',
+          parentId: parent,
+          width: CARD_W,
+          height,
+          position: { x, y },
+          data: { task, tier: 'compact', fullHeight, showRepo },
+          draggable: false,
+          selectable: false,
+          ariaLabel: task.title
+        }))
+      }
       if (done.length > 0) {
-        const y = LANE_PAD_Y + Math.round((contentH - deliveredH) / 2)
+        if (failed.length > 0) cursorX += CARD_GAP_X
         children.push({
           id: deliveredId(project),
           type: 'delivered',
           parentId: parent,
-          width: deliveredW,
-          height: deliveredH,
-          position: { x: cursorX, y },
+          width: CARD_W,
+          height: CARD_H,
+          position: { x: cursorX, y: LANE_PAD_Y },
           data: { project, tasks: done },
           draggable: false,
           selectable: false,
           ariaLabel: `${project.name} 已交付汇总`
         })
-        cursorX += deliveredW
-      }
-      if (failed.length > 0) {
-        if (done.length > 0) cursorX += CARD_GAP_X
-        const startY = LANE_PAD_Y + Math.round((contentH - failedH) / 2)
-        failed.forEach((task, index) => {
-          const col = Math.floor(index / 2)
-          const row = index % 2
-          children.push({
-            id: taskId(task),
-            type: 'task',
-            parentId: parent,
-            width: COMPACT_W,
-            height: COMPACT_H,
-            position: { x: cursorX + col * (COMPACT_W + CARD_GAP_X), y: startY + row * (COMPACT_H + CARD_GAP_Y) },
-            data: { task, tier: 'compact', showRepo },
-            draggable: false,
-            selectable: false,
-            ariaLabel: task.title
-          })
-        })
-        cursorX += failedCols * COMPACT_W + Math.max(0, failedCols - 1) * CARD_GAP_X
+        cursorX += CARD_W
       }
     }
 
-    // Zone 2: Center A-tier focus cards (running / verifying / reviewing / decision / background)
+    // Zone 2: Center Focus cards (300 x 168 uniform slots)
     if (hasFocus) {
       advanceZone()
-      const y = LANE_PAD_Y + Math.round((contentH - FOCUS_H) / 2)
       focus.forEach((task, index) => {
         children.push({
           id: taskId(task),
           type: 'task',
           parentId: parent,
-          width: FOCUS_W,
-          height: FOCUS_H,
-          position: { x: cursorX + index * (FOCUS_W + CARD_GAP_X), y },
-          data: { task, tier: 'focus', showRepo },
+          width: CARD_W,
+          height: CARD_H,
+          position: { x: cursorX + index * (CARD_W + CARD_GAP_X), y: LANE_PAD_Y },
+          data: { task, tier: 'focus', fullHeight: true, showRepo },
           draggable: false,
           selectable: false,
           ariaLabel: task.title
         })
       })
-      cursorX += focus.length * FOCUS_W + Math.max(0, focus.length - 1) * CARD_GAP_X
+      cursorX += focus.length * CARD_W + Math.max(0, focus.length - 1) * CARD_GAP_X
     }
 
-    // Zone 3: Right B-tier compact backlog (2-row columns + overflow toggle pill when > 3)
+    // Zone 3: Right Backlog / Waiting columns + Overflow pill (each column 300 x 168)
     if (hasRight) {
       advanceZone()
-      const startY = LANE_PAD_Y + Math.round((contentH - rightH) / 2)
-      visibleBacklog.forEach((task, index) => {
-        const col = Math.floor(index / 2)
-        const row = index % 2
-        children.push({
+      placeColumnar(rightEntries, (entry, x, y, height, fullHeight) => {
+        if (entry.kind === 'overflow') {
+          return {
+            id: overflowId(project),
+            type: 'overflow',
+            parentId: parent,
+            width: CARD_W,
+            height,
+            position: { x, y },
+            data: { projectId: project.id, hiddenCount, expanded: isExpanded, fullHeight },
+            draggable: false,
+            selectable: false,
+            ariaLabel: isExpanded ? '收起多余排队' : `展开其余 ${hiddenCount} 条排队`
+          }
+        }
+        const { task, index } = entry
+        return {
           id: taskId(task),
           type: 'task',
           parentId: parent,
-          width: COMPACT_W,
-          height: COMPACT_H,
-          position: { x: cursorX + col * (COMPACT_W + CARD_GAP_X), y: startY + row * (COMPACT_H + CARD_GAP_Y) },
-          data: { task, tier: 'compact', queueIndex: task.tone === 'queued' ? index + 1 : undefined, showRepo },
+          width: CARD_W,
+          height,
+          position: { x, y },
+          data: {
+            task,
+            tier: 'compact',
+            fullHeight,
+            queueIndex: task.tone === 'queued' ? index + 1 : undefined,
+            showRepo
+          },
           draggable: false,
           selectable: false,
           ariaLabel: task.title
-        })
+        }
       })
-      if (hasOverflow) {
-        const slot = visibleBacklog.length
-        const col = Math.floor(slot / 2)
-        const row = slot % 2
-        children.push({
-          id: overflowId(project),
-          type: 'overflow',
-          parentId: parent,
-          width: COMPACT_W,
-          height: COMPACT_H,
-          position: { x: cursorX + col * (COMPACT_W + CARD_GAP_X), y: startY + row * (COMPACT_H + CARD_GAP_Y) },
-          data: { projectId: project.id, hiddenCount, expanded: isExpanded },
-          draggable: false,
-          selectable: false,
-          ariaLabel: isExpanded ? '收起多余排队' : `展开其余 ${hiddenCount} 条排队`
-        })
-      }
-      cursorX += rightCols * COMPACT_W + Math.max(0, rightCols - 1) * CARD_GAP_X
     }
 
     const laneW = hasContent ? cursorX + LANE_PAD_X : EMPTY_LANE_W
@@ -197,8 +205,8 @@ export function arrange(projects: CanvasProject[], expanded: ReadonlySet<string>
 
 export type SafeMargins = { top?: number; right?: number; bottom?: number; left?: number; maxZoom?: number }
 
-// Compute a deterministic initial/aligned viewport that leaves clear breathing room
-// and guarantees zero overlap with bottom-right controls and MiniMap.
+// Compute a deterministic initial/aligned viewport that always keeps left swimlane headers
+// (project names & concurrency buttons) 100% visible (x >= left) and clears bottom-right controls.
 export function computeSafeViewport(
   nodes: FlowNode[],
   viewportWidth: number,
@@ -206,7 +214,7 @@ export function computeSafeViewport(
   margins: SafeMargins = {}
 ): Viewport {
   const lanes = nodes.filter(n => n.type === 'project')
-  if (!lanes.length || viewportWidth <= 0 || viewportHeight <= 0) return { x: 20, y: 18, zoom: 1 }
+  if (!lanes.length || viewportWidth <= 0 || viewportHeight <= 0) return { x: 16, y: 16, zoom: 1 }
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
   for (const lane of lanes) {
     minX = Math.min(minX, lane.position.x)
@@ -224,7 +232,8 @@ export function computeSafeViewport(
   const availW = Math.max(120, viewportWidth - left - right)
   const availH = Math.max(120, viewportHeight - top - bottom)
   const zoom = Math.max(0.2, Math.min(maxZoom, availW / contentW, availH / contentH))
-  const x = left + Math.max(0, (availW - contentW * zoom) / 2) - minX * zoom
-  const y = top + Math.max(0, Math.min(18, (availH - contentH * zoom) / 2)) - minY * zoom
+  const centeredX = left + Math.max(0, (availW - contentW * zoom) / 2) - minX * zoom
+  const x = Math.max(left, centeredX)
+  const y = Math.max(top, top + Math.max(0, Math.min(18, (availH - contentH * zoom) / 2)) - minY * zoom)
   return { x: Math.round(x), y: Math.round(y), zoom: Number(zoom.toFixed(4)) }
 }

@@ -184,17 +184,38 @@ function Delivered({ data: { project, tasks } }: NodeProps<DeliveredNode>) {
   </div>
 }
 
-function Task({ data: { task: t, tier, queueIndex, showRepo } }: NodeProps<TaskNode>) {
+function Task({ data: { task: t, tier, fullHeight, queueIndex, showRepo } }: NodeProps<TaskNode>) {
   const { selectedId, openDecision } = useContext(CanvasContext)
   const active = selectedId === t.id
+  const srcText = sourceLabel[t.source || 'kernel']
 
   if (tier === 'compact') {
     const compactLabel = queueIndex
       ? (t.status === 'rework_queued' ? `返工 #${queueIndex}` : t.source && t.source !== 'kernel' ? `${t.label} #${queueIndex}` : `排队 #${queueIndex}`)
       : t.label
-    const showNote = t.tone === 'paused' && Boolean(t.backgroundNote || (t.source && t.source !== 'kernel' && t.detail))
-    const compactNote = showNote ? (t.backgroundNote || t.detail) : ''
-    return <article className={'card compact ' + t.tone + (active ? ' isSelected' : '')}>
+    if (fullHeight) {
+      const summaryText = t.backgroundNote || (t.source && t.source !== 'kernel' ? (t.detail || t.spec?.doneMeans || '') : t.detail)
+      const rawModel = t.model || t.provider || ''
+      const modelChipText = rawModel && rawModel.trim().toLowerCase() !== srcText.trim().toLowerCase() ? rawModel : ''
+      return <article className={'card compact compactFull ' + t.tone + (active ? ' isSelected' : '')}>
+        <Handle type="target" position={Position.Left}/>
+        <div className="line compactHead">
+          <Badge label={compactLabel} tone={t.tone}/>
+          <small><Icon name="time" size={12}/>{t.elapsed}</small>
+        </div>
+        <h3 className="compactFullTitle" title={t.title}>{taskTitle(t)}</h3>
+        {summaryText && <p className="compactSummary" title={summaryText}>{summaryText}</p>}
+        <div className="line focusFoot">
+          <div className="footMeta">
+            <SourceChip source={t.source}/>
+            {modelChipText && <code className="modelChip">{modelChipText}</code>}
+            {showRepo && <small className="repoTag">{t.projectId}</small>}
+          </div>
+        </div>
+        <Handle type="source" position={Position.Right}/>
+      </article>
+    }
+    return <article className={'card compact compactHalf ' + t.tone + (active ? ' isSelected' : '')}>
       <Handle type="target" position={Position.Left}/>
       <div className="line compactHead">
         <Badge label={compactLabel} tone={t.tone}/>
@@ -203,8 +224,7 @@ function Task({ data: { task: t, tier, queueIndex, showRepo } }: NodeProps<TaskN
           <small>{t.elapsed}</small>
         </div>
       </div>
-      <h3 className={'compactTitle' + (compactNote ? ' singleLine' : '')} title={t.title}>{taskTitle(t)}</h3>
-      {compactNote && <p className="compactNote" title={compactNote}>{compactNote}</p>}
+      <h3 className="compactTitle" title={t.title}>{taskTitle(t)}</h3>
       <Handle type="source" position={Position.Right}/>
     </article>
   }
@@ -214,7 +234,8 @@ function Task({ data: { task: t, tier, queueIndex, showRepo } }: NodeProps<TaskN
   const isBot = Boolean(t.source && t.source !== 'kernel')
   const headline = liveActivityText(t)
   const subNote = isBackground ? t.backgroundNote : (isBot && t.tone === 'running' && t.spec?.doneMeans ? t.spec.doneMeans : '')
-  const modelText = t.model || t.provider || (isBackground ? '后台跟进中' : t.status === 'paused' ? '已暂挂' : '模型分配中')
+  const rawModelText = t.model || t.provider || (isBot ? '' : isBackground ? '后台跟进中' : t.status === 'paused' ? '已暂挂' : '模型分配中')
+  const modelText = rawModelText && rawModelText.trim().toLowerCase() !== srcText.trim().toLowerCase() ? rawModelText : ''
   return <article className={'card focus ' + t.tone + (isBackground ? ' isBackground' : '') + (active ? ' isSelected' : '')}>
     <Handle type="target" position={Position.Left}/>
     <div className="line">
@@ -233,7 +254,7 @@ function Task({ data: { task: t, tier, queueIndex, showRepo } }: NodeProps<TaskN
     <div className="line focusFoot">
       <div className="footMeta">
         <SourceChip source={t.source}/>
-        <code className="modelChip">{modelText}</code>
+        {modelText && <code className="modelChip">{modelText}</code>}
         {showRepo && <small className="repoTag">{t.projectId}</small>}
       </div>
       {isDecision && (
@@ -735,6 +756,8 @@ function App() {
   const [nodes, setNodes, rawOnNodesChange] = useNodesState<FlowNode>([])
   const [flow, setFlow] = useState<ReactFlowInstance<FlowNode>>()
   const mainRef = useRef<HTMLElement>(null)
+  const arrangedRef = useRef<FlowNode[]>([])
+  const userMovedRef = useRef(false)
   const generation = useRef(0)
   const syncing = useRef(false)
   const includeProbes = all && showProbes
@@ -829,7 +852,7 @@ function App() {
   }, [])
 
   const fitSafeViewport = useCallback((arranged: FlowNode[]) => {
-    if (!flow) return
+    if (!flow || !arranged.length) return
     const rect = mainRef.current?.getBoundingClientRect()
     const vw = rect?.width || window.innerWidth
     const vh = rect?.height || Math.max(300, window.innerHeight - 90)
@@ -843,16 +866,35 @@ function App() {
     if (!flow) return
     // Always apply fresh deterministic layout coordinates from arrange(); never retain dragged positions.
     const nextArranged = arrange(projects, expanded)
+    arrangedRef.current = nextArranged
     setNodes(nextArranged)
     const filterChanged = prevFilter.current.all !== all || prevFilter.current.includeProbes !== includeProbes
     const firstLoad = !hadNodes.current && nextArranged.length > 0
-    if (firstLoad || filterChanged) {
+    if (filterChanged) userMovedRef.current = false
+    if (firstLoad || filterChanged || !userMovedRef.current) {
       fitSafeViewport(nextArranged)
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (!userMovedRef.current && arrangedRef.current.length > 0) fitSafeViewport(arrangedRef.current)
+        })
+      }
     }
     hadNodes.current = nextArranged.length > 0
     prevFilter.current = { all, includeProbes }
     if (!task) select('')
   }, [projects, expanded, all, includeProbes, flow, fitSafeViewport, setNodes, task])
+
+  useEffect(() => {
+    const el = mainRef.current
+    if (!el || !flow || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => {
+      if (!userMovedRef.current && arrangedRef.current.length > 0) {
+        fitSafeViewport(arrangedRef.current)
+      }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [flow, fitSafeViewport])
 
   const setConcurrency = useCallback(async (projectId: string, maxConcurrency: number) => {
     if (concurrencyBusy[projectId]) return
@@ -971,7 +1013,7 @@ function App() {
           onClick={() => setDispatchOpen(true)}
           title="批量下发并行/串行任务或交给内核规划师自动拆单"
         ><Icon name="plus" size={13}/>批量派活</button>
-        <button onClick={() => fitSafeViewport(arrange(projects, expanded))}><Icon name="fit"/>适配视野</button>
+        <button onClick={() => { userMovedRef.current = false; fitSafeViewport(arrange(projects, expanded)) }}><Icon name="fit"/>适配视野</button>
         <button onClick={() => load(true)}><Icon name="refresh"/>立即刷新</button>
       </div>
       <div className={'sync ' + (online ? 'done' : 'decision')}><i/>{online ? '内核在线' : failure || state ? '内核离线' : '连接中'}
@@ -982,8 +1024,10 @@ function App() {
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
+        defaultViewport={{ x: 16, y: 16, zoom: 0.7 }}
         onNodesChange={onNodesChange}
         onInit={setFlow}
+        onMoveStart={event => { if (event) userMovedRef.current = true }}
         onNodeClick={(_, node) => {
           if (node.type === 'task') select(node.data.task.id)
           else if (node.type === 'overflow') toggleExpand(node.data.projectId)

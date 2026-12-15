@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
 import { connections, deliveredId, overflowId, swimlaneConnections, taskId } from './canvas-edges'
-import { arrange, CARD_GAP_X, COMPACT_H, computeSafeViewport, FOCUS_H, groupId, ZONE_GAP, type FlowNode } from './canvas-layout'
+import { arrange, CARD_GAP_X, CARD_H, CARD_W, COMPACT_H, computeSafeViewport, FOCUS_H, groupId, LANE_PAD_Y, ZONE_GAP, type FlowNode } from './canvas-layout'
 import { aggregate, emptySources, localState } from './queue-core'
 import { canvasState, CanvasHistory, describeTask, isProbeTask, parseVerdictEvidence, sanitizeReviewSummary, summarizeDecisionReason, summarizeWaitingNote } from './canvas-core'
 import type { KernelDecision, KernelProject, KernelTask } from './kernel-client'
@@ -592,4 +592,129 @@ test('全源任务聚合：融合内核与 UT/项目 Bot 活跃项、严格防�
       }
     }
   }
+})
+
+test('连线严格不穿过任何第三张卡片包围盒，3 并发宽泳道视口左对齐且项目头完整可见，Bot 卡不重复来源芯片', () => {
+  const pq = { ...project('project-queue'), maxConcurrency: 1 }
+  const aigc = { ...project('aigc-canvas-studio'), maxConcurrency: 3 }
+  const ledger = {
+    projects: [pq, aigc],
+    tasks: [
+      { ...task('pq-done', 'done', 'project-queue'), title: '今日已交付单', updatedAt: now - 60000 },
+      { ...task('pq-fail', 'failed', 'project-queue'), title: '历史失败单', updatedAt: now - 20000 },
+      { ...task('aigc-done-1', 'done', 'aigc-canvas-studio'), title: 'AIGC 交付 1', updatedAt: now - 120000 },
+      { ...task('aigc-done-2', 'done', 'aigc-canvas-studio'), title: 'AIGC 交付 2', updatedAt: now - 60000 },
+      { ...task('aigc-run-1', 'running', 'aigc-canvas-studio'), title: '并发任务 1' },
+      { ...task('aigc-run-2', 'running', 'aigc-canvas-studio'), title: '并发任务 2' },
+      { ...task('aigc-run-3', 'running', 'aigc-canvas-studio'), title: '并发任务 3' },
+      ...Array.from({ length: 6 }, (_, i) => ({
+        ...task('aigc-q-' + (i + 1), 'queued', 'aigc-canvas-studio'),
+        title: '排队 ' + (i + 1),
+        queueOrder: i + 1
+      }))
+    ],
+    decisions: []
+  }
+  const botItems = [
+    {
+      uid: 'u-237', number: 237, status: 'in_progress', __botName: 'UT',
+      title: 'project-queue v0.9.0 进行中',
+      links: [{ kind: 'dispatch', ref: 'ctx_237', state: 'working', agent: 'antigravity' }],
+      createdAt: now - 60000, updatedAt: now
+    },
+    {
+      uid: 'u-224', number: 224, status: 'needs_you', __botName: 'UT',
+      title: 'project-queue 决策卡',
+      question: { text: '怎么处理旧单？\n- 方案 A (recommended)' },
+      createdAt: now - 60000, updatedAt: now
+    }
+  ]
+
+  const state = canvasState(ledger, new CanvasHistory(), now, [], { botItems, frontBotName: '项目', utBotName: 'UT' })
+  const active = state.projects.filter(p => p.active)
+  const nodes = arrange(active)
+
+  // 1. project-queue 中 failed 位于 delivered 左侧，每条连线的水平/垂直包络绝不穿过任何第三张卡片
+  const pqLane = active.find(p => p.id === 'project-queue')!
+  const pqChildren = nodes.filter(n => n.parentId === groupId(pqLane))
+  const pqFailed = pqChildren.find(n => n.id === 'task:pq-fail')!
+  const pqDelivered = pqChildren.find(n => n.id === deliveredId(pqLane))!
+  assert.ok(pqFailed.position.x + (pqFailed.width ?? 0) <= pqDelivered.position.x, 'failed card must sit left of delivered summary')
+
+  for (const proj of active) {
+    const children = nodes.filter(n => n.parentId === groupId(proj))
+    const byId = new Map(children.map(n => [n.id, n]))
+    for (const edge of swimlaneConnections(proj, false)) {
+      const src = byId.get(edge.source)
+      const dst = byId.get(edge.target)
+      assert.ok(src && dst)
+      const x1 = src!.position.x + (src!.width ?? 0)
+      const y1 = src!.position.y + (src!.height ?? 0) / 2
+      const x2 = dst!.position.x
+      const y2 = dst!.position.y + (dst!.height ?? 0) / 2
+      const exMin = Math.min(x1, x2), exMax = Math.max(x1, x2)
+      const eyMin = Math.min(y1, y2), eyMax = Math.max(y1, y2)
+      for (const other of children) {
+        if (other.id === src!.id || other.id === dst!.id) continue
+        const ox1 = other.position.x, ox2 = ox1 + (other.width ?? 0)
+        const oy1 = other.position.y, oy2 = oy1 + (other.height ?? 0)
+        const crossesX = ox1 < exMax - 1 && ox2 > exMin + 1
+        const crossesY = oy1 <= eyMax + 1 && oy2 >= eyMin - 1
+        assert.equal(crossesX && crossesY, false, `edge ${edge.id} must not cross card ${other.id}`)
+      }
+    }
+  }
+
+  // 2. 宽 3 并发泳道在 1280 宽视口下保持左对齐（x >= 16），所有泳道左侧头完整在视口内
+  const vp = computeSafeViewport(nodes, 1280, 1200)
+  assert.ok(vp.x >= 16, `viewport.x (${vp.x}) must be >= 16`)
+  for (const lane of nodes.filter(n => n.type === 'project')) {
+    const leftPx = vp.x + lane.position.x * vp.zoom
+    assert.ok(leftPx >= 16, `lane ${lane.id} left edge ${leftPx} must stay inside viewport`)
+  }
+
+  // 3. 无 Worker 的 Bot 待办卡片 provider 为空，不再与 UT 来源标重复渲染两个 UT 芯片
+  const utNeedsYou = pqLane.tasks.find(t => t.itemNumber === 224)!
+  assert.equal(utNeedsYou.source, 'ut')
+  assert.equal(utNeedsYou.provider, '')
+  assert.equal(utNeedsYou.model, '')
+
+  // 4. 严格等宽等高网格（300×168）：所有一级卡片 width === 300，每列顶边 y === LANE_PAD_Y 且总高 === 168
+  assert.equal(CARD_W, 300)
+  assert.equal(CARD_H, 168)
+  for (const proj of active) {
+    const lane = nodes.find(n => n.id === groupId(proj))!
+    assert.equal(lane.height, CARD_H + LANE_PAD_Y * 2)
+    const children = nodes.filter(n => n.parentId === lane.id)
+    const byColX = new Map<number, FlowNode[]>()
+    for (const child of children) {
+      assert.equal(child.width, 300, `node ${child.id} must have width 300`)
+      const col = byColX.get(child.position.x) ?? []
+      col.push(child)
+      byColX.set(child.position.x, col)
+    }
+    for (const [colX, colNodes] of byColX) {
+      colNodes.sort((a, b) => a.position.y - b.position.y)
+      assert.equal(colNodes[0].position.y, LANE_PAD_Y, `column x=${colX} top must equal LANE_PAD_Y`)
+      const last = colNodes.at(-1)!
+      const totalH = (last.position.y + (last.height ?? 0)) - colNodes[0].position.y
+      assert.equal(totalH, 168, `column x=${colX} total height must equal 168`)
+    }
+  }
+
+  // 落单排队卡（例如 3 张排队无溢出）自动拉满 300×168，不留底部半截空洞
+  const oddProj = { ...project('odd-proj'), maxConcurrency: 1 }
+  const oddState = canvasState({
+    projects: [oddProj],
+    tasks: [
+      { ...task('o1', 'queued', 'odd-proj'), queueOrder: 1 },
+      { ...task('o2', 'queued', 'odd-proj'), queueOrder: 2 },
+      { ...task('o3', 'queued', 'odd-proj'), queueOrder: 3 }
+    ],
+    decisions: []
+  }, new CanvasHistory(), now, [])
+  const oddNodes = arrange(oddState.projects)
+  assert.equal(oddNodes.find(n => n.id === 'task:o1')?.height, 78)
+  assert.equal(oddNodes.find(n => n.id === 'task:o2')?.height, 78)
+  assert.equal(oddNodes.find(n => n.id === 'task:o3')?.height, 168)
 })

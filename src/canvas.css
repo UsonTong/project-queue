@@ -346,14 +346,14 @@ article.card {
   border-color: color-mix(in srgb, var(--violet) 28%, var(--line));
 }
 
-/* ── A-Tier: Focus Hero Card (Uniform 1px Semantic Border + Soft Shadow) ── */
+/* ── A-Tier: Focus Hero Card (300 x 168 Uniform Slot, 1px Semantic Border) ── */
 article.focus {
   position: relative;
   background: var(--card-focus);
   border: 1px solid color-mix(in srgb, var(--tone) 46%, var(--line));
   box-shadow: 0 3px 14px rgba(0, 0, 0, .20);
-  padding: 11px 14px 10px 14px;
-  gap: 7px;
+  padding: 9px 12px 8px 12px;
+  gap: 5px;
 }
 article.focus.decision {
   border: 1px solid color-mix(in srgb, var(--gold) 62%, var(--line));
@@ -369,9 +369,9 @@ article.focus:hover, article.focus.isSelected {
   box-shadow: 0 6px 20px rgba(0, 0, 0, .26), 0 0 0 1px color-mix(in srgb, var(--tone) 32%, transparent);
 }
 .focusTitle {
-  font-size: 13.5px;
-  line-height: 1.35;
-  min-height: 36px;
+  font-size: 13px;
+  line-height: 1.3;
+  min-height: 33px;
   font-weight: 650;
   color: var(--ink-strong);
   display: -webkit-box;
@@ -383,15 +383,15 @@ article.focus:hover, article.focus.isSelected {
 .liveBox {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 9px;
+  gap: 6px;
+  padding: 4px 8px;
   border-radius: 6px;
   background: color-mix(in srgb, var(--tone) 14%, var(--base));
   border: 1px solid color-mix(in srgb, var(--tone) 30%, transparent);
   color: color-mix(in srgb, var(--tone) 42%, var(--ink-strong));
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 550;
-  line-height: 1.35;
+  line-height: 1.3;
   min-width: 0;
 }
 article.focus.isBackground .liveBox, article.focus.paused .liveBox {
@@ -400,26 +400,29 @@ article.focus.isBackground .liveBox, article.focus.paused .liveBox {
   color: var(--ink-soft);
 }
 .liveBox.multiline { align-items: flex-start }
-.liveBox.multiline i { margin-top: 5px }
+.liveBox.multiline i { margin-top: 4px }
 .liveBox i { width: 6px; height: 6px }
 .liveText {
   min-width: 0;
   flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 .liveBox span {
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 1;
   -webkit-box-orient: vertical;
   overflow: hidden;
   overflow-wrap: anywhere;
 }
+article.focus.decision .liveBox span {
+  -webkit-line-clamp: 2;
+}
 .liveSub {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 400;
-  line-height: 1.32;
+  line-height: 1.28;
   color: var(--sub);
   display: -webkit-box;
   -webkit-line-clamp: 1;
@@ -428,25 +431,25 @@ article.focus.isBackground .liveBox, article.focus.paused .liveBox {
   overflow-wrap: anywhere;
 }
 
-.steps { display: flex; gap: 6px; margin-top: 1px }
-.steps span { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px }
+.steps { display: flex; gap: 5px; margin-top: 0 }
+.steps span { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px }
 .steps .bar {
   width: 100%;
-  height: 4px;
+  height: 3.5px;
   border-radius: 99px;
   background: color-mix(in srgb, var(--ink) 11%, transparent);
 }
 .steps .reached .bar { background: var(--tone) }
 .steps em {
   font-style: normal;
-  font-size: 10.5px;
+  font-size: 10px;
   line-height: 1;
   color: var(--sub);
 }
 .steps .reached em { color: color-mix(in srgb, var(--ink) 74%, var(--sub)) }
 .steps [aria-current] em { color: var(--tone); font-weight: 700 }
 
-.focusFoot { margin-top: auto; min-height: 24px }
+.focusFoot { margin-top: auto; min-height: 22px }
 .footMeta { min-width: 0; flex: 1; overflow: hidden }
 .modelChip {
   max-width: 100%;
@@ -476,12 +479,16 @@ html.light body .decideBtn:hover, html[data-theme="light"] body .decideBtn:hover
   background: color-mix(in srgb, var(--gold) 86%, #000000 14%);
 }
 
-/* ── B-Tier: Compact Queued / Paused / Waiting / Failed Card (Right) ── */
+/* ── B-Tier: Compact Queued / Paused / Waiting / Failed Card (300x168 Full or 300x78 Stacked Half) ── */
 article.compact {
   background: var(--card-compact);
   border: 1px solid var(--line);
-  padding: 9px 11px;
-  gap: 5px;
+  padding: 7px 11px;
+  gap: 4px;
+}
+article.compact.compactFull {
+  padding: 10px 12px 9px 12px;
+  gap: 6px;
 }
 article.compact.paused {
   background: color-mix(in srgb, var(--slate) 7%, var(--card-compact));
@@ -503,8 +510,8 @@ article.compact .badge {
 .compactHead { min-height: 18px }
 .compactMeta { gap: 5px; flex: none }
 .compactTitle {
-  font-size: 12.5px;
-  line-height: 1.38;
+  font-size: 12px;
+  line-height: 1.32;
   font-weight: 500;
   color: var(--ink-soft);
   display: -webkit-box;
@@ -513,15 +520,23 @@ article.compact .badge {
   overflow: hidden;
   overflow-wrap: anywhere;
 }
-.compactTitle.singleLine {
-  -webkit-line-clamp: 1;
+.compactFullTitle {
+  font-size: 13px;
+  line-height: 1.35;
+  font-weight: 600;
+  color: var(--ink-strong);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
-.compactNote {
-  font-size: 11px;
-  line-height: 1.32;
+.compactSummary {
+  font-size: 11.5px;
+  line-height: 1.4;
   color: var(--sub);
   display: -webkit-box;
-  -webkit-line-clamp: 1;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
   overflow-wrap: anywhere;

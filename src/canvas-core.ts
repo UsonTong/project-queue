@@ -552,7 +552,7 @@ function describeBotItem(
   const workers = extractBotWorkers(item)
   const activeWorkers = workers.filter(w => w.state === 'working' || w.state === 'running')
   const latestDispatch = activeWorkers[0] ?? workers[0]
-  const provider = latestDispatch?.agent || (source === 'ut' ? 'UT' : '项目')
+  const provider = latestDispatch?.agent || ''
   const chatId = str(object(item.chat).id) || undefined
   const events: { at: number; text: string }[] = []
   if (createdAt) events.push({ at: createdAt, text: `${owner} 创建待办` })

@@ -91,46 +91,56 @@ export function swimlaneConnections(project: CanvasProject, expanded = false): E
   const doneRepos = new Set(done.map(t => t.projectId))
   const visibleIds = new Set([...focus.map(t => t.id), ...visibleBacklog.map(t => t.id)])
 
-  // 1. Delivered summary -> first focus card of each matching repo (or first backlog card if no focus).
+  // 1. Delivered summary -> immediately adjacent first focus card (or first backlog card if no focus).
+  // Never draw a long edge jumping over intervening cards.
   if (done.length > 0) {
     const source = deliveredId(project)
-    const linkedFocusRepos = new Set<string>()
-    for (const task of focus) {
-      if (doneRepos.has(task.projectId) && !linkedFocusRepos.has(task.projectId)) {
-        add(source, taskId(task), 'done')
-        linkedFocusRepos.add(task.projectId)
-      }
+    if (focus.length > 0) {
+      if (doneRepos.has(focus[0].projectId)) add(source, taskId(focus[0]), 'done')
+    } else if (visibleBacklog.length > 0) {
+      if (doneRepos.has(visibleBacklog[0].projectId)) add(source, taskId(visibleBacklog[0]), 'done')
     }
-    const linkedBacklogRepos = new Set<string>()
-    for (const task of visibleBacklog) {
-      if (doneRepos.has(task.projectId) && !linkedFocusRepos.has(task.projectId) && !linkedBacklogRepos.has(task.projectId)) {
-        add(source, taskId(task), 'done')
-        linkedBacklogRepos.add(task.projectId)
+  }
+
+  // 2. Rightmost focus card -> first column backlog card of the same repo (animated flow).
+  // Explicit dependencies are only drawn between directly adjacent columns/slots so no edge ever crosses a 3rd card.
+  const lastFocus = focus.at(-1)
+  const col0Backlog = visibleBacklog.slice(0, 2)
+  const backlogIndex = new Map(visibleBacklog.map((t, idx) => [t.id, idx]))
+  const focusIndex = new Map(focus.map((t, idx) => [t.id, idx]))
+
+  let linkedFocusToBacklog = false
+  for (let i = 0; i < visibleBacklog.length; i++) {
+    const task = visibleBacklog[i]
+    const taskCol = Math.floor(i / 2)
+    const explicit = task.predecessors.filter(id => visibleIds.has(id) && id !== task.id)
+    if (explicit.length) {
+      for (const predId of explicit) {
+        const fIdx = focusIndex.get(predId)
+        if (fIdx !== undefined) {
+          const pred = focus[fIdx]
+          if (pred.projectId === task.projectId && fIdx === focus.length - 1 && taskCol === 0) {
+            add(taskId(pred), taskId(task), pred.tone === 'running' ? 'running' : 'queued')
+            linkedFocusToBacklog = true
+          }
+          continue
+        }
+        const bIdx = backlogIndex.get(predId)
+        if (bIdx !== undefined) {
+          const pred = visibleBacklog[bIdx]
+          const predCol = Math.floor(bIdx / 2)
+          if (pred.projectId === task.projectId && taskCol === predCol + 1) {
+            add(taskId(pred), taskId(task), 'queued')
+          }
+        }
       }
     }
   }
 
-  // 2. Focus -> first visible backlog card of the same repo (animated flow).
-  const lastFocusByRepo = new Map<string, CanvasTask>()
-  for (const task of focus) lastFocusByRepo.set(task.projectId, task)
-
-  const linkedBacklogByRepo = new Set<string>()
-  for (const task of visibleBacklog) {
-    const explicit = task.predecessors.filter(id => visibleIds.has(id) && id !== task.id)
-    if (explicit.length) {
-      for (const predId of explicit) {
-        const pred = focus.find(t => t.id === predId) ?? visibleBacklog.find(t => t.id === predId)
-        if (pred && pred.projectId === task.projectId) {
-          add(taskId(pred), taskId(task), pred.tone === 'running' ? 'running' : 'queued')
-        }
-      }
-      linkedBacklogByRepo.add(task.projectId)
-      continue
-    }
-    const active = lastFocusByRepo.get(task.projectId)
-    if (active && !linkedBacklogByRepo.has(task.projectId)) {
-      add(taskId(active), taskId(task), active.tone === 'running' ? 'running' : 'queued')
-      linkedBacklogByRepo.add(task.projectId)
+  if (lastFocus && !linkedFocusToBacklog) {
+    const direct = col0Backlog.find(t => t.projectId === lastFocus.projectId)
+    if (direct) {
+      add(taskId(lastFocus), taskId(direct), lastFocus.tone === 'running' ? 'running' : 'queued')
     }
   }
 
