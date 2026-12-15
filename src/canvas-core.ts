@@ -30,7 +30,11 @@ const duration = (ms: number) => {
   if (seconds < 3600) return Math.floor(seconds / 60) + '分钟'
   return Math.floor(seconds / 3600) + '小时' + Math.floor(seconds % 3600 / 60) + '分'
 }
-const time = (at: number) => new Date(at).toTimeString().slice(0, 5)
+function time(at: number, now: number) {
+  const date = new Date(at)
+  const day = at < new Date(now).setHours(0, 0, 0, 0) ? (date.getMonth() + 1) + '月' + date.getDate() + '日 ' : ''
+  return day + date.toTimeString().slice(0, 5)
+}
 
 type Trace = Pick<CanvasTask, 'branch' | 'headCommit' | 'provider' | 'model' | 'heartbeat' | 'events' | 'step'> &
   { started: number; verifying: number; reviewer: string; reviewModel: string }
@@ -110,8 +114,8 @@ export function describeTask(task: KernelTask, trace: Trace | undefined, now: nu
   const elapsed = duration(end - (queued.has(status) ? task.createdAt : trace?.started || task.createdAt))
   let detail = label
   if (tone === 'decision') detail = '等待你在队列中处理决策卡'
-  else if (tone === 'done') detail = time(end) + ' 已交付' + (branch ? '分支 ' + branch : '')
-  else if (tone === 'failed') detail = time(end) + ' 任务' + label
+  else if (tone === 'done') detail = time(end, now) + ' 已交付' + (branch ? '分支 ' + branch : '')
+  else if (tone === 'failed') detail = time(end, now) + ' 任务' + label
   else if (tone === 'queued') detail = (status === 'rework_queued' ? '等待返工' : '等待调度') + '（已排队 ' + elapsed + '）'
   else if (tone === 'running') {
     if (step === 2) detail = (provider ? provider + ' ' : '') + '编码中' +
@@ -148,9 +152,8 @@ export function canvasState(ledger: KernelLedger, history: CanvasHistory, now: n
     const closed = tasks.filter(t => terminal.has(t.status)).sort((a, b) => b.updatedAt - a.updatedAt)
     const done = closed.filter(t => t.status === 'done')
     const delivered = done.filter(t => t.updatedAt >= midnight).length
-    const recent = done.slice(0, 2)
+    const recent = (done.length ? done : closed).slice(0, 2)
     if (closed[0] && !recent.includes(closed[0])) recent.unshift(closed[0])
-    if (!recent.length || !done.length) recent.splice(0, recent.length, ...closed.slice(0, 2))
     for (const t of [...recent.reverse(), ...live]) {
       project.tasks.push(describeTask(t, history.traces.get(t.id), now, waiting.has(t.id)))
     }

@@ -1,4 +1,5 @@
 import { assert, test } from 'orca/testing'
+import { connections } from './canvas-edges'
 import { aggregate, emptySources, localState } from './queue-core'
 import { canvasState, CanvasHistory, describeTask } from './canvas-core'
 import type { KernelProject, KernelTask } from './kernel-client'
@@ -47,6 +48,7 @@ test('多仓合组保留三仓和独立任务归属，画布不再重复成员�
   const graph = canvasState({ tasks, projects, decisions: [] }, new CanvasHistory(), now, rows)
   assert.equal(graph.projects.length, 1)
   assert.deepEqual(graph.projects[0].tasks.map(t => t.projectId), members)
+  assert.deepEqual(connections(graph.projects[0]), [])
 })
 test('事件按任务聚合，保留最近十条和更早的模型、分支、心跳与提交', () => {
   const history = new CanvasHistory()
@@ -87,4 +89,10 @@ test('今日交付数独立于节点截取，所有非终态和空闲项目都�
   assert.equal(data.projects[0].members[0].environment, 'win-local')
   assert.equal(data.projects[0].tasks.length, 5)
   assert.equal(data.projects[1].active, false)
+  const edges = connections(data.projects[0])
+  assert.equal(edges.length, 4)
+  assert.equal(edges[1].style?.stroke, 'var(--green)')
+  assert.equal(edges[2].animated, true)
+  data.projects[0].tasks.at(-1)!.predecessors = ['在跑']
+  assert.equal(connections(data.projects[0]).at(-1)?.source, 'task:在跑')
 })

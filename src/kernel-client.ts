@@ -102,6 +102,7 @@ export class KernelClient {
         await response.body?.cancel().catch(() => {})
         throw new KernelHttpError(response.status)
       }
+      if (response.status === 204) return null
       try { return await response.json() }
       catch { throw new Error('内核返回的数据格式异常') }
     })

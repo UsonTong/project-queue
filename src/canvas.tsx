@@ -5,7 +5,8 @@ import { Background, Controls, Handle, MiniMap, Position, ReactFlow, useNodesSta
 import '@xyflow/react/dist/style.css'
 import './canvas.css'
 import type { CanvasAction, CanvasProject, CanvasState, CanvasTask } from './protocol'
-import { arrange, connections, gap, groupId, stride, taskId, type FlowNode, type GroupNode, type TaskNode } from './canvas-layout'
+import { connections, taskId } from './canvas-edges'
+import { arrange, gap, groupId, stride, type FlowNode, type GroupNode, type TaskNode } from './canvas-layout'
 
 const stages = ['派发', '编码', '验收', '审查', '交付']
 const actionLabel = { pause: '暂停', resume: '恢复', defer: '排到队尾' }
@@ -39,14 +40,18 @@ function Group({ data: { project: p } }: NodeProps<GroupNode>) {
 function Badge({ task }: { task: CanvasTask }) {
   return <span className="badge"><i/>{task.label}</span>
 }
+function taskTitle(t: CanvasTask) {
+  return t.id.startsWith('probe-') && t.title === 'Read-only pilot smoke probe'
+    ? t.projectId + ' 只读冒烟测试' : t.title
+}
 function Task({ data: { task: t } }: NodeProps<TaskNode>) {
   return <article className={t.tone}>
     <Handle type="target" position={Position.Top}/>
     <div className="line"><Badge task={t}/><small><Icon name="time"/>{t.elapsed}</small></div>
-    <h3 title={t.title}>{t.title}</h3>
+    <h3 title={t.title}>{taskTitle(t)}</h3>
     <div className="detail" title={t.detail}>{t.detail}</div>
     <Steps task={t}/>
-    <div className="line"><code>{t.model || t.provider || '模型待分配'}</code><small>#{t.id.slice(0, 8)}</small></div>
+    <div className="line"><code>{t.model || t.provider || (t.tone === 'queued' ? '模型待分配' : '未记录模型')}</code><small>#{t.id.slice(0, 8)}</small></div>
     <Handle type="source" position={Position.Bottom}/>
   </article>
 }
@@ -64,7 +69,7 @@ function Drawer({ task: t, project, close, act, disabled, offline }: {
   const member = project.members.find(m => m.id === t.projectId)!
   return <aside className={t.tone}>
     <div className="line"><Badge task={t}/><button onClick={close} aria-label="关闭详情"><Icon name="close"/></button></div>
-    <h2>{t.title}</h2><p>{member.name} · {member.environment}</p>
+    <h2 title={t.title}>{taskTitle(t)}</h2><p>{member.name} · {member.environment}</p>
     <Steps task={t}/><div className="dynamic">{t.detail}</div>
     <dl>{[['当前模型', [t.provider, t.model].filter(Boolean).join(' · ')], ['分支', t.branch],
       ['提交', t.headCommit], ['耗时', t.elapsed], ['最近心跳', t.heartbeat ? clock(t.heartbeat) : ''], ['任务编号', t.id]]
@@ -87,7 +92,7 @@ function App() {
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState(false)
   const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>([])
-  const flow = useRef<ReactFlowInstance<FlowNode> | null>(null)
+  const [flow, setFlow] = useState<ReactFlowInstance<FlowNode>>()
   const generation = useRef(0)
   const syncing = useRef(false)
   const load = useCallback(async (force = false) => {
@@ -139,9 +144,10 @@ function App() {
     const columns = Math.min(projects.length || 1, Math.max(1, Math.floor(window.innerWidth / 370)))
     const zoom = Math.min(1, (window.innerWidth - 26) / (columns * stride - gap))
     setNodes(arrange(projects, columns))
-    if (reset) void flow.current?.setViewport({ x: (window.innerWidth - (columns * stride - gap) * zoom) / 2, y: 18, zoom })
+    if (reset) void flow?.setViewport({ x: (window.innerWidth - (columns * stride - gap) * zoom) / 2, y: 18, zoom })
   }
   useLayoutEffect(() => {
+    if (!flow) return
     const groups = new Map(projects.map(p => [groupId(p), p]))
     const tasks = new Map(projects.flatMap(p => p.tasks.map(t => [taskId(t), t] as const)))
     const ids = new Set([...groups.keys(), ...tasks.keys()])
@@ -152,7 +158,7 @@ function App() {
     previous.current = ids
     filter.current = all
     if (!task) select('')
-  }, [projects])
+  }, [projects, flow])
   async function act(action: Operation) {
     if (busy) return
     setBusy(true)
@@ -182,7 +188,7 @@ function App() {
         <div className="switch">{['活跃项目', '全部项目'].map((name, i) =>
           <button key={name} aria-pressed={all === !!i} onClick={() => setAll(!!i)}>{name}</button>)}</div>
         <button onClick={() => align(true)}><Icon name="align"/>自动对齐</button>
-        <button onClick={() => flow.current?.fitView({ padding: 0.07, duration: 280 })}><Icon name="fit"/>适配视野</button>
+        <button onClick={() => flow?.fitView({ padding: 0.07, duration: 280 })}><Icon name="fit"/>适配视野</button>
         <button onClick={() => load(true)}><Icon name="refresh"/>立即刷新</button>
       </div>
       <div className={'sync ' + (online ? 'done' : 'decision')}><i/>{online ? '内核在线' : failure || state ? '内核离线' : '连接中'}
@@ -190,7 +196,7 @@ function App() {
     </header>
     <main>
       <ReactFlow<FlowNode> nodes={nodes} edges={edges} nodeTypes={nodeTypes} onNodesChange={onNodesChange}
-        onInit={instance => { flow.current = instance; if (projects.length) align(true) }}
+        onInit={setFlow}
         onNodeClick={(_, node) => select(node.type === 'task' ? node.data.task.id : '')}
         onPaneClick={() => select('')} nodesConnectable={false} edgesFocusable={false} deleteKeyCode={null}
         minZoom={0.04} maxZoom={2} ariaLabelConfig={aria} proOptions={{ hideAttribution: true }}>
