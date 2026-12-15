@@ -62,7 +62,7 @@ function host() {
     linkItems: (lookup: typeof linkedItems) => { linkedItems = lookup }, advance: (delta: number) => { now += delta },
     failSend: () => { failSend = true }, waitAtSend: () => { waitingAtSend = true },
     options: { run, storage, clock: () => now, active: () => true, kernelWorkspace: (workspace: string) => workspace.includes('/pilot/'),
-      projectName: () => '', fallback: '项目经理' } }
+      projectName: () => '', fallback: '项目' } }
 }
 
 test('停工巡检按真实 CLI 字段分页识别四种停法，dry-run 零续做和通知', async () => {
@@ -130,7 +130,8 @@ test('续做最多两次，拉开巡检间隔，手递通知一次并跨重启�
   assert.equal(continuations.length, 2)
   assert.equal(handoffs.length, 2)
   assert.ok(handoffs.find(args => args.includes(session))?.some(arg => arg.includes('预计恢复') && arg.includes('Claude 或 Codex')))
-  assert.ok(handoffs.find(args => args.includes('bot:项目经理'))?.some(arg => arg.includes('已自动续做 2 次')))
+  assert.ok(handoffs.find(args => args.includes('bot:项目'))?.some(arg => arg.includes('已自动续做 2 次')))
+  assert.ok(h.sends.every(args => !args.includes('bot:项目经理')))
   const restarted = await check()
   assert.equal(restarted.stalled.find(d => d.dispatchId === 'interrupt')?.notification?.state, 'sent')
   assert.equal(h.sends.length, 4)

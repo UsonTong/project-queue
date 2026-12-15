@@ -177,7 +177,8 @@ test('内核转发随后台刷新启动，重启接续游标，不重发历史�
     await settled(2)
     assert.deepEqual(kernel.cursors, [0, 1, 2])
     assert.equal(sends.length, 2)
-    assert.deepEqual(sends[0].slice(0, 8), ['orchestration', 'send', '--to', 'bot:项目经理', '--chat', 'owner', '--type', 'handoff'])
+    assert.deepEqual(sends[0].slice(0, 8), ['orchestration', 'send', '--to', 'bot:项目', '--type', 'handoff', '--from', 'plugin:local.project-queue'])
+    assert.ok(sends.every(args => !args.includes('--chat')))
     assert.match(sends[0].join(' '), /done-2/)
     assert.match(sends[1].join(' '), /done-3/)
     assert.ok(kernel.seen.filter(call => call.route === 'GET /api/events').every(call => call.authenticated))
@@ -188,11 +189,13 @@ test('混合模式不打开面板也按时转发新卡，显式声明插件身�
   const kernel = fakeKernel()
   kernel.projects[0].autopilotEnabled = true
   const sends: string[][] = []
+  const commands: string[][] = []
   const host = mockHost({
     settings: { ...kernel.settings, dataSourceMode: 'hybrid', refreshSeconds: 5 },
     storage: { ['kernelEventJournal:' + kernel.url]: { cursor: 673, sent: 0, receipts: [], seedBefore: 0, lastFailure: '' } }
   })
   const worker = await mountWorker(createTestWorker(async args => {
+    commands.push(args)
     if (args[1] === 'chats') return { chats: [{ id: 'halo-owner', title: '项目: k-alpha 项目负责人' }] }
     if (args[1] === 'send' && args.includes('handoff')) {
       sends.push(args)
@@ -207,9 +210,11 @@ test('混合模式不打开面板也按时转发新卡，显式声明插件身�
       await new Promise(resolve => setTimeout(resolve, 100))
     assert.deepEqual(kernel.cursors.slice(0, 2), [673, 673])
     assert.equal(sends.length, 1)
-    assert.deepEqual(sends[0].slice(0, 10), ['orchestration', 'send', '--to', 'bot:项目经理',
-      '--chat', 'halo-owner', '--type', 'handoff', '--from', 'plugin:local.project-queue'])
-    assert.match(worker.logs.join(' '), /内核事件转发 #674 → bot:项目经理\/halo-owner 1\/3 sent/)
+    assert.deepEqual(sends[0].slice(0, 8), ['orchestration', 'send', '--to', 'bot:项目',
+      '--type', 'handoff', '--from', 'plugin:local.project-queue'])
+    assert.ok(!sends[0].includes('--chat'))
+    assert.ok(commands.every(args => !args.includes('bot:项目经理') && (!args.includes('项目经理') || args[1] === 'item')))
+    assert.match(worker.logs.join(' '), /内核事件转发 #674 → bot:项目\/Home 1\/3 sent/)
   } finally { await worker.deactivate(); kernel.cleanup() }
 })
 
@@ -467,13 +472,13 @@ test('默认混合模式按仓库合并、按 ID 去重，内核离线时保留�
     const online = await w.request('queue.getState')
     assert.equal(online.activeCount, 4)
     assert.deepEqual(online.activeQueue.map(card => card.source), ['bot', 'kernel'])
-    assert.equal(cli.commands.length, 7)
+    assert.equal(cli.commands.length, 6)
     assert.equal(cli.commands.filter(args => args.includes('bot:UT')).length, 1)
     assert.equal(cli.peak(), 2)
 
     await w.request('queue.addTask', { projectName: '双 Bot 项目', projectId: 'k-same-name', taskText: '指定内核项目' })
     assert.equal(kernel.tasks.at(-1)?.projectId, 'k-same-name')
-    assert.equal(cli.commands.length, 7)
+    assert.equal(cli.commands.length, 6)
     kernel.controls.offline = true
     await w.request('queue.refresh')
     const fallback = await w.request('queue.getState')
@@ -483,7 +488,7 @@ test('默认混合模式按仓库合并、按 ID 去重，内核离线时保留�
     assert.ok(fallback.activeQueue.every(card => card.source === 'bot'))
     assert.equal((await w.request('queue.getState', { tab: 'projects' })).projects.length, 2)
     assert.ok(!JSON.stringify(fallback).includes(kernel.token))
-    assert.equal(cli.commands.length, 13)
+    assert.equal(cli.commands.length, 11)
     assert.equal(cli.peak(), 2)
 
     kernel.controls.offline = false
@@ -496,7 +501,7 @@ test('默认混合模式按仓库合并、按 ID 去重，内核离线时保留�
   }
 })
 
-test('仅双 Bot 模式保持旧读取路径，六条 CLI 最多两路且无内核请求', async () => {
+test('仅双 Bot 模式只读后台待办，五条 CLI 最多两路且无内核请求', async () => {
   const cli = parallelBotCommands()
   const kernel = fakeKernel()
   const w = await mountWorker(createTestWorker(cli.run, { botMetaLoader: dualBotMeta, kernelFetch: kernel.fetcher }),
@@ -504,7 +509,7 @@ test('仅双 Bot 模式保持旧读取路径，六条 CLI 最多两路且无内�
   try {
     assert.equal((await w.request('queue.getState')).activeCount, 2)
     assert.equal((await w.request('queue.getState')).kernelStatus, undefined)
-    assert.equal(cli.commands.length, 6)
+    assert.equal(cli.commands.length, 5)
     assert.equal(cli.peak(), 2)
     assert.deepEqual(kernel.seen, [])
   } finally {
@@ -942,7 +947,36 @@ test('主会话已 done 但仅剩 monitoring 监控子命令时不误判为运�
   assert.notEqual(p.status, 'running')
 })
 
-test('双 Bot 聚合同号待办，并按卡片和项目归属回复、盘清、打开对话和派活', async () => {
+test('五条历史单无对话列表仍能逐条展示，刷新和本地跳过只读取旧 Bot 待办', async () => {
+  const calls: string[][] = []
+  const items = Array.from({ length: 5 }, (_, i) => ({
+    number: i + 1, title: '历史单 ' + (i + 1), status: 'needs_you', createdAt: i + 1, lastEventId: 'old-' + i
+  }))
+  const worker = await mountWorker(createTestWorker(async args => {
+    calls.push(args)
+    if (args.includes('项目经理')) return { items }
+    return emptySources()
+  }, { botMetaLoader: dualBotMeta }), { host: mockHost({ settings: { dataSourceMode: 'bots' } }) })
+  try {
+    await worker.request('queue.refresh')
+    const seen = new Set<number>()
+    for (let i = 0; i < 5; i++) {
+      const view = await worker.request('queue.getState')
+      assert.equal(view.activeCount, 5)
+      const card = view.activeQueue[0]
+      assert.equal(card.botName, '项目经理')
+      assert.equal(card.title, '历史单 ' + card.number)
+      seen.add(card.number)
+      await worker.request('queue.defer', { itemNumber: card.number, botName: card.botName })
+    }
+    assert.equal(seen.size, 5)
+    assert.deepEqual(calls.filter(args => args.includes('项目经理')).map(args => args.slice(0, 3)),
+      [['bot', 'item', 'list'], ['bot', 'item', 'list']])
+    assert.ok(calls.every(args => !args.includes('send')))
+  } finally { await worker.deactivate() }
+})
+
+test('双 Bot 聚合同号待办，历史单保留归属，回复、盘清、打开对话和派活只走前台', async () => {
   const repos = ['alpha', 'beta', 'gamma'].map(name => ({ id: name, kind: 'git', path: '/sample/' + name }))
   const front = {
     items: [{ number: 10, title: 'alpha 前台决策', status: 'needs_you', createdAt: 1, lastEventId: 'front', chat: { id: 'front-alpha' } }],
@@ -966,7 +1000,8 @@ test('双 Bot 聚合同号待办，并按卡片和项目归属回复、盘清、
   const w = await mountWorker(createTestWorker(run, { botMetaLoader: dualBotMeta }))
   try {
     for (const operation of ['item', 'chats']) {
-      assert.deepEqual(calls.filter(args => args[1] === operation).map(args => args[args.indexOf('--bot') + 1]), ['项目', '项目经理'])
+      assert.deepEqual(calls.filter(args => args[1] === operation).map(args => args[args.indexOf('--bot') + 1]),
+        operation === 'item' ? ['项目', '项目经理'] : ['项目'])
     }
     const queue = await w.request('queue.getState')
     assert.equal(queue.activeCount, 2)
@@ -976,7 +1011,7 @@ test('双 Bot 聚合同号待办，并按卡片和项目归属回复、盘清、
     ])
     const projects = (await w.request('queue.getState', { tab: 'projects' })).projects
     for (const [name, owner, chat] of [
-      ['alpha', '项目', 'front-alpha'], ['beta', '项目经理', 'manager-beta'], ['gamma', '项目经理', null]
+      ['alpha', '项目', 'front-alpha'], ['beta', '项目', 'front-beta'], ['gamma', '项目', null]
     ]) {
       const project = projects.find(p => p.name === name)
       assert.deepEqual([project?.primaryBotName, project?.primaryChatId], [owner, chat])
@@ -1002,9 +1037,9 @@ test('双 Bot 聚合同号待办，并按卡片和项目归属回复、盘清、
     const actions = calls.slice(beforeActions)
     const messages = actions.filter(args => args[0] === 'agent')
     assert.deepEqual(messages.map(args => args.slice(0, 3)), [
-      ['agent', 'send', 'orca_session_id:manager-beta'], ['agent', 'send', 'orca_session_id:front-alpha'],
-      ['agent', 'send', 'orca_session_id:front-alpha'], ['agent', 'send', 'orca_session_id:manager-beta'],
-      ['agent', 'send', 'orca_session_id:manager-home']
+      ['agent', 'send', 'orca_session_id:front-home'], ['agent', 'send', 'orca_session_id:front-alpha'],
+      ['agent', 'send', 'orca_session_id:front-alpha'], ['agent', 'send', 'orca_session_id:front-beta'],
+      ['agent', 'send', 'orca_session_id:front-home']
     ])
     assert.match(messages[0][3], /Grill me 盘清[\s\S]*beta 后台决策/)
     assert.match(messages[1][3], /alpha 前台决策[\s\S]*采用 A/)
@@ -1013,7 +1048,7 @@ test('双 Bot 聚合同号待办，并按卡片和项目归属回复、盘清、
     assert.match(messages[4][3], /创建这个项目的专属负责人[\s\S]*推进 gamma/)
     assert.deepEqual(actions.filter(args => args[1] === 'chats'), [
       ['bot', 'chats', 'open', 'front-alpha', '--bot', '项目', '--focus', '--json'],
-      ['bot', 'chats', 'open', 'manager-beta', '--bot', '项目经理', '--focus', '--json']
+      ['bot', 'chats', 'open', 'front-home', '--bot', '项目', '--focus', '--json']
     ])
     assert.deepEqual(w.refusals, [])
   } finally { await w.deactivate() }

@@ -1,0 +1,14 @@
+{
+  "name": "project-queue",
+  "version": "0.7.0",
+  "private": true,
+  "scripts": {
+    "test": "orca plugin test .",
+    "check": "orca plugin check .",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit false --rewriteRelativeImportExtensions --outDir .orca/build"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

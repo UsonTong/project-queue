@@ -139,6 +139,21 @@ async function openModelPanel(config: ModelConfig) {
   return { root, state, click, save, effort: (value: number) => handlers.input({ target: { id: 'om-effort-range', value } }) }
 }
 
+test('面板修改其他角色再保存，保留全局规划师、议会及同项目各角色覆写', async () => {
+  const cfg = defaultModelConfig()
+  cfg.roles.planner = planner
+  cfg.projectOverrides.alpha = { backend: cfg.roles.backend, frontend: cfg.roles.frontend, planner: projectPlanner }
+  const expected = structuredClone(cfg)
+  const { state, click, save, effort } = await openModelPanel(cfg)
+  click('toggle-om', { slot: 'frontend' })
+  click('om-pick-model', projectPlanner)
+  effort(0)
+  await save('save-models')
+  expected.roles.frontend = projectPlanner
+  assert.deepEqual(state.modelConfig, expected)
+  assert.deepEqual(parseModelConfig(state.modelConfig), expected)
+})
+
 test('面板为旧配置展示规划师复合选择器，继承前端并在保存时补全规划师', async () => {
   const legacy = legacyConfig()
   const { root, state, click, save } = await openModelPanel(legacy)

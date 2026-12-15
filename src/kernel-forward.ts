@@ -10,6 +10,7 @@ const INBOX_LIMIT = 100
 // The trusted worker has no terminal or agent session. Letting the CLI infer
 // --from from tmpdir() can select a different workspace or fail before send.
 const PLUGIN_SENDER = 'plugin:local.project-queue'
+export const KERNEL_TARGET = 'bot:项目'
 type Run = (args: string[]) => Promise<Row>
 
 export async function checkForwardChannel(run: Run) {
@@ -34,12 +35,6 @@ function kindOf(event: KernelEvent) {
   }
 }
 
-export function managerChat(chats: Row[], projectId: string) {
-  const matches = chats.filter(chat => !chat.closed && !chat.home && str(chat.id) &&
-    /^项目[:：]\s*(.+?)\s+项目负责人$/.exec(str(chat.title))?.[1] === projectId)
-  return matches.length === 1 ? str(matches[0].id) : ''
-}
-
 export function kernelHandoff(event: KernelEvent, ledger: KernelLedger) {
   const kind = kindOf(event)
   if (!kind) return
@@ -54,7 +49,8 @@ export function kernelHandoff(event: KernelEvent, ledger: KernelLedger) {
     /^(?:proj-)?e2e-sandbox$/i.test(project.id) || /^e2e-sandbox$/i.test(project.name.trim())) return
   const subject = '[内核 ' + kind + '] ' + projectId + ' #' + event.seq + ' · ' + event.eventId
   const lines = ['项目：' + project.name + (project.name === projectId ? '' : '（' + projectId + '）')]
-  if (taskId) lines.push('任务：' + taskId + ' · ' + (task?.title || str(p.title) || '未提供标题'))
+  lines.push('状态：' + kind)
+  if (taskId) lines.push('任务：' + taskId + ' · ' + short(task?.title || str(p.title) || '未提供标题', 100))
   if (kind === '待决策') {
     const recommended = card?.recommendedOption || str(p.recommendedOption)
     const replies = kernelReplies(card?.options ?? p.options, recommended)
@@ -62,7 +58,7 @@ export function kernelHandoff(event: KernelEvent, ledger: KernelLedger) {
       '问题：' + (card?.question || str(p.question) || str(p.title)),
       '选项：' + (replies.map(r => r.label + (r.detail ? '（' + r.detail + '）' : '')).join(' / ') || '自由回复'),
       '推荐项：' + (replies.find(r => r.recommended)?.label || recommended || '无'),
-      '请用 list_decisions 核对卡片是否仍待答，按项目规则处理，用 answer_decision 提交答复。')
+      '请用 list_decisions 核对卡片是否仍待答，需主人拍板时等确认后再用 answer_decision 提交。')
   } else if (kind === '任务完成') {
     const delivery = object(p.delivery)
     const review = str(p.review)
@@ -70,13 +66,14 @@ export function kernelHandoff(event: KernelEvent, ledger: KernelLedger) {
     lines.push('交付分支：' + (str(delivery.branch) || '未提供'),
       '提交号：' + (str(delivery.commit) || str(p.commit) || '未提供'),
       '审查结论：' + ([str(p.verdict) || task?.verdict, str(p.reviewer), short(conclusion, 300)].filter(Boolean).join(' · ') || '未提供'),
-      '请按项目规则做真机或补充验证，将结果回传主聊天。')
+      '请按项目规则说明真机或补充验证情况，区分已交付和已验证。')
   } else {
     const reason = [str(p.provider), str(p.category), str(p.reason) || str(p.error) || str(object(p.error).message) ||
       str(p.detail) || str(p.message)].filter(Boolean).join(' · ')
     lines.push(kind + '原因：' + (short(reason, 1200) || '内核未提供原因' + (p.fromStatus ? '（从 ' + str(p.fromStatus) + ' 转入 failed）' : '')),
-      '请核对内核记录，按项目规则处理并回传主聊天。')
+      '请核对内核记录，说明影响和下一步。')
   }
+  lines.push('请在当前主聊天用 3~5 行中文直接向主人汇报项目、任务、状态和要点，无需另发回传。')
   return { projectId, subject, body: lines.join('\n') }
 }
 
@@ -93,7 +90,6 @@ export type ForwardStorage = { read(): Promise<unknown>; write(journal: Journal)
 type Options = {
   client: Pick<KernelClient, 'pollEvents' | 'readLedger'>
   storage: ForwardStorage
-  manager: string
   snapshot?: Awaited<ReturnType<KernelClient['readLedger']>>
   run: Run
   log?(message: string): void
@@ -182,7 +178,7 @@ async function wasDelivered(run: Run, receipt: Receipt) {
 }
 
 export async function forwardKernelEvents(options: Options): Promise<ForwardStats> {
-  const { storage, run, manager, client, clock, active } = options
+  const { storage, run, client, clock, active } = options
   const saved = await storage.read() as Journal | null
   const journal = saved ?? { cursor: 0, sent: 0, receipts: [], seedBefore: Date.parse(options.now) || clock(), lastFailure: '' }
   if (!Number.isSafeInteger(journal.cursor) || journal.cursor < 0 || !Array.isArray(journal.receipts))
@@ -196,7 +192,7 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
   const events = await client.pollEvents(after, PAGE_SIZE)
   if (pending.some(r => !events.some(e => e.seq === r.seq && e.eventId === r.eventId)))
     throw new Error('内核事件流和未结回执不一致')
-  let snapshot: Options['snapshot'], chats: Row[] | undefined
+  let snapshot: Options['snapshot']
   let dirty = false, attempts = 0
   for (const event of events) {
     if (!active() || attempts >= MAX_SENDS_PER_POLL) break
@@ -245,17 +241,10 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
       if (!previous && journal.lastFailure === key) continue
       journal.lastFailure = key
     }
-    if (!chats) {
-      const result = await run(['bot', 'chats', '--bot', manager, '--json'])
-      if (!Array.isArray(result.chats)) throw new Error('无法读取项目经理的对话')
-      chats = rows(result.chats)
-    }
-    const chat = managerChat(chats, message.projectId)
-    const target = 'bot:' + manager
     const receipt: Receipt = {
       eventId: event.eventId, seq: event.seq, subject: message.subject, projectId: message.projectId,
       ...(event.eventType === 'decision.opened' ? { decisionId: event.entityId } : {}),
-      attempts: (previous?.attempts ?? 0) + 1, state: 'reserved', at: clock(), target: target + '/' + (chat || 'Home')
+      attempts: (previous?.attempts ?? 0) + 1, state: 'reserved', at: clock(), target: KERNEL_TARGET + '/Home'
     }
     if (previous) journal.receipts.splice(journal.receipts.indexOf(previous), 1)
     journal.receipts.push(receipt)
@@ -264,7 +253,7 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
     if (!active()) break
     attempts++
     try {
-      await run(['orchestration', 'send', '--to', target, ...(chat ? ['--chat', chat] : []),
+      await run(['orchestration', 'send', '--to', KERNEL_TARGET,
         '--type', 'handoff', '--from', PLUGIN_SENDER, '--subject', message.subject, '--body', message.body, '--json'])
       receipt.state = 'sent'
       journal.sent++

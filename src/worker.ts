@@ -22,7 +22,7 @@ import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
 import type { KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
-import { checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, type ForwardStorage } from './kernel-forward.ts'
+import { checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
 import { emptyStallReport, STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
 
 type Execute = (args: string[]) => Promise<Row>
@@ -44,6 +44,10 @@ const CATALOG_CACHE_KEY = 'modelCatalogCache'
 const CATALOG_TTL_MS = 5 * 60 * 1000
 const STALL_JOURNAL_KEY = 'stallWatchJournal'
 const KERNEL_REPOS_KEY = 'stallWatchKernelRepos'
+function frontBotName(value: unknown) {
+  const name = str(value)
+  return !name || name === '项目经理' ? '项目' : name
+}
 const stallMode = (value: unknown): StallMode => value === 'active' || value === 'dry-run' ? value : 'off'
 
 function commandError(raw: unknown, fallback: string) {
@@ -284,7 +288,8 @@ async function loadSources(run: Execute, frontBot: string, managerBot: string | 
       const prefix = managerBot ? bot + ' · ' : ''
       const [items, chats] = await Promise.all([
         load('items', prefix + '待办', ['bot', 'item', 'list', '--bot', bot, '--all', '--limit', '100', '--json'], bot),
-        load('chats', prefix + '负责人对话', ['bot', 'chats', '--bot', bot, '--json'], bot)
+        // Historical items carry their own chat metadata. Only the front Bot is routable.
+        bot === frontBot ? load('chats', prefix + '负责人对话', ['bot', 'chats', '--bot', bot, '--json'], bot) : []
       ])
       return { items, chats }
     }))
@@ -362,7 +367,7 @@ export function createWorker(
     const firstTab = await orca.storage.get('__initialTab')
     const initialTab: TabId = firstTab === 'projects' || firstTab === 'models' ? firstTab : 'queue'
     const prefs = await orca.settings.get()
-    let bot = str(prefs.botName) || '项目', staleDays = Math.min(30, Math.max(1, Number(prefs.staleDays) || 2))
+    let bot = frontBotName(prefs.botName), staleDays = Math.min(30, Math.max(1, Number(prefs.staleDays) || 2))
     let managerBot = str(prefs.managerBotName) || '项目经理'
     let mode = simulated ? 'bots' : sourceMode(prefs.dataSourceMode)
     let watchMode = simulated ? 'off' : stallMode(prefs.stallWatchMode)
@@ -548,21 +553,21 @@ export function createWorker(
 
     function scanEvents(client: KernelClient, data: Awaited<ReturnType<KernelClient['readLedger']>>) {
       if (stopped || forwarding) return
-      const manager = managerBot, path = kernelConfigPath
-      const active = () => !stopped && mode !== 'bots' && manager === managerBot && path === kernelConfigPath
+      const path = kernelConfigPath
+      const active = () => !stopped && mode !== 'bots' && path === kernelConfigPath
       const key = 'kernelEventJournal:' + client.url
       forwardKey = key
       forwarding = forwardKernelEvents({
-        client, manager, active, clock, now: data.health.now, snapshot: data,
+        client, active, clock, now: data.health.now, snapshot: data,
         run: args => run(args, true), log: message => orca.log(message), storage: journalStorage(key)
       }).catch(error => ({
         running: false, sent: forwardStats?.sent ?? 0, alerts: forwardStats?.alerts ?? [],
-        error: '内核事件转发暂时中断（' + forwardErrorCode(error) + '），请检查内核连接、项目经理对话与本地回执。下次同步会重试。'
+        error: '内核事件转发暂时中断（' + forwardErrorCode(error) + '），请检查内核连接、' + KERNEL_TARGET + ' 主聊天与本地回执。下次同步会重试。'
       })).then((stats: ForwardStats) => {
         if (!active()) return
         if (JSON.stringify(stats) === JSON.stringify(forwardStats)) return
         if (stats.error) orca.log(stats.error)
-        else if (!forwardStats?.running) orca.log('内核事件转发已启动，已转发 ' + stats.sent + ' 条')
+        else if (!forwardStats?.running) orca.log('内核事件转发已启动 → ' + KERNEL_TARGET + '/Home，累计已转发 ' + stats.sent + ' 条')
         forwardStats = stats
         // Manual confirmations hold the UI queue while waiting for this writer.
         void serialize(() => publish()).catch(error => { if (!stopped) orca.log(errorText(error)) })
@@ -693,7 +698,7 @@ export function createWorker(
       }
       stallScan = sweepStalls({
         run: args => run(args, true), clock, mode: sampledMode, active: () => !stopped && watchMode === 'active',
-        kernelWorkspace: isKernelWorkspace, projectName, fallback: managerBot,
+        kernelWorkspace: isKernelWorkspace, projectName, fallback: bot,
         storage: { read: () => orca.storage.get(STALL_JOURNAL_KEY), write: record => orca.storage.set(STALL_JOURNAL_KEY, record) }
       }).then(report => {
         if (watchMode === sampledMode) stallReport = report
@@ -728,10 +733,9 @@ export function createWorker(
       if (matches.length !== 1) throw new Error('这条待办已更新，请查看当前队列')
       return matches[0]
     }
-    const homeFor = (owner: string) => owner === bot ? snapshot.homeChatId : snapshot.managerHomeChatId
     const projectTarget = (project: Project) => ({ owner: project.primaryBotName, chatId: project.primaryChatId })
     const reportReminder = () => separateManager()
-      ? '\n落地完成后，务必向 bot:' + bot + ' 主聊天发送 [完工回传]，并在关闭待办时写明「已回传主聊天」。'
+      ? '\n落地完成后，在 bot:' + bot + ' 主聊天汇报结果，已在主聊天时无需另发回传。关闭待办时写明「已回传主聊天」。'
       : ''
     const projectFor = ({ projectName, projectId, source: targetSource }: ProjectAction, requireRepo = true) => {
       const matches = snapshot.projects.filter(p => p.name === projectName &&
@@ -749,13 +753,17 @@ export function createWorker(
       if (!kernelClient || !ledger || !kernelStatus?.connected) throw new Error('内核暂未连接，请刷新后重试')
       return { client: kernelClient, data: ledger, status: kernelStatus }
     }
-    async function send(owner: string, chatId: string | null, message: string) {
+    async function send(owner: string, sourceChatId: string | null, message: string) {
+      const chatId = owner === bot ? sourceChatId || snapshot.homeChatId : await frontChat()
+      if (owner !== bot) {
+        message = '来源：「' + owner + '」历史待办，请在前台接手，勿联系原 Bot。\n' + message
+      }
       if (!chatId) throw new Error('没有找到负责人的对话，请刷新后重试')
       if (simulated) return
       const args = ['agent', 'send', 'orca_session_id:' + chatId.replace(/^(?:chat:)?orca_session_id:/, ''), message, '--json']
       try { await run(args) } catch (error) {
         if (object(error).code !== 'agent_unknown') throw error
-        await run(['bot', 'chats', 'open', chatId, '--bot', owner, '--json'])
+        await run(['bot', 'chats', 'open', chatId, '--bot', bot, '--json'])
         await run(args)
       }
     }
@@ -806,7 +814,7 @@ export function createWorker(
                 ? '主人已确认满意，请关闭这条待办，同时把 project-groups.json 中本项目的当前大阶段更新为最新状态。'
                 : '请按这条回复处理当前问题，若还有其他问题请继续请主人选择。'
 
-        await send(card.botName, card.chatId || homeFor(card.botName),
+        await send(card.botName, card.chatId,
           '项目「' + card.projectName + '」的待办 #' + card.number + '「' + card.title + '」。问题：' + card.question +
           '\n主人的回复：' + response + '\n' + action +
           (isGrillStep ? '' : '当前任务完成后，请检查本项目排队列表，自动开始下一条明确任务。') +
@@ -840,7 +848,7 @@ export function createWorker(
             '保留原决策卡，等主人明确确认后再提交最终答复。')
           return counts(snapshot)
         }
-        await send(card.botName, card.chatId || homeFor(card.botName),
+        await send(card.botName, card.chatId,
           '【决策卡 Grill me 盘清】项目「' + card.projectName + '」的待办 #' + card.number + '「' + card.title + '」。' +
           '原问题：' + card.question + '\n' +
           '主人对这道题目前拿不准怎么选，请你**保持待办 #' + card.number + ' 开启、不要关闭**，立刻切进 grill-me 逐题引导模式：' +
@@ -870,7 +878,7 @@ export function createWorker(
           return { message: '已加入内核任务队列' }
         }
         const { owner, chatId } = projectTarget(project)
-        await send(owner, chatId || homeFor(owner), '项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') +
+        await send(owner, chatId, '项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') +
           '）。' + (chatId ? '' : '请先找到或创建这个项目的专属负责人子对话，将任务交给它。') +
           '请把以下任务加入该项目的排队列表（Planned）。空闲且需求明确时直接开始，正在忙时按顺序排队。\n主人的任务：' + task + reportReminder())
         return { message: '已将任务发给' + (chatId ? '项目负责人' : owner + ' Bot，请它安排负责人') }
@@ -887,7 +895,7 @@ export function createWorker(
           return { message: '已发起盘点，请到前台 Bot 对话继续' }
         }
         const { owner, chatId } = projectTarget(project)
-        await send(owner, chatId || homeFor(owner),
+        await send(owner, chatId,
           '【盘一盘需求 Grill】项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') + '）。' +
           (chatId ? '' : '请先找到或创建这个项目的专属负责人子对话，将此需求盘点交由它接手。') +
           '主人目前对这个项目下一步想干什么还比较模糊，请你先用只读方式快速摸清仓库现状、最近提交和未完事项（不要擅自改代码），' +
@@ -902,7 +910,7 @@ export function createWorker(
         const project = projectFor(input)
         const name = botProjectName(project)
         const { owner, chatId } = projectTarget(project)
-        await send(owner, chatId || homeFor(owner),
+        await send(owner, chatId,
           '【复盘现状·拉回掌控】项目「' + name + '」（仓库 ' + project.repos.map(r => r.name).join('、') + '）。' +
           (chatId ? '' : '请先找到或创建这个项目的专属负责人子对话来接手复盘。') +
           '主人一段时间没盯这个项目，担心之前有些小任务被标了完成但实际大目标还没收尾。请你用只读方式快速核查仓库最新提交、未合并分支、本地未提交改动与近期待办，' +
@@ -1001,7 +1009,8 @@ export function createWorker(
         return counts(snapshot)
       }),
       handlePanel('queue.openChat', ({ chatId, botName, source: targetSource }) => serialize(async () => {
-        if (targetSource === 'kernel') {
+        if (targetSource === 'kernel' || (botName === separateManager() && source.items.some(item =>
+          belongsTo(item, bot) === botName && chatId && str(object(item.chat).id) === chatId))) {
           const target = await frontChat()
           if (!simulated) await run(['bot', 'chats', 'open', target, '--bot', bot, '--focus', '--json'])
           return { message: '已打开前台 Bot 对话' }
@@ -1062,7 +1071,7 @@ export function createWorker(
             await publish()
           }
           if (key === 'botName') {
-            const nextBot = str(await orca.settings.get(key)) || '项目'
+            const nextBot = frontBotName(await orca.settings.get(key))
             if (bot === nextBot) return
             await orca.storage.set(archiveKey(bot), state)
             bot = nextBot

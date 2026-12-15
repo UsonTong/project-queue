@@ -332,7 +332,6 @@ export function aggregate(
     { name: botName, exists: false, agent: '' }, { name: '项目经理', exists: false, agent: '' }
   ]
   const { name: managerBotName, exists: managerBotExists } = botLayers[1]
-  const defaultOwner = managerBotExists ? managerBotName : botName
   const projects = new Map<string, Project>()
   const terms = new Map<string, Project>()
   const repos = new Map<string, Project>()
@@ -346,7 +345,7 @@ export function aggregate(
     .filter(decision => decision.status === 'open' && ledgerProjects.has(decision.projectId)).map(decision => decision.id))
   const chatKey = (owner: string, id: string) => JSON.stringify([owner, id])
   const getProject = (name: string) => {
-    if (!projects.has(name)) projects.set(name, newProject(name, defaultOwner))
+    if (!projects.has(name)) projects.set(name, newProject(name, botName))
     return projects.get(name)!
   }
   for (const repo of data.repos) {
@@ -404,7 +403,6 @@ export function aggregate(
     p.lastActiveAt = Math.max(p.lastActiveAt, activity(chat))
   }
   for (const [project, byBot] of projectChats) {
-    if (byBot.has(botName) && !byBot.has(defaultOwner)) project.primaryBotName = botName
     project.primaryChatId = byBot.get(project.primaryBotName) ?? null
   }
 
@@ -458,7 +456,7 @@ export function aggregate(
     const grillState = state.grilling[key]
     const card: QueueCard = {
       number, title, eventId, projectName: p.name, botName: owner, source: 'bot',
-      chatId: knownChats.has(ownerChatKey) ? chatId : projectChats.get(p)?.get(owner) ?? null,
+      chatId: chatId && (owner !== botName || knownChats.has(ownerChatKey)) ? chatId : projectChats.get(p)?.get(owner) ?? null,
       at: time(object(item.question).at) || time(item.createdAt) || info.at,
       grillWaiting: Boolean(grillState),
       grillNote: grillState?.note || '',

@@ -1404,7 +1404,7 @@ function stallLabel(d) {
   const parts = ['已停工', reasons[d.kind]];
   if (d.kernel) parts.push('内核接管');
   else if (d.notification) parts.push(d.notification.state === 'sent'
-    ? (d.notification.to === 'bot:项目经理' ? '已通知项目经理' : '已通知协调者') : '通知未确认');
+    ? (d.notification.to.startsWith('bot:') ? '已通知 ' + d.notification.to : '已通知协调者') : '通知未确认');
   else if (d.resumes.length) {
     const delivered = d.resumes.filter(r => r.state === 'sent').length;
     parts.push(delivered ? `已自动续做 ${delivered}/2` : '续做未确认');
@@ -1571,6 +1571,7 @@ function renderQueueView(s) {
         <span class="q-proj">${esc(cur.projectName)}</span>
         <span class="q-kind ${kindCls}">${kindText}</span>
         ${sourceLabel(cur.source)}
+        ${cur.source === 'bot' && cur.botName !== s.botName ? `<span class="meta-txt">${esc(cur.botName)} #${cur.number} · 前台接手</span>` : ''}
         <span class="meta-txt">${esc(relTime(cur.at))}</span>
       </div>
       <div class="q-meta-r">
@@ -1950,7 +1951,7 @@ function renderModelsView(s) {
       <div class="model-override-bar"><div class="model-controls">${projectPicker}${rolePicker}${omPill('override', '项目覆写', overrideSpec(cfg))}${addButton}</div></div>
     </section>
     <footer class="model-footer repo-txt">防漏回传兜底：${s.watchdogStats.running ? '运行中' : '暂未运行'}（目标前台：${esc(s.botName)} · 已兜底 ${s.watchdogStats.triggeredCount} 次）
-      <div>内核事件转发：${s.forwardStats?.running ? '运行中' : '暂未运行'}（已转发 ${s.forwardStats?.sent ?? 0} 条）${s.forwardCheck ? ' · 通道自检：' + esc(s.forwardCheck) : ''}</div>
+      <div>内核事件转发：${s.forwardStats?.running ? '运行中' : '暂未运行'}（已转发 ${s.forwardStats?.sent ?? 0} 条） · 目标：bot:项目 主聊天${s.forwardCheck ? ' · 通道自检：' + esc(s.forwardCheck) : ''}</div>
     </footer>
     ${renderOmPopover(cfg)}
   </div>`;

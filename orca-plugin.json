@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "project-queue",
   "name": "项目待处理队列",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "集中查看各项目等你回复的事、盘一盘需求、防失联复盘，并给项目负责人发决定和新任务。",
   "engines": {
     "orca": ">=1.4.291"
@@ -94,8 +94,8 @@
         "key": "managerBotName",
         "type": "string",
         "default": "项目经理",
-        "title": "第 2 层项目经理 Bot 名称",
-        "description": "后台第 2 层项目负责人 Bot；未创建时自动回退到前台 Bot。"
+        "title": "历史待办 Bot 名称",
+        "description": "只读汇总历史待办，内核事件直接通知「项目」主聊天。"
       },
       {
         "key": "refreshSeconds",

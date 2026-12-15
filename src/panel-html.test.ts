@@ -6,7 +6,11 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 // @ts-ignore Node built-in
 import { runInNewContext } from 'node:vm'
-import { assert, test } from 'orca/testing'
+import { assert as orcaAssert, test } from 'orca/testing'
+
+// Orca re-exports node:assert/strict but declares only a subset of its methods.
+type PanelAssert = typeof orcaAssert & { doesNotMatch(value: string, pattern: RegExp): void }
+const assert: PanelAssert = orcaAssert as PanelAssert
 
 const htmlPath = join(fileURLToPath(new URL('.', import.meta.url)), 'panel.html')
 
@@ -303,6 +307,7 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
   assert.match(root.innerHTML, /topbar-back[^>]*data-act="toggle-models"[\s\S]*?←[\s\S]*?模型设置/)
   assert.match(root.innerHTML, /icon-btn on" data-act="toggle-models"/)
   assert.match(root.innerHTML, /内核事件转发：运行中（已转发 7 条）/)
+  assert.match(root.innerHTML, /目标：bot:项目 主聊天/)
   assert.match(root.innerHTML, /通道自检：通过/)
   assert.match(root.innerHTML, /转发失败 &lt;卡片&gt;[\s\S]*data-act="confirm-forward" data-event="e&quot;&lt;1"[^>]*>已人工核对/)
   assert.doesNotMatch(root.innerHTML, /data-act="toggle-filter"/)
