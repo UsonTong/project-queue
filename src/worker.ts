@@ -1067,15 +1067,25 @@ export function createWorker(
     let history = new CanvasHistory()
     let canvas: CanvasState | undefined, reading: Promise<CanvasState> | undefined
     let canvasClient: KernelClient | undefined
+    let canvasLedger: KernelLedger | undefined
+    let canvasError: string | undefined
+    let canvasIncludeProbes = false
     function invalidateCanvas() {
-      canvas = reading = canvasClient = undefined
+      canvas = reading = canvasClient = canvasLedger = canvasError = undefined
       history = new CanvasHistory()
+    }
+    function buildCanvas(data: KernelLedger, at: number, includeProbes: boolean, error?: string): CanvasState {
+      const next = canvasState(data, history, at, snapshot.projects, { includeProbes })
+      if (error) next.error = error
+      canvasIncludeProbes = includeProbes
+      canvas = next
+      return next
     }
     function offlineCanvas(error: string): CanvasState {
       return { projects: [], syncedAt: 0, totals: { running: 0, queued: 0, decisions: 0, delivered: 0 },
         ...canvas, connected: false, error }
     }
-    async function readCanvas(events: CanvasHistory) {
+    async function readCanvas(events: CanvasHistory, includeProbes: boolean) {
       if (mode === 'bots') return offlineCanvas('当前仅使用机器人数据，请在设置中启用内核')
       const version = kernelWrites
       try {
@@ -1094,10 +1104,9 @@ export function createWorker(
         const [data, eventError] = await Promise.all([client.readLedger(), readEvents().catch(() => '事件同步延迟')])
         if (history !== events || version !== kernelWrites || stopped) return canvas ?? offlineCanvas('正在重新同步')
         canvasClient = client
-        canvas = canvasState(data.ledger, events, clock(), snapshot.projects)
-        if (eventError) canvas.error = eventError
-        if (data.truncated) canvas.error = '决策卡列表已达上限'
-        return canvas
+        canvasLedger = data.ledger
+        canvasError = data.truncated ? '决策卡列表已达上限' : eventError || undefined
+        return buildCanvas(data.ledger, clock(), includeProbes, canvasError)
       } catch (error) {
         if (events === history && version === kernelWrites) {
           canvasClient = undefined
@@ -1106,12 +1115,13 @@ export function createWorker(
         return canvas ?? offlineCanvas('等待同步')
       }
     }
-    function refreshCanvas() {
+    function refreshCanvas(includeProbes = false) {
       if (!reading) {
-        const pending = readCanvas(history).finally(() => { if (reading === pending) reading = undefined })
+        const pending = readCanvas(history, includeProbes).finally(() => { if (reading === pending) reading = undefined })
         reading = pending
       }
-      return reading
+      return reading.then(result => canvasLedger && canvasIncludeProbes !== includeProbes
+        ? buildCanvas(canvasLedger, result.syncedAt || clock(), includeProbes, canvasError) : result)
     }
     function taskAction({ taskId, action }: PluginRequestInput<'canvas.taskAction'>) {
       return interact('canvas/' + taskId, async () => {
@@ -1123,6 +1133,7 @@ export function createWorker(
         kernelWrites++
         reading = undefined
         canvas = undefined
+        canvasLedger = undefined
         refreshAfterAction()
         return { message: action === 'defer' ? '已排到队尾' : action === 'pause' ? '已暂停任务' : '已恢复任务' }
       })
@@ -1135,8 +1146,15 @@ export function createWorker(
     await refresh()
     if (stopped) return
     subscriptions.push(
-      handlePanel('canvas.getState', () => canvas && clock() - canvas.syncedAt < 3000 ? canvas : refreshCanvas()),
-      handlePanel('canvas.refresh', refreshCanvas),
+      handlePanel('canvas.getState', input => {
+        const includeProbes = input?.includeProbes === true
+        if (canvas && clock() - canvas.syncedAt < 3000) {
+          return canvasIncludeProbes === includeProbes || !canvasLedger
+            ? canvas : buildCanvas(canvasLedger, canvas.syncedAt, includeProbes, canvasError)
+        }
+        return refreshCanvas(includeProbes)
+      }),
+      handlePanel('canvas.refresh', input => refreshCanvas(input?.includeProbes === true)),
       handlePanel('canvas.taskAction', taskAction),
       handlePanel('canvas.openQueue', async () => ({ message: await openQueue() })),
       handlePanel('canvas.openChat', ({ projectId }) => interact('canvas/chat', async () => {

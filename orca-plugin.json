@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "project-queue",
   "name": "项目待处理队列",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "集中查看各项目等你回复的事、盘一盘需求、防失联复盘，并给项目负责人发决定和新任务。",
   "engines": {
     "orca": ">=1.4.291"

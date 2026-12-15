@@ -1,76 +1,198 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Background, Controls, Handle, MiniMap, Position, ReactFlow, useNodesState,
   type NodeProps, type ReactFlowInstance } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import './canvas.css'
 import type { CanvasAction, CanvasProject, CanvasState, CanvasTask } from './protocol'
-import { connections, taskId } from './canvas-edges'
-import { arrange, gap, groupId, stride, type FlowNode, type GroupNode, type TaskNode } from './canvas-layout'
+import { swimlaneConnections } from './canvas-edges'
+import { arrange, computeSafeViewport, type DeliveredNode, type FlowNode, type GroupNode,
+  type OverflowNode, type TaskNode } from './canvas-layout'
 
 const stages = ['派发', '编码', '验收', '审查', '交付']
-const actionLabel = { pause: '暂停', resume: '恢复', defer: '排到队尾' }
+const actionLabel: Record<CanvasAction, string> = { pause: '暂停', resume: '恢复', defer: '排到队尾' }
 const clock = (at: number) => new Date(at).toTimeString().slice(0, 8)
 const rpc = window.orca.plugin
+
+type CanvasContextValue = {
+  selectedId: string
+  selectTask: (id: string) => void
+  toggleExpand: (projectId: string) => void
+}
+const CanvasContext = createContext<CanvasContextValue>({
+  selectedId: '',
+  selectTask: () => {},
+  toggleExpand: () => {}
+})
+
 const icons = {
   align: 'M3 4h7v6H3z M14 4h7v6h-7z M3 14h7v6H3z M14 14h7v6h-7z',
   fit: 'M3 9V4h5 M16 4h5v5 M21 15v5h-5 M8 20H3v-5 M9 9h6v6H9z',
   refresh: 'M20 10a8 8 0 1 0-1 7 M20 4v6h-6',
   project: 'M3 6a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z',
   close: 'M5 5l14 14 M19 5 5 19',
-  time: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 7v5l3 2'
+  time: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 7v5l3 2',
+  check: 'M5 13l4 4L19 7'
 }
-function Icon({ name }: { name: keyof typeof icons }) {
-  return <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-    strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d={icons[name]} /></svg>
+function Icon({ name, size = 14 }: { name: keyof typeof icons; size?: number }) {
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d={icons[name]} /></svg>
 }
-function Steps({ task }: { task: CanvasTask }) {
-  return <div className="steps">{stages.map((s, i) =>
-    <span key={s} className={i < task.step ? 'reached' : ''} aria-current={i + 1 === task.step ? 'step' : undefined}>{s}</span>)}</div>
-}
-function Group({ data: { project: p } }: NodeProps<GroupNode>) {
-  const environments = [...new Set(p.members.map(m => m.environment))]
-  return <div className="group">
-    <div className="groupName"><Icon name="project"/><strong title={p.name}>{p.name}</strong><code>{environments.join(' / ')}</code></div>
-    <div className="summary">进行中 <b>{p.running}</b>　排队 <b>{p.queued}</b>　今日已交付 <b>{p.delivered}</b>
-      {!!p.decisions && <span>　待决策 {p.decisions}</span>}</div>
-    {!p.tasks.length && <div className="emptyGroup">暂无任务</div>}
-  </div>
-}
-function Badge({ task }: { task: CanvasTask }) {
-  return <span className="badge"><i/>{task.label}</span>
-}
+
 function taskTitle(t: CanvasTask) {
   return t.id.startsWith('probe-') && t.title === 'Read-only pilot smoke probe'
     ? t.projectId + ' 只读冒烟测试' : t.title
 }
-function Task({ data: { task: t } }: NodeProps<TaskNode>) {
-  return <article className={t.tone}>
-    <Handle type="target" position={Position.Top}/>
-    <div className="line"><Badge task={t}/><small><Icon name="time"/>{t.elapsed}</small></div>
-    <h3 title={t.title}>{taskTitle(t)}</h3>
-    <div className="detail" title={t.detail}>{t.detail}</div>
+
+function liveActivityText(t: CanvasTask) {
+  if (t.tone === 'decision') return '等待你在队列中处理决策卡'
+  if (t.tone === 'running') {
+    if (t.step === 2) {
+      const prefix = t.provider ? t.provider + ' 正在编码' : '正在编码'
+      const tail = t.detail.match(/（(.+)）/)?.[1] || ('已运行 ' + t.elapsed)
+      return prefix + ' · ' + tail
+    }
+    if (t.step === 3) {
+      const tail = t.detail.match(/（(.+)）/)?.[1]
+      return '离线验收执行中' + (tail ? ' · ' + tail : '')
+    }
+    if (t.step === 4) return (t.provider ? t.provider + ' 正在跨模型审查' : '正在跨模型审查')
+    if (t.step === 5) return '正在合并交付 · 已运行 ' + t.elapsed
+    return '内核已领取，准备派发'
+  }
+  return t.detail
+}
+
+function Steps({ task }: { task: CanvasTask }) {
+  return <div className="steps">{stages.map((s, i) => {
+    const reached = i < task.step
+    const current = i + 1 === task.step
+    return <span key={s} className={reached ? 'reached' : ''} aria-current={current ? 'step' : undefined}>
+      <b className="bar"/><em>{s}</em>
+    </span>
+  })}</div>
+}
+
+function Badge({ label, tone }: { label: string; tone: CanvasTask['tone'] }) {
+  return <span className={'badge ' + tone}><i/>{label}</span>
+}
+
+function Group({ data: { project: p, headerWidth } }: NodeProps<GroupNode>) {
+  const environments = [...new Set(p.members.map(m => m.environment))]
+  const hasActive = p.running > 0 || p.decisions > 0
+  return <div className={'lane ' + (hasActive ? 'laneActive' : 'laneQuiet')}>
+    <div className="laneHead" style={{ width: headerWidth }}>
+      <div className="laneTitle">
+        <Icon name="project" size={15}/>
+        <strong title={p.name}>{p.name}</strong>
+      </div>
+      <div className="laneEnv"><code>{environments.join(' / ')}</code></div>
+      <div className="laneStats">
+        <span className={p.running ? 'stat running' : 'stat muted'}><i/>进行中 <b>{p.running}</b></span>
+        <span className={p.queued ? 'stat queued' : 'stat muted'}><i/>排队 <b>{p.queued}</b></span>
+        <span className={p.delivered ? 'stat done' : 'stat muted'}><i/>今日交付 <b>{p.delivered}</b></span>
+        {!!p.decisions && <span className="stat decision"><i/>待决策 <b>{p.decisions}</b></span>}
+      </div>
+    </div>
+    <div className="laneTrack">
+      {!p.tasks.length && <div className="emptyLane">暂无进行中或近期任务</div>}
+    </div>
+  </div>
+}
+
+function Delivered({ data: { project, tasks } }: NodeProps<DeliveredNode>) {
+  const { selectedId, selectTask } = useContext(CanvasContext)
+  const count = project.delivered > 0 ? project.delivered : tasks.length
+  const heading = project.delivered > 0 ? `今日已交付 ${count} 单` : `最近已完成 ${count} 单`
+  return <div className="deliveredCard done">
+    <div className="deliveredHead">
+      <Icon name="check" size={13}/>
+      <span>{heading}</span>
+    </div>
+    <div className="deliveredList">
+      {tasks.map(t => (
+        <button
+          key={t.id}
+          type="button"
+          className={'deliveredRow nodrag' + (selectedId === t.id ? ' active' : '')}
+          title={taskTitle(t)}
+          onClick={e => { e.stopPropagation(); selectTask(t.id) }}
+        >
+          <time>{t.deliveredAt || t.elapsed}</time>
+          <span>{taskTitle(t)}</span>
+        </button>
+      ))}
+    </div>
+    <Handle type="source" position={Position.Right}/>
+  </div>
+}
+
+function Task({ data: { task: t, tier, queueIndex, showRepo } }: NodeProps<TaskNode>) {
+  const { selectedId } = useContext(CanvasContext)
+  const active = selectedId === t.id
+
+  if (tier === 'compact') {
+    const compactLabel = t.status === 'queued' && queueIndex ? `排队 #${queueIndex}` : t.label
+    return <article className={'card compact ' + t.tone + (active ? ' isSelected' : '')}>
+      <Handle type="target" position={Position.Left}/>
+      <div className="line compactHead">
+        <Badge label={compactLabel} tone={t.tone}/>
+        <small>{t.elapsed}</small>
+      </div>
+      <h3 className="compactTitle" title={t.title}>{taskTitle(t)}</h3>
+      <Handle type="source" position={Position.Right}/>
+    </article>
+  }
+
+  const modelText = t.model || t.provider || '模型分配中'
+  return <article className={'card focus ' + t.tone + (active ? ' isSelected' : '')}>
+    <Handle type="target" position={Position.Left}/>
+    <div className="line">
+      <Badge label={t.label} tone={t.tone}/>
+      <small><Icon name="time" size={12}/>{t.elapsed}</small>
+    </div>
+    <h3 className="focusTitle" title={t.title}>{taskTitle(t)}</h3>
+    <div className="liveBox" title={t.detail}><i/><span>{liveActivityText(t)}</span></div>
     <Steps task={t}/>
-    <div className="line"><code>{t.model || t.provider || (t.tone === 'queued' ? '模型待分配' : '未记录模型')}</code><small>#{t.id.slice(0, 8)}</small></div>
-    <Handle type="source" position={Position.Bottom}/>
+    <div className="line focusFoot">
+      <code className="modelChip">{modelText}</code>
+      {showRepo && <small className="repoTag">{t.projectId}</small>}
+    </div>
+    <Handle type="source" position={Position.Right}/>
   </article>
 }
-const nodeTypes = { project: Group, task: Task }
+
+function Overflow({ data: { projectId, hiddenCount, expanded } }: NodeProps<OverflowNode>) {
+  const { toggleExpand } = useContext(CanvasContext)
+  return <button
+    type="button"
+    className="overflowCard nodrag"
+    onClick={e => { e.stopPropagation(); toggleExpand(projectId) }}
+  >
+    <strong>{expanded ? '收起多余排队 ▴' : `+ 还有 ${hiddenCount} 条排队`}</strong>
+    <span>{expanded ? '恢复显示前 3 条' : '点击展开全部 ▾'}</span>
+  </button>
+}
+
+const nodeTypes = { project: Group, delivered: Delivered, task: Task, overflow: Overflow }
 const aria = {
   'controls.zoomIn.ariaLabel': '放大', 'controls.zoomOut.ariaLabel': '缩小', 'controls.fitView.ariaLabel': '适配视野',
   'controls.ariaLabel': '画布控制', 'minimap.ariaLabel': '缩略图', 'handle.ariaLabel': '连接点',
   'node.a11yDescription.default': '按回车键查看任务，使用方向键移动。', 'edge.a11yDescription.default': '任务流转',
   'node.a11yDescription.ariaLiveMessage': ({ x, y }: { x: number; y: number }) => '移动至 ' + x + '，' + y
 }
+
 type Operation = CanvasAction | 'chat' | 'queue'
 function Drawer({ task: t, project, close, act, disabled, offline }: {
   task: CanvasTask; project: CanvasProject; close: () => void; act: (action: Operation) => void; disabled: boolean; offline: boolean
 }) {
-  const member = project.members.find(m => m.id === t.projectId)!
+  const member = project.members.find(m => m.id === t.projectId) ?? project.members[0]
   return <aside className={t.tone}>
-    <div className="line"><Badge task={t}/><button onClick={close} aria-label="关闭详情"><Icon name="close"/></button></div>
-    <h2 title={t.title}>{taskTitle(t)}</h2><p>{member.name} · {member.environment}</p>
-    <Steps task={t}/><div className="dynamic">{t.detail}</div>
+    <div className="line"><Badge label={t.label} tone={t.tone}/><button onClick={close} aria-label="关闭详情"><Icon name="close"/></button></div>
+    <h2 title={t.title}>{taskTitle(t)}</h2>
+    <p className="drawerSub">{member.name} · {member.environment}</p>
+    <Steps task={t}/>
+    <div className="liveBox drawerLive"><i/><span>{t.tone === 'running' || t.tone === 'decision' ? liveActivityText(t) : t.detail}</span></div>
     <dl>{[['当前模型', [t.provider, t.model].filter(Boolean).join(' · ')], ['分支', t.branch],
       ['提交', t.headCommit], ['耗时', t.elapsed], ['最近心跳', t.heartbeat ? clock(t.heartbeat) : ''], ['任务编号', t.id]]
       .map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value || '暂无'}</dd></div>)}</dl>
@@ -80,27 +202,35 @@ function Drawer({ task: t, project, close, act, disabled, offline }: {
       <button disabled={disabled} onClick={() => act('chat')}>打开项目对话 ↗</button>
     </div>
     <h4>最近事件</h4>
-    {t.events.length ? t.events.map((event, i) => <div className="event" key={i}><time title={new Date(event.at).toLocaleString('zh-CN')}>{clock(event.at)}</time>{event.text}</div>) : <p>尚无事件记录</p>}
+    {t.events.length ? t.events.map((event, i) => <div className="event" key={i}><time title={new Date(event.at).toLocaleString('zh-CN')}>{clock(event.at)}</time><span>{event.text}</span></div>) : <p className="drawerSub">尚无事件记录</p>}
   </aside>
 }
 
 function App() {
   const [state, setState] = useState<CanvasState>()
   const [all, setAll] = useState(false)
+  const [showProbes, setShowProbes] = useState(false)
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const [selected, select] = useState('')
   const [message, notify] = useState('')
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState(false)
   const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>([])
   const [flow, setFlow] = useState<ReactFlowInstance<FlowNode>>()
+  const mainRef = useRef<HTMLElement>(null)
   const generation = useRef(0)
   const syncing = useRef(false)
-  const load = useCallback(async (force = false) => {
-    if (syncing.current && !force) return
+  const includeProbes = all && showProbes
+  const includeProbesRef = useRef(includeProbes)
+  includeProbesRef.current = includeProbes
+
+  const load = useCallback(async (force = false, probesOverride?: boolean) => {
+    const probes = probesOverride ?? includeProbesRef.current
+    if (syncing.current && !force && probesOverride === undefined) return
     syncing.current = true
     const n = ++generation.current
     try {
-      const next = await rpc.request(force ? 'canvas.refresh' : 'canvas.getState')
+      const next = await rpc.request(force ? 'canvas.refresh' : 'canvas.getState', { includeProbes: probes })
       if (n !== generation.current) return
       setState(next)
       setFailure(false)
@@ -111,6 +241,7 @@ function App() {
       if (n === generation.current) syncing.current = false
     }
   }, [])
+
   useEffect(() => {
     let visible = true
     let timer: number
@@ -130,35 +261,77 @@ function App() {
     poll()
     return () => { observer.disconnect(); clearTimeout(timer); document.removeEventListener('visibilitychange', poll) }
   }, [load])
+
+  const prevProbes = useRef(includeProbes)
   useEffect(() => {
+    if (prevProbes.current !== includeProbes) {
+      prevProbes.current = includeProbes
+      void load(false, includeProbes)
+    }
+  }, [includeProbes, load])
+
+  useEffect(() => {
+    if (!message) return
     const timer = window.setTimeout(() => notify(''), 3500)
     return () => clearTimeout(timer)
   }, [message])
+
   const projects = useMemo(() => state?.projects.filter(p => all || p.active) ?? [], [state, all])
-  const edges = useMemo(() => projects.flatMap(connections), [projects])
+  const edges = useMemo(() => projects.flatMap(p => swimlaneConnections(p, expanded.has(p.id))), [projects, expanded])
   const selectedProject = projects.find(p => p.tasks.some(t => t.id === selected))
   const task = selectedProject?.tasks.find(t => t.id === selected)
-  const previous = useRef(new Set<string>())
-  const filter = useRef(all)
-  function align(reset: boolean) {
-    const columns = Math.min(projects.length || 1, Math.max(1, Math.floor(window.innerWidth / 370)))
-    const zoom = Math.min(1, (window.innerWidth - 26) / (columns * stride - gap))
-    setNodes(arrange(projects, columns))
-    if (reset) void flow?.setViewport({ x: (window.innerWidth - (columns * stride - gap) * zoom) / 2, y: 18, zoom })
-  }
+
+  const toggleExpand = useCallback((projectId: string) => {
+    setExpanded(current => {
+      const next = new Set(current)
+      if (next.has(projectId)) next.delete(projectId)
+      else next.add(projectId)
+      return next
+    })
+  }, [])
+
+  const previousIds = useRef(new Set<string>())
+  const prevFilter = useRef({ all, includeProbes })
+  const prevExpanded = useRef(expanded)
+
+  const align = useCallback((reset: boolean, targetProjects = projects, targetExpanded = expanded) => {
+    const arranged = arrange(targetProjects, targetExpanded)
+    setNodes(arranged)
+    if (reset && flow) {
+      const rect = mainRef.current?.getBoundingClientRect()
+      const vw = rect?.width || window.innerWidth
+      const vh = rect?.height || Math.max(300, window.innerHeight - 90)
+      void flow.setViewport(computeSafeViewport(arranged, vw, vh))
+    }
+  }, [projects, expanded, flow, setNodes])
+
   useLayoutEffect(() => {
     if (!flow) return
-    const groups = new Map(projects.map(p => [groupId(p), p]))
-    const tasks = new Map(projects.flatMap(p => p.tasks.map(t => [taskId(t), t] as const)))
-    const ids = new Set([...groups.keys(), ...tasks.keys()])
-    const reset = !previous.current.size || filter.current !== all
-    if (reset || [...ids].some(id => !previous.current.has(id))) align(reset)
-    else setNodes(current => current.filter(n => ids.has(n.id)).map(n => n.type === 'task'
-      ? { ...n, data: { task: tasks.get(n.id)! } } : { ...n, data: { project: groups.get(n.id)! } }))
-    previous.current = ids
-    filter.current = all
+    const nextArranged = arrange(projects, expanded)
+    const nextMap = new Map(nextArranged.map(n => [n.id, n]))
+    const nextIds = new Set(nextMap.keys())
+    const filterChanged = prevFilter.current.all !== all || prevFilter.current.includeProbes !== includeProbes
+    const expandedChanged = prevExpanded.current !== expanded
+    const firstLoad = !previousIds.current.size && nextIds.size > 0
+    const structureChanged = nextIds.size !== previousIds.current.size || [...nextIds].some(id => !previousIds.current.has(id))
+
+    if (firstLoad || filterChanged) {
+      align(true, projects, expanded)
+    } else if (expandedChanged || structureChanged) {
+      setNodes(nextArranged)
+    } else {
+      // Preserve user zoom/pan and manually dragged node coordinates across polling updates.
+      setNodes(current => current.filter(n => nextMap.has(n.id)).map(n => {
+        const fresh = nextMap.get(n.id)!
+        return { ...n, data: fresh.data } as FlowNode
+      }))
+    }
+    previousIds.current = nextIds
+    prevFilter.current = { all, includeProbes }
+    prevExpanded.current = expanded
     if (!task) select('')
-  }, [projects, flow])
+  }, [projects, expanded, all, includeProbes, flow, align, setNodes, task])
+
   async function act(action: Operation) {
     if (busy) return
     setBusy(true)
@@ -173,10 +346,14 @@ function App() {
       void load()
     } finally { setBusy(false) }
   }
+
+  const contextValue = useMemo(() => ({ selectedId: selected, selectTask: select, toggleExpand }), [selected, toggleExpand])
   const totals = state?.totals
   const idle = (state?.projects.length ?? 0) - projects.length
   const online = !!state?.connected && !failure
-  return <>
+  const canToggleProbes = all && ((state?.hiddenProbes ?? 0) > 0 || showProbes)
+
+  return <CanvasContext.Provider value={contextValue}>
     <header>
       <div className="metrics">
         <span className="running"><i/>运行/验收 <b>{totals?.running ?? '–'}</b></span>
@@ -186,32 +363,71 @@ function App() {
       </div>
       <div className="tools">
         <div className="switch">{['活跃项目', '全部项目'].map((name, i) =>
-          <button key={name} aria-pressed={all === !!i} onClick={() => setAll(!!i)}>{name}</button>)}</div>
+          <button key={name} aria-pressed={all === !!i} onClick={() => {
+            const nextAll = !!i
+            setAll(nextAll)
+            if (!nextAll) setShowProbes(false)
+          }}>{name}</button>)}</div>
+        {canToggleProbes && (
+          <button
+            className="probeToggle"
+            aria-pressed={showProbes}
+            onClick={() => setShowProbes(v => !v)}
+            title="默认隐藏系统只读冒烟探测任务，可在此临时展开"
+          >含系统冒烟</button>
+        )}
         <button onClick={() => align(true)}><Icon name="align"/>自动对齐</button>
-        <button onClick={() => flow?.fitView({ padding: 0.07, duration: 280 })}><Icon name="fit"/>适配视野</button>
+        <button onClick={() => flow?.fitView({ padding: { top: '16px', right: '20px', bottom: '86px', left: '20px' }, maxZoom: 1, duration: 260 })}><Icon name="fit"/>适配视野</button>
         <button onClick={() => load(true)}><Icon name="refresh"/>立即刷新</button>
       </div>
       <div className={'sync ' + (online ? 'done' : 'decision')}><i/>{online ? '内核在线' : failure || state ? '内核离线' : '连接中'}
         {!!state?.syncedAt && <time title="上次同步">{clock(state.syncedAt)}</time>}</div>
     </header>
-    <main>
-      <ReactFlow<FlowNode> nodes={nodes} edges={edges} nodeTypes={nodeTypes} onNodesChange={onNodesChange}
+    <main ref={mainRef}>
+      <ReactFlow<FlowNode>
+        nodes={nodes}
+        edges={edges}
+        nodeTypes={nodeTypes}
+        onNodesChange={onNodesChange}
         onInit={setFlow}
-        onNodeClick={(_, node) => select(node.type === 'task' ? node.data.task.id : '')}
-        onPaneClick={() => select('')} nodesConnectable={false} edgesFocusable={false} deleteKeyCode={null}
-        minZoom={0.04} maxZoom={2} ariaLabelConfig={aria} proOptions={{ hideAttribution: true }}>
-        <Background gap={20} size={1.1} color="var(--dots)"/>
-        <Controls showInteractive={false} orientation="horizontal"/>
-        <MiniMap<FlowNode> pannable zoomable style={{ width: 124, height: 82 }}
-          bgColor="var(--surface)" maskColor="color-mix(in srgb, var(--base) 68%, transparent)"
-          maskStrokeColor="var(--sub)" maskStrokeWidth={2} nodeColor={n => n.type === 'task' ? 'var(--map-' + n.data.task.tone + ')' : 'var(--line)'}/>
+        onNodeClick={(_, node) => {
+          if (node.type === 'task') select(node.data.task.id)
+          else if (node.type === 'overflow') toggleExpand(node.data.projectId)
+          else select('')
+        }}
+        onPaneClick={() => select('')}
+        nodesConnectable={false}
+        edgesFocusable={false}
+        deleteKeyCode={null}
+        minZoom={0.2}
+        maxZoom={1.8}
+        ariaLabelConfig={aria}
+        proOptions={{ hideAttribution: true }}
+      >
+        <Background gap={24} size={1} color="var(--dots)"/>
+        <Controls position="bottom-right" showInteractive={false} orientation="horizontal" style={{ right: 126, bottom: 10 }}/>
+        <MiniMap<FlowNode>
+          position="bottom-right"
+          pannable
+          zoomable
+          style={{ width: 106, height: 62, right: 10, bottom: 10 }}
+          bgColor="color-mix(in srgb, var(--surface) 84%, transparent)"
+          maskColor="color-mix(in srgb, var(--base) 68%, transparent)"
+          maskStrokeColor="var(--sub)"
+          maskStrokeWidth={1.5}
+          nodeColor={n => n.type === 'task'
+            ? 'var(--map-' + n.data.task.tone + ')'
+            : n.type === 'delivered' ? 'var(--map-done)'
+            : n.type === 'overflow' ? 'var(--map-queued)'
+            : 'var(--line)'}
+        />
       </ReactFlow>
-      {!projects.length && <div className="blank">{failure ? '同步失败，请重试' : !state ? '正在同步内核任务…' : state.error || '暂无活跃任务'}</div>}
+      {!projects.length && <div className="blank">{failure ? '同步失败，请重试' : !state ? '正在同步内核任务…' : state.error || '暂无活跃业务任务'}</div>}
       {(message || failure || (state?.error && projects.length > 0)) && <output>{message || (failure ? '同步失败，保留上次数据' : state?.error)}</output>}
       {task && selectedProject && <Drawer task={task} project={selectedProject} close={() => select('')} act={act} disabled={busy} offline={!online}/>}
     </main>
     {idle > 0 && <footer><button onClick={() => setAll(true)}>展开空闲项目（{idle}）⌃</button>
       <span>{state?.projects.filter(p => !p.active).map(p => p.name).join('　·　')}</span></footer>}
-  </>
+  </CanvasContext.Provider>
 }
 createRoot(document.getElementById('canvas')!).render(<App/>)

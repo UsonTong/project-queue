@@ -210,6 +210,7 @@ export type CanvasTask = {
   label: string
   tone: 'running' | 'queued' | 'decision' | 'paused' | 'done' | 'failed'
   detail: string
+  deliveredAt?: string
   elapsed: string
   provider: string
   model: string
@@ -237,12 +238,15 @@ export type CanvasState = {
   error?: string
   projects: CanvasProject[]
   totals: { running: number; queued: number; delivered: number; decisions: number }
+  hiddenProbes?: number
 }
+
+export type CanvasStateRequest = { includeProbes?: boolean } | undefined
 
 declare module 'orca' {
   interface PluginRequests {
-    'canvas.getState': { output: CanvasState }
-    'canvas.refresh': { output: CanvasState }
+    'canvas.getState': { input: CanvasStateRequest; output: CanvasState }
+    'canvas.refresh': { input: CanvasStateRequest; output: CanvasState }
     'canvas.taskAction': { input: { taskId: string; action: CanvasAction }; output: { message: string } }
     'canvas.openChat': { input: { projectId: string }; output: { message: string } }
     'canvas.openQueue': { output: { message: string } }

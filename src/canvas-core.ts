@@ -98,6 +98,12 @@ export function actionsFor(status: string): CanvasAction[] {
   return []
 }
 
+export function isProbeTask(task: Pick<KernelTask, 'id' | 'title'>): boolean {
+  const id = task.id.trim().toLowerCase()
+  const title = task.title.trim()
+  return id.startsWith('probe-') || /\bread-only\b/i.test(title) || /只读冒烟/.test(title)
+}
+
 export function describeTask(task: KernelTask, trace: Trace | undefined, now: number, decision: boolean): CanvasTask {
   const { status, id, title, projectId } = task
   const step = status === 'done' || status === 'merging' || status === 'ready_to_merge' ? 5
@@ -126,14 +132,26 @@ export function describeTask(task: KernelTask, trace: Trace | undefined, now: nu
   const dependencies = task.dependsOn ?? task.spec?.dependsOn
   const predecessors = Array.isArray(dependencies) ? dependencies.filter(id => typeof id === 'string') : []
   if (predecessors.length && tone === 'queued') detail = '等待前序任务完成'
-  return { id, title, projectId, status, step, label, tone, detail, elapsed, provider, model, branch,
+  const deliveredAt = tone === 'done' || tone === 'failed' ? time(end, now) : ''
+  return { id, title, projectId, status, step, label, tone, detail, deliveredAt, elapsed, provider, model, branch,
     headCommit: trace?.headCommit || '', heartbeat, events: trace?.events.slice() ?? [],
     actions: actionsFor(status), predecessors }
 }
 
-export function canvasState(ledger: KernelLedger, history: CanvasHistory, now: number, groups: Project[]): CanvasState {
+export type CanvasStateOptions = { includeProbes?: boolean }
+
+export function canvasState(
+  ledger: KernelLedger,
+  history: CanvasHistory,
+  now: number,
+  groups: Project[],
+  options: CanvasStateOptions = {}
+): CanvasState {
+  const includeProbes = options.includeProbes === true
   const midnight = new Date(now).setHours(0, 0, 0, 0)
-  const decisions = ledger.decisions.filter(d => d.status === 'open')
+  const probeIds = new Set(ledger.tasks.filter(isProbeTask).map(t => t.id))
+  const hiddenProbes = includeProbes ? 0 : probeIds.size
+  const decisions = ledger.decisions.filter(d => d.status === 'open' && (includeProbes || !d.taskId || !probeIds.has(d.taskId)))
   const waiting = new Set(decisions.map(d => d.taskId))
   const totals = { running: 0, queued: 0, decisions: decisions.length, delivered: 0 }
   const projects = new Map<string, CanvasProject>()
@@ -145,7 +163,7 @@ export function canvasState(ledger: KernelLedger, history: CanvasHistory, now: n
     projects.set(id, project)
     project.members.push({ id: row.id, name: row.name, environment: str(row.executionEnvironment) || str(row.execution_environment) || '执行端未知' })
     project.decisions += decisions.filter(d => d.projectId === row.id).length
-    const tasks = ledger.tasks.filter(t => t.projectId === row.id)
+    const tasks = ledger.tasks.filter(t => t.projectId === row.id && (includeProbes || !probeIds.has(t.id)))
     const live = tasks.filter(t => !terminal.has(t.status)).sort((a, b) =>
       Number(queued.has(a.status)) - Number(queued.has(b.status)) ||
       (queued.has(a.status) ? b.priority - a.priority || a.queueOrder - b.queueOrder : 0) || a.createdAt - b.createdAt)
@@ -167,6 +185,6 @@ export function canvasState(ledger: KernelLedger, history: CanvasHistory, now: n
     totals.queued += p.queued
     totals.delivered += p.delivered
   }
-  return { syncedAt: now, connected: true, totals, projects: [...projects.values()].sort((a, b) =>
+  return { syncedAt: now, connected: true, totals, hiddenProbes, projects: [...projects.values()].sort((a, b) =>
     b.decisions - a.decisions || b.running - a.running || b.queued - a.queued || b.delivered - a.delivered) }
 }

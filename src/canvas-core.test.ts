@@ -1,7 +1,8 @@
 import { assert, test } from 'orca/testing'
-import { connections } from './canvas-edges'
+import { connections, deliveredId, overflowId, swimlaneConnections, taskId } from './canvas-edges'
+import { arrange, COMPACT_H, computeSafeViewport, FOCUS_H, groupId } from './canvas-layout'
 import { aggregate, emptySources, localState } from './queue-core'
-import { canvasState, CanvasHistory, describeTask } from './canvas-core'
+import { canvasState, CanvasHistory, describeTask, isProbeTask } from './canvas-core'
 import type { KernelProject, KernelTask } from './kernel-client'
 
 const now = new Date(2026, 11, 15, 15).getTime()
@@ -95,4 +96,102 @@ test('今日交付数独立于节点截取，所有非终态和空闲项目都�
   assert.equal(edges[2].animated, true)
   data.projects[0].tasks.at(-1)!.predecessors = ['在跑']
   assert.equal(connections(data.projects[0]).at(-1)?.source, 'task:在跑')
+})
+
+test('默认彻底过滤系统冒烟探测任务与计数，按需可显式恢复查看', () => {
+  const probeById: KernelTask = { ...task('probe-huiyinwanjia', 'done', 'huiyinwanjia'), title: 'Read-only pilot smoke probe' }
+  const probeByEn: KernelTask = { ...task('smoke-1', 'done', 'aidou'), title: 'Read-only health probe' }
+  const probeByZh: KernelTask = { ...task('smoke-2', 'done', 'aidou'), title: 'aidou 只读冒烟测试' }
+  const realDone: KernelTask = { ...task('real-done', 'done', 'aidou'), title: '买家端同步落地 5 类车型名称' }
+  const realRun: KernelTask = { ...task('real-run', 'running', 'aidou'), title: '优化任务画布可读性' }
+  assert.equal(isProbeTask(probeById), true)
+  assert.equal(isProbeTask(probeByEn), true)
+  assert.equal(isProbeTask(probeByZh), true)
+  assert.equal(isProbeTask(realDone), false)
+
+  const ledger = {
+    projects: [project('aidou'), project('huiyinwanjia')],
+    tasks: [probeById, probeByEn, probeByZh, realDone, realRun],
+    decisions: []
+  }
+  const filtered = canvasState(ledger, new CanvasHistory(), now, [])
+  assert.equal(filtered.hiddenProbes, 3)
+  assert.deepEqual(filtered.totals, { running: 1, queued: 0, decisions: 0, delivered: 1 })
+  const aidou = filtered.projects.find(p => p.id === 'aidou')!
+  const hy = filtered.projects.find(p => p.id === 'huiyinwanjia')!
+  assert.equal(aidou.active, true)
+  assert.equal(aidou.delivered, 1)
+  assert.deepEqual(aidou.tasks.map(t => t.id), ['real-done', 'real-run'])
+  assert.equal(hy.active, false)
+  assert.equal(hy.delivered, 0)
+  assert.equal(hy.tasks.length, 0)
+
+  const withProbes = canvasState(ledger, new CanvasHistory(), now, [], { includeProbes: true })
+  assert.equal(withProbes.hiddenProbes, 0)
+  assert.equal(withProbes.totals.delivered, 4)
+  assert.equal(withProbes.projects.find(p => p.id === 'huiyinwanjia')?.active, true)
+})
+
+test('横向泳道三态卡片从左到右排列，排队超 3 条默认折叠且支持展开，安全视口不遮挡控件', () => {
+  const tasks: KernelTask[] = [
+    { ...task('done-1', 'done', 'alpha'), title: '已完成 1', updatedAt: now - 120000 },
+    { ...task('done-2', 'done', 'alpha'), title: '已完成 2', updatedAt: now - 60000 },
+    { ...task('run-1', 'running', 'alpha'), title: '正在编码的主任务' },
+    ...Array.from({ length: 6 }, (_, i) => ({
+      ...task('q-' + (i + 1), 'queued', 'alpha'),
+      title: '排队任务 ' + (i + 1),
+      queueOrder: i + 1
+    }))
+  ]
+  const state = canvasState({
+    projects: [project('alpha'), project('beta')],
+    tasks: [...tasks, { ...task('beta-done', 'done', 'beta'), title: 'Beta 交付' }],
+    decisions: []
+  }, new CanvasHistory(), now, [])
+
+  const collapsed = arrange(state.projects)
+  const alphaLane = collapsed.find(n => n.id === groupId(state.projects[0]))!
+  const betaLane = collapsed.find(n => n.id === groupId(state.projects[1]))!
+  assert.equal(alphaLane.position.x, 0)
+  assert.equal(betaLane.position.x, 0)
+  assert.ok(betaLane.position.y >= alphaLane.position.y + (alphaLane.height ?? 0))
+
+  const deliveredNode = collapsed.find(n => n.id === deliveredId(state.projects[0]))!
+  const focusNode = collapsed.find(n => n.id === taskId(state.projects[0].tasks.find(t => t.id === 'run-1')!))!
+  const compactNodes = collapsed.filter(n => n.type === 'task' && n.data.tier === 'compact')
+  const overflow = collapsed.find(n => n.id === overflowId(state.projects[0]))!
+  assert.ok(deliveredNode.position.x < focusNode.position.x)
+  assert.ok(focusNode.position.x < compactNodes[0].position.x)
+  assert.equal(focusNode.height, FOCUS_H)
+  assert.equal(compactNodes.length, 3)
+  assert.equal(compactNodes[0].height, COMPACT_H)
+  assert.ok(COMPACT_H <= FOCUS_H / 2)
+  assert.equal(overflow.type, 'overflow')
+  if (overflow.type === 'overflow') {
+    assert.equal(overflow.data.hiddenCount, 3)
+    assert.equal(overflow.data.expanded, false)
+  }
+
+  const laneEdges = swimlaneConnections(state.projects[0], false)
+  assert.equal(laneEdges.length, 2)
+  assert.equal(laneEdges[0].source, deliveredId(state.projects[0]))
+  assert.equal(laneEdges[0].target, 'task:run-1')
+  assert.equal(laneEdges[1].source, 'task:run-1')
+  assert.equal(laneEdges[1].target, 'task:q-1')
+  assert.equal(laneEdges[1].animated, true)
+
+  // Expanded view shows all 6 queued tasks + collapse toggle
+  const expanded = arrange(state.projects, new Set(['alpha']))
+  assert.equal(expanded.filter(n => n.type === 'task' && n.data.tier === 'compact').length, 6)
+  const expandedOverflow = expanded.find(n => n.id === overflowId(state.projects[0]))!
+  assert.equal(expandedOverflow.type === 'overflow' && expandedOverflow.data.expanded, true)
+
+  // Safe viewport keeps all lanes clear of the 86px bottom controls/minimap safe zone
+  const vp = computeSafeViewport(collapsed, 1280, 718)
+  for (const lane of collapsed.filter(n => n.type === 'project')) {
+    const bottomPx = vp.y + (lane.position.y + (lane.height ?? 0)) * vp.zoom
+    const rightPx = vp.x + (lane.position.x + (lane.width ?? 0)) * vp.zoom
+    assert.ok(bottomPx <= 718 - 86 + 1, `lane bottom ${bottomPx} should clear controls`)
+    assert.ok(rightPx <= 1280 - 20 + 1, `lane right ${rightPx} should stay in viewport`)
+  }
 })
