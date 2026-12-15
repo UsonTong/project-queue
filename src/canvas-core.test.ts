@@ -503,11 +503,11 @@ test('全源任务聚合：融合内核与 UT/项目 Bot 活跃项、严格防�
       createdAt: now - 300000, updatedAt: now - 10000,
       links: [{ kind: 'dispatch', ref: 'ctx_ut_237', state: 'working', agent: 'antigravity', startedAt: now - 120000 }]
     },
-    // UT waiting for agent-kernel (non-kernel repo)
+    // UT waiting for agent-kernel (non-kernel repo, even if wait.text mentions project-queue)
     {
       uid: 'u-149', number: 149, status: 'waiting', __botName: 'UT',
       title: '无头编排内核阶段 3 试点',
-      wait: { text: '等待试点跑满 3 天；12-17 10:00 兜底提醒（abc12345）。' },
+      wait: { text: '正借首单 project-queue 实证试点；12-17 10:00 兜底提醒（abc12345）。' },
       createdAt: now - 600000, updatedAt: now - 60000
     },
     // UT needs_you unmapped -> 通用事务

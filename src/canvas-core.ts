@@ -727,22 +727,28 @@ function buildLaneMatcher(projects: Map<string, CanvasProject>, groups: Project[
   }
 
   const sorted = [...aliasMap.entries()].sort(([a], [b]) => b.length - a.length || a.localeCompare(b))
+  const search = (text: string): Target | undefined => {
+    if (!text) return undefined
+    for (const [alias, target] of sorted) {
+      if (text.includes(alias)) return target
+    }
+    return undefined
+  }
   return (item: Row): Target | undefined => {
-    const hayParts = [
+    const primary = [
       str(item.title),
       str(item.projectName),
       str(object(item.chat).title),
-      botItemWaitText(item),
+      ...rows(item.links).flatMap(l => [str(l.title), str(l.worktreeId), str(object(l.pr).worktreeId), str(object(l.pr).url)])
+    ].filter(Boolean).join(' ').toLowerCase()
+    const hit = search(primary)
+    if (hit) return hit
+    const secondary = [
       str(item.doneMeans),
       str(item.description),
-      ...rows(item.links).flatMap(l => [str(l.title), str(l.worktreeId), str(object(l.pr).worktreeId), str(object(l.pr).url)])
-    ]
-    const hay = hayParts.filter(Boolean).join(' ').toLowerCase()
-    if (!hay) return undefined
-    for (const [alias, target] of sorted) {
-      if (hay.includes(alias)) return target
-    }
-    return undefined
+      botItemWaitText(item)
+    ].filter(Boolean).join(' ').toLowerCase()
+    return search(secondary)
   }
 }
 
