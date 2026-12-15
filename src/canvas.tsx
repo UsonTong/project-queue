@@ -132,7 +132,9 @@ function Task({ data: { task: t, tier, queueIndex, showRepo } }: NodeProps<TaskN
   const active = selectedId === t.id
 
   if (tier === 'compact') {
-    const compactLabel = t.status === 'queued' && queueIndex ? `排队 #${queueIndex}` : t.label
+    const compactLabel = queueIndex
+      ? (t.status === 'rework_queued' ? `返工 #${queueIndex}` : `排队 #${queueIndex}`)
+      : t.label
     return <article className={'card compact ' + t.tone + (active ? ' isSelected' : '')}>
       <Handle type="target" position={Position.Left}/>
       <div className="line compactHead">

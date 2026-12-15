@@ -10,22 +10,22 @@ export type TaskNode = Node<{ task: CanvasTask; tier: TaskTier; queueIndex?: num
 export type OverflowNode = Node<{ projectId: string; hiddenCount: number; expanded: boolean }, 'overflow'>
 export type FlowNode = GroupNode | DeliveredNode | TaskNode | OverflowNode
 
-export const LANE_HEADER_W = 180
+export const LANE_HEADER_W = 184
 export const LANE_PAD_X = 14
 export const LANE_PAD_Y = 12
-export const LANE_GAP = 14
-export const ZONE_GAP = 34
-export const CARD_GAP_X = 12
+export const LANE_GAP = 12
+export const ZONE_GAP = 32
+export const CARD_GAP_X = 10
 export const CARD_GAP_Y = 12
 
-export const FOCUS_W = 344
-export const FOCUS_H = 176
-export const COMPACT_W = 244
-export const COMPACT_H = 82 // 2 rows: 82 + 12 + 82 = 176 === FOCUS_H
-export const DELIVERED_W = 236
-export const DELIVERED_SOLO_W = 344
-export const DELIVERED_H_1 = 92
-export const DELIVERED_H_2 = 144
+export const FOCUS_W = 346
+export const FOCUS_H = 180
+export const COMPACT_W = 246
+export const COMPACT_H = 84 // 2 rows: 84 + 12 + 84 = 180 === FOCUS_H
+export const DELIVERED_W = 238
+export const DELIVERED_SOLO_W = 346
+export const DELIVERED_H_1 = 96
+export const DELIVERED_H_2 = 148
 export const EMPTY_LANE_W = 420
 export const EMPTY_LANE_H = 108
 
