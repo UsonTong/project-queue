@@ -56,7 +56,7 @@ test('画布脱敏精简摘要过滤 Bearer、API Key、JWT、URL 凭据与私�
     '后续正常摘要内容'.repeat(30)
   ].join('\n')
 
-  const cleaned = sanitizeCanvasText(raw, 120, [token])
+  const cleaned = sanitizeCanvasText(raw, 120)
   assert.ok([...cleaned].length <= 120)
   assert.ok(!cleaned.includes(token))
   assert.ok(!cleaned.includes('superpass'))

@@ -14,6 +14,7 @@ import type {
   DataSource,
   ItemSummary,
   Project,
+  ProjectStatus,
   QueueCard,
   Snapshot
 } from './protocol'
@@ -29,7 +30,6 @@ export type BuildCanvasInput = {
   syncError?: string
   warnings?: string[]
   lastSyncedAt?: number
-  redactSecrets?: string[]
 }
 
 const asObject = (value: unknown): Row =>
@@ -41,7 +41,7 @@ const clip = (text: string, maxLen: number): string => {
   return chars.length <= maxLen ? text : chars.slice(0, Math.max(1, maxLen - 1)).join('').trimEnd() + '…'
 }
 
-export function sanitizeCanvasText(raw: unknown, maxLen = 120, redactSecrets: string[] = []): string {
+export function sanitizeCanvasText(raw: unknown, maxLen = 120): string {
   let text = typeof raw === 'string' ? raw : ''
   if (!text.trim()) return ''
   // Strip private key blocks before collapsing whitespace.
@@ -52,10 +52,6 @@ export function sanitizeCanvasText(raw: unknown, maxLen = 120, redactSecrets: st
     .replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+)+/gm, '')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/(?:\*\*|__|~~|`+)/g, '')
-  // Redact explicit runtime secrets if provided.
-  for (const secret of redactSecrets) {
-    if (secret && secret.length >= 6) text = text.split(secret).join('[已脱敏]')
-  }
   // Redact credentials, bearer tokens, API keys, JWTs, and URL passwords.
   text = text
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [已脱敏]')
@@ -86,40 +82,49 @@ export function formatCanvasDuration(ms: number): string {
 
 type StageInfo = { stage: CanvasStage; stageLabel: string; tone: CanvasTone; actionText: string; blocked: boolean }
 
+const DEFAULT_STAGE: StageInfo = { stage: 'paused', stageLabel: '已暂停', tone: 'amber', actionText: '任务暂停或等待推进', blocked: true }
+
+const STAGE_BY_STATUS: Record<string, StageInfo> = {
+  queued: { stage: 'queued', stageLabel: '排队中', tone: 'gray', actionText: '在队列中等待调度', blocked: false },
+  rework_queued: { stage: 'queued', stageLabel: '排队中', tone: 'gray', actionText: '返工重排中，等待再次执行', blocked: false },
+  claimed: { stage: 'running', stageLabel: '开发中', tone: 'blue', actionText: '已被执行器领取，即将开始', blocked: false },
+  running: { stage: 'running', stageLabel: '开发中', tone: 'blue', actionText: '正在执行开发任务', blocked: false },
+  verifying: { stage: 'verifying', stageLabel: '验收审查中', tone: 'violet', actionText: '正在自动验收与审查', blocked: false },
+  merging: { stage: 'verifying', stageLabel: '验收审查中', tone: 'violet', actionText: '验收通过，正在合并交付', blocked: false },
+  ready_to_merge: { stage: 'verifying', stageLabel: '验收审查中', tone: 'violet', actionText: '验收通过，等待合并交付', blocked: false },
+  needs_decision: { stage: 'decision', stageLabel: '待决策', tone: 'amber', actionText: '等待主人拍板后继续', blocked: true },
+  waiting_decision: { stage: 'decision', stageLabel: '待决策', tone: 'amber', actionText: '等待主人拍板后继续', blocked: true },
+  needs_you: { stage: 'decision', stageLabel: '待决策', tone: 'amber', actionText: '等待主人拍板后继续', blocked: true },
+  paused: { stage: 'paused', stageLabel: '已暂停', tone: 'amber', actionText: '任务已暂停，等待恢复', blocked: true },
+  waiting: { stage: 'paused', stageLabel: '已暂停', tone: 'amber', actionText: '任务已暂停，等待恢复', blocked: true },
+  done: { stage: 'done', stageLabel: '已交付', tone: 'green', actionText: '已完成并交付', blocked: false },
+  completed: { stage: 'done', stageLabel: '已交付', tone: 'green', actionText: '已完成并交付', blocked: false },
+  failed: { stage: 'failed', stageLabel: '已失败', tone: 'red', actionText: '执行失败，需要排查处理', blocked: true },
+  cancelled: { stage: 'cancelled', stageLabel: '已取消', tone: 'gray', actionText: '任务已取消', blocked: false },
+  canceled: { stage: 'cancelled', stageLabel: '已取消', tone: 'gray', actionText: '任务已取消', blocked: false }
+}
+
+const BOT_BUCKET_STAGE: Record<'running' | 'planned' | 'waiting', StageInfo> = {
+  running: { stage: 'running', stageLabel: '开发中', tone: 'blue', actionText: '负责人正在推进中', blocked: false },
+  planned: { stage: 'queued', stageLabel: '排队中', tone: 'gray', actionText: '已排入项目队列，等待开工', blocked: false },
+  waiting: { stage: 'paused', stageLabel: '已暂停', tone: 'amber', actionText: '当前暂停或等待外部条件', blocked: true }
+}
+
+const BUCKET_DEFAULT_STATUS: Record<'running' | 'planned' | 'waiting' | 'closed', string> = {
+  running: 'in_progress',
+  planned: 'planned',
+  waiting: 'waiting',
+  closed: 'done'
+}
+
+const TERMINAL_STAGES = new Set<CanvasStage>(['done', 'failed', 'cancelled'])
+const CLOSED_STAGES = new Set<CanvasStage>(['done', 'cancelled'])
+const RUNNING_STAGES = new Set<CanvasStage>(['running', 'verifying'])
+const BLOCKING_STAGES = new Set<CanvasStage>(['paused', 'failed'])
+const ACTIVE_PROJECT_STATUSES = new Set<ProjectStatus>(['needs_you', 'running', 'paused'])
+
 export function mapKernelTaskStage(status: string): StageInfo {
-  switch (status) {
-    case 'queued':
-      return { stage: 'queued', stageLabel: '排队中', tone: 'gray', actionText: '在队列中等待调度', blocked: false }
-    case 'rework_queued':
-      return { stage: 'queued', stageLabel: '排队中', tone: 'gray', actionText: '返工重排中，等待再次执行', blocked: false }
-    case 'claimed':
-      return { stage: 'running', stageLabel: '开发中', tone: 'blue', actionText: '已被执行器领取，即将开始', blocked: false }
-    case 'running':
-      return { stage: 'running', stageLabel: '开发中', tone: 'blue', actionText: '正在执行开发任务', blocked: false }
-    case 'verifying':
-      return { stage: 'verifying', stageLabel: '验收审查中', tone: 'violet', actionText: '正在自动验收与审查', blocked: false }
-    case 'merging':
-      return { stage: 'verifying', stageLabel: '验收审查中', tone: 'violet', actionText: '验收通过，正在合并交付', blocked: false }
-    case 'ready_to_merge':
-      return { stage: 'verifying', stageLabel: '验收审查中', tone: 'violet', actionText: '验收通过，等待合并交付', blocked: false }
-    case 'needs_decision':
-    case 'waiting_decision':
-    case 'needs_you':
-      return { stage: 'decision', stageLabel: '待决策', tone: 'amber', actionText: '等待主人拍板后继续', blocked: true }
-    case 'paused':
-    case 'waiting':
-      return { stage: 'paused', stageLabel: '已暂停', tone: 'amber', actionText: '任务已暂停，等待恢复', blocked: true }
-    case 'done':
-    case 'completed':
-      return { stage: 'done', stageLabel: '已交付', tone: 'green', actionText: '已完成并交付', blocked: false }
-    case 'failed':
-      return { stage: 'failed', stageLabel: '已失败', tone: 'red', actionText: '执行失败，需要排查处理', blocked: true }
-    case 'cancelled':
-    case 'canceled':
-      return { stage: 'cancelled', stageLabel: '已取消', tone: 'gray', actionText: '任务已取消', blocked: false }
-    default:
-      return { stage: 'paused', stageLabel: '已暂停', tone: 'amber', actionText: '任务暂停或等待推进', blocked: true }
-  }
+  return Object.hasOwn(STAGE_BY_STATUS, status) ? STAGE_BY_STATUS[status] : DEFAULT_STAGE
 }
 
 function readStringIds(value: unknown): string[] {
@@ -136,13 +141,13 @@ function readStringIds(value: unknown): string[] {
   return ids
 }
 
-function readTaskDelivery(raw: Row, secrets: string[]): CanvasDeliverySummary | undefined {
+function readTaskDelivery(raw: Row): CanvasDeliverySummary | undefined {
   const deliveryObj = asObject(raw.delivery)
   const branchRaw = asString(raw.deliveryBranch) || asString(deliveryObj.branch)
   const commitRaw = asString(raw.deliveryCommit) || asString(deliveryObj.commit)
-  const branch = branchRaw ? sanitizeCanvasText(branchRaw, 64, secrets) : ''
-  const commitClean = commitRaw ? sanitizeCanvasText(commitRaw, 40, secrets) : ''
-  const commit = /^[0-9a-f]{13,}$/i.test(commitClean) ? commitClean.slice(0, 10) : clip(commitClean, 20)
+  const branch = branchRaw ? sanitizeCanvasText(branchRaw, 64) : ''
+  const commitClean = commitRaw ? sanitizeCanvasText(commitRaw, 40) : ''
+  const commit = commitClean.match(/^[0-9a-f]{13,}$/i) ? commitClean.slice(0, 10) : clip(commitClean, 20)
   if (!branch && !commit) return undefined
   const result: CanvasDeliverySummary = {}
   if (branch) result.branch = branch
@@ -252,11 +257,11 @@ function orderLaneNodes(nodes: CanvasNode[], edges: CanvasEdge[]): CanvasNode[] 
   return ordered
 }
 
-function dedupWarnings(values: string[], secrets: string[]): string[] {
+function dedupWarnings(values: string[]): string[] {
   const seen = new Set<string>()
   const result: string[] = []
   for (const raw of values) {
-    const clean = sanitizeCanvasText(raw, 180, secrets)
+    const clean = sanitizeCanvasText(raw, 180)
     if (clean && !seen.has(clean)) {
       seen.add(clean)
       result.push(clean)
@@ -269,12 +274,11 @@ function buildKernelDecisionNode(
   decision: KernelDecision,
   laneId: string,
   now: number,
-  chatTarget: CanvasChatTarget | undefined,
-  secrets: string[]
+  chatTarget: CanvasChatTarget | undefined
 ): CanvasNode {
-  const title = sanitizeCanvasText(decision.title || decision.question || '待决策事项', 180, secrets) || '待决策事项'
-  const actionText = sanitizeCanvasText(decision.question || '等待主人拍板后继续', 90, secrets) || '等待主人拍板后继续'
-  const summary = sanitizeCanvasText(decision.contextMd || decision.question, 120, secrets)
+  const title = sanitizeCanvasText(decision.title || decision.question || '待决策事项', 180) || '待决策事项'
+  const actionText = sanitizeCanvasText(decision.question || '等待主人拍板后继续', 90) || '等待主人拍板后继续'
+  const summary = sanitizeCanvasText(decision.contextMd || decision.question, 120)
   const startedAt = asTime(decision.createdAt)
   const elapsed = computeElapsed(startedAt, now)
   const focusTarget: CanvasFocusTarget = { decisionId: decision.id }
@@ -310,36 +314,35 @@ function buildKernelTaskNode(
   task: KernelTask,
   laneId: string,
   now: number,
-  chatTarget: CanvasChatTarget | undefined,
-  secrets: string[]
+  chatTarget: CanvasChatTarget | undefined
 ): { node: CanvasNode; deps: string[] } {
   const raw = asObject(task)
   const info = mapKernelTaskStage(task.status)
-  const title = sanitizeCanvasText(task.title || task.id, 180, secrets) || task.id
-  const delivery = readTaskDelivery(raw, secrets)
+  const title = sanitizeCanvasText(task.title || task.id, 180) || task.id
+  const delivery = readTaskDelivery(raw)
   const reworkCount = readReworkCount(raw)
   const deps = [...new Set([...readStringIds(raw.dependsOn), ...readStringIds(raw.blockedBy)])]
   const startedAt = asTime(raw.startedAt) || asTime(task.createdAt)
   const updatedAt = Math.max(asTime(task.createdAt), asTime(task.updatedAt))
-  const isTerminal = info.stage === 'done' || info.stage === 'failed' || info.stage === 'cancelled'
+  const isTerminal = TERMINAL_STAGES.has(info.stage)
   const endedAt = isTerminal ? (asTime(raw.completedAt) || updatedAt || now) : now
   const elapsed = computeElapsed(startedAt, endedAt)
 
-  const currentAction = sanitizeCanvasText(raw.currentAction, 90, secrets)
-  const blockerReason = sanitizeCanvasText(raw.blockerReason || raw.error, 90, secrets)
+  const currentAction = sanitizeCanvasText(raw.currentAction, 90)
+  const blockerReason = sanitizeCanvasText(raw.blockerReason || raw.error, 90)
   let actionText = info.actionText
-  if ((info.stage === 'running' || info.stage === 'verifying') && currentAction) {
+  if (RUNNING_STAGES.has(info.stage) && currentAction) {
     actionText = currentAction
-  } else if ((info.stage === 'paused' || info.stage === 'failed') && blockerReason) {
+  } else if (BLOCKING_STAGES.has(info.stage) && blockerReason) {
     actionText = blockerReason
   } else if (info.stage === 'done' && delivery?.branch) {
     actionText = clip('已交付至 ' + delivery.branch, 90)
   }
 
-  const specDesc = asString(asObject(raw.spec).description)
+  const taskDesc = asString(asObject(raw.spec).description)
   const deliverySummary = asString(asObject(raw.delivery).summary)
-  const summarySource = asString(raw.summary) || asString(raw.blockerReason) || asString(raw.error) || deliverySummary || specDesc || asString(task.verdict)
-  const summary = sanitizeCanvasText(summarySource, 120, secrets)
+  const summarySource = asString(raw.summary) || asString(raw.blockerReason) || asString(raw.error) || deliverySummary || taskDesc || asString(task.verdict)
+  const summary = sanitizeCanvasText(summarySource, 120)
 
   const node: CanvasNode = {
     id: 'task:' + task.id,
@@ -373,15 +376,14 @@ function buildQueueCardNode(
   card: QueueCard,
   laneId: string,
   now: number,
-  fallbackChat: CanvasChatTarget | undefined,
-  secrets: string[]
+  fallbackChat: CanvasChatTarget | undefined
 ): CanvasNode {
-  const title = sanitizeCanvasText(card.title || card.question || '待处理事项', 180, secrets) || '待处理事项'
+  const title = sanitizeCanvasText(card.title || card.question || '待处理事项', 180) || '待处理事项'
   const actionRaw = card.grillWaiting
     ? (card.grillNote || 'Grill me 正在整理下一问')
     : (card.question || '等待主人拍板')
-  const actionText = sanitizeCanvasText(actionRaw, 90, secrets) || '等待主人拍板'
-  const summary = sanitizeCanvasText(card.summary || card.question, 120, secrets)
+  const actionText = sanitizeCanvasText(actionRaw, 90) || '等待主人拍板'
+  const summary = sanitizeCanvasText(card.summary || card.question, 120)
   const startedAt = asTime(card.at)
   const elapsed = computeElapsed(startedAt, now)
   const chatTarget: CanvasChatTarget | undefined = card.chatId
@@ -426,33 +428,21 @@ function buildSummaryItemNode(
   laneId: string,
   now: number,
   chatTarget: CanvasChatTarget | undefined,
-  rawItem: Row | undefined,
-  secrets: string[]
+  rawItem: Row | undefined
 ): CanvasNode {
   const source: DataSource = item.source === 'kernel' ? 'kernel' : 'bot'
-  const rawStatus = item.status || (bucket === 'running' ? 'in_progress' : bucket === 'planned' ? 'planned' : bucket === 'waiting' ? 'waiting' : 'done')
-  let info: StageInfo
-  if (source === 'kernel' && item.status) {
-    info = mapKernelTaskStage(item.status)
-  } else if (bucket === 'running') {
-    info = { stage: 'running', stageLabel: '开发中', tone: 'blue', actionText: '负责人正在推进中', blocked: false }
-  } else if (bucket === 'planned') {
-    info = { stage: 'queued', stageLabel: '排队中', tone: 'gray', actionText: '已排入项目队列，等待开工', blocked: false }
-  } else if (bucket === 'waiting') {
-    info = { stage: 'paused', stageLabel: '已暂停', tone: 'amber', actionText: '当前暂停或等待外部条件', blocked: true }
-  } else if (rawStatus === 'failed') {
-    info = { stage: 'failed', stageLabel: '已失败', tone: 'red', actionText: '执行失败，需要排查处理', blocked: true }
-  } else if (rawStatus === 'cancelled' || rawStatus === 'canceled') {
-    info = { stage: 'cancelled', stageLabel: '已取消', tone: 'gray', actionText: '任务已取消', blocked: false }
-  } else {
-    info = { stage: 'done', stageLabel: '已交付', tone: 'green', actionText: '已完成并交付', blocked: false }
-  }
+  const rawStatus = item.status || BUCKET_DEFAULT_STATUS[bucket]
+  const info: StageInfo = source === 'kernel' && item.status
+    ? mapKernelTaskStage(item.status)
+    : bucket === 'closed'
+      ? mapKernelTaskStage(rawStatus)
+      : BOT_BUCKET_STAGE[bucket]
 
-  const title = sanitizeCanvasText(item.title || `待办 #${item.number}`, 180, secrets) || `待办 #${item.number}`
-  const summary = sanitizeCanvasText(rawItem ? (asString(rawItem.description) || asString(rawItem.closeNote)) : '', 120, secrets)
+  const title = sanitizeCanvasText(item.title || `待办 #${item.number}`, 180) || `待办 #${item.number}`
+  const summary = sanitizeCanvasText(rawItem ? (asString(rawItem.description) || asString(rawItem.closeNote)) : '', 120)
   const startedAt = asTime(rawItem?.createdAt) || asTime(item.at)
   const updatedAt = asTime(item.at)
-  const isTerminal = info.stage === 'done' || info.stage === 'failed' || info.stage === 'cancelled'
+  const isTerminal = TERMINAL_STAGES.has(info.stage)
   const endedAt = isTerminal ? (asTime(rawItem?.closedAt) || updatedAt || now) : now
   const elapsed = computeElapsed(startedAt, endedAt)
 
@@ -485,12 +475,11 @@ function buildWorkerNode(
   index: number,
   laneId: string,
   lastActiveAt: number,
-  chatTarget: CanvasChatTarget | undefined,
-  secrets: string[]
+  chatTarget: CanvasChatTarget | undefined
 ): CanvasNode {
-  const title = sanitizeCanvasText(worker.title || '正在处理项目任务', 180, secrets) || '正在处理项目任务'
-  const agent = sanitizeCanvasText(worker.agent || '负责人', 32, secrets) || '负责人'
-  const workspace = sanitizeCanvasText(worker.workspace || '', 64, secrets)
+  const title = sanitizeCanvasText(worker.title || '正在处理项目任务', 180) || '正在处理项目任务'
+  const agent = sanitizeCanvasText(worker.agent || '负责人', 32) || '负责人'
+  const workspace = sanitizeCanvasText(worker.workspace || '', 64)
   const actionText = clip(agent + (workspace ? ' · ' + workspace : '') + ' 正在运行', 90)
   const summary = workspace ? clip('工作区：' + workspace, 120) : '活跃 Worker 正在执行任务'
 
@@ -552,7 +541,7 @@ function buildLaneEdges(
     if (!target) continue
     linkedDecisionIds.add(node.id)
     addEdge(node.id, target.id, 'blocks', '等待拍板')
-    if (target.stage !== 'done' && target.stage !== 'cancelled') {
+    if (!CLOSED_STAGES.has(target.stage)) {
       target.blocked = true
       target.actionText = clip('被待决策卡阻塞：' + node.shortTitle, 90)
       if (!target.focusTarget && node.focusTarget) target.focusTarget = node.focusTarget
@@ -566,8 +555,8 @@ function buildLaneEdges(
     for (const depId of deps) {
       const upstream = nodeByTaskId.get(depId) || nodeByDecisionId.get(depId) || nodeById.get(depId)
       if (!upstream || upstream.id === target.id) continue
-      const upstreamOpen = upstream.stage !== 'done' && upstream.stage !== 'cancelled'
-      const targetOpen = target.stage !== 'done' && target.stage !== 'cancelled'
+      const upstreamOpen = !CLOSED_STAGES.has(upstream.stage)
+      const targetOpen = !CLOSED_STAGES.has(target.stage)
       if (upstreamOpen && targetOpen) {
         addEdge(upstream.id, target.id, 'blocks', '前置依赖未完成')
         target.blocked = true
@@ -591,8 +580,8 @@ function buildLaneEdges(
     const firstQueued = queuedNodes[0]
     const upstreamBlockers = nodes.filter(n => {
       if (n.id === firstQueued.id) return false
-      if (n.stage === 'paused' || n.stage === 'failed') return true
-      if ((n.stage === 'running' || n.stage === 'verifying') && n.blocked) return true
+      if (BLOCKING_STAGES.has(n.stage)) return true
+      if (RUNNING_STAGES.has(n.stage) && n.blocked) return true
       if (n.kind === 'decision' && !linkedDecisionIds.has(n.id)) return true
       return false
     })
@@ -611,8 +600,8 @@ function buildLaneEdges(
         if (!firstQueued.focusTarget && blocker.focusTarget) firstQueued.focusTarget = blocker.focusTarget
       }
     } else {
-      const activeHead = nodes.find(n => (n.stage === 'running' || n.stage === 'verifying') && n.kind === 'task')
-        || nodes.find(n => n.stage === 'running' || n.stage === 'verifying')
+      const activeHead = nodes.find(n => RUNNING_STAGES.has(n.stage) && n.kind === 'task')
+        || nodes.find(n => RUNNING_STAGES.has(n.stage))
       if (activeHead && !hasEdgeBetween(activeHead.id, firstQueued.id)) {
         addEdge(activeHead.id, firstQueued.id, 'sequence', '完成后继续')
       }
@@ -623,19 +612,17 @@ function buildLaneEdges(
 }
 
 function buildSummary(lanes: CanvasLane[]): CanvasSummary {
-  let activeLanes = 0, idleLanes = 0, blockedLanes = 0
-  let totalNodes = 0, runningNodes = 0, verifyingNodes = 0, decisionNodes = 0, blockedNodes = 0, queuedNodes = 0, doneNodes = 0
+  let activeLanes = 0, idleLanes = 0, blockedLanes = 0, totalNodes = 0, blockedNodes = 0
+  const byStage: Record<CanvasStage, number> = {
+    queued: 0, running: 0, verifying: 0, decision: 0, paused: 0, done: 0, failed: 0, cancelled: 0
+  }
   for (const lane of lanes) {
     if (lane.category === 'active') activeLanes++
     else idleLanes++
     if (lane.hasBlocked) blockedLanes++
     totalNodes += lane.nodes.length
     for (const node of lane.nodes) {
-      if (node.stage === 'running') runningNodes++
-      else if (node.stage === 'verifying') verifyingNodes++
-      else if (node.stage === 'decision') decisionNodes++
-      else if (node.stage === 'queued') queuedNodes++
-      else if (node.stage === 'done') doneNodes++
+      byStage[node.stage]++
       if (node.blocked) blockedNodes++
     }
   }
@@ -645,18 +632,17 @@ function buildSummary(lanes: CanvasLane[]): CanvasSummary {
     idleLanes,
     blockedLanes,
     totalNodes,
-    runningNodes,
-    verifyingNodes,
-    decisionNodes,
+    runningNodes: byStage.running,
+    verifyingNodes: byStage.verifying,
+    decisionNodes: byStage.decision,
     blockedNodes,
-    queuedNodes,
-    doneNodes
+    queuedNodes: byStage.queued,
+    doneNodes: byStage.done
   }
 }
 
 export function buildCanvasView(input: BuildCanvasInput): CanvasView {
   const { snapshot, ledger, source, now } = input
-  const secrets = input.redactSecrets ?? []
   const rawItemsByNumber = new Map<number, Row>()
   for (const row of source?.items ?? []) {
     const num = Number(row.number)
@@ -683,7 +669,7 @@ export function buildCanvasView(input: BuildCanvasInput): CanvasView {
         .filter(d => d.projectId === project.projectId && d.status === 'open')
         .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
       for (const decision of openDecisions) {
-        pushNode(buildKernelDecisionNode(decision, laneId, now, chatTarget, secrets))
+        pushNode(buildKernelDecisionNode(decision, laneId, now, chatTarget))
       }
 
       const projectTasks = ledger.tasks
@@ -696,7 +682,7 @@ export function buildCanvasView(input: BuildCanvasInput): CanvasView {
       for (const task of projectTasks) {
         const raw = asObject(task)
         const stage = mapKernelTaskStage(task.status).stage
-        if (stage === 'done' || stage === 'cancelled') {
+        if (CLOSED_STAGES.has(stage)) {
           closedTasks.push(task)
         } else {
           activeTasks.push(task)
@@ -717,7 +703,7 @@ export function buildCanvasView(input: BuildCanvasInput): CanvasView {
       }
 
       for (const task of [...activeTasks, ...recentClosed]) {
-        const { node, deps } = buildKernelTaskNode(task, laneId, now, chatTarget, secrets)
+        const { node, deps } = buildKernelTaskNode(task, laneId, now, chatTarget)
         if (!seenNodeIds.has(node.id)) {
           pushNode(node)
           if (deps.length) taskDeps.set(node.id, deps)
@@ -735,35 +721,35 @@ export function buildCanvasView(input: BuildCanvasInput): CanvasView {
       return projectNames.has(card.projectName)
     })
     for (const card of cards) {
-      pushNode(buildQueueCardNode(card, laneId, now, chatTarget, secrets))
+      pushNode(buildQueueCardNode(card, laneId, now, chatTarget))
     }
 
     // 3. Project item summaries (Bot items always; kernel items only when ledger wasn't supplied).
     const shouldIncludeItem = (item: ItemSummary) => !(project.projectId && ledger && item.source === 'kernel')
     for (const item of project.runningItems) {
       if (shouldIncludeItem(item)) {
-        pushNode(buildSummaryItemNode(item, 'running', laneId, now, chatTarget, rawItemsByNumber.get(item.number), secrets))
+        pushNode(buildSummaryItemNode(item, 'running', laneId, now, chatTarget, rawItemsByNumber.get(item.number)))
       }
     }
     for (const item of project.plannedItems) {
       if (shouldIncludeItem(item)) {
-        pushNode(buildSummaryItemNode(item, 'planned', laneId, now, chatTarget, rawItemsByNumber.get(item.number), secrets))
+        pushNode(buildSummaryItemNode(item, 'planned', laneId, now, chatTarget, rawItemsByNumber.get(item.number)))
       }
     }
     for (const item of project.waitingItems ?? []) {
       if (shouldIncludeItem(item)) {
-        pushNode(buildSummaryItemNode(item, 'waiting', laneId, now, chatTarget, rawItemsByNumber.get(item.number), secrets))
+        pushNode(buildSummaryItemNode(item, 'waiting', laneId, now, chatTarget, rawItemsByNumber.get(item.number)))
       }
     }
     for (const item of project.recentClosed) {
       if (shouldIncludeItem(item)) {
-        pushNode(buildSummaryItemNode(item, 'closed', laneId, now, chatTarget, rawItemsByNumber.get(item.number), secrets))
+        pushNode(buildSummaryItemNode(item, 'closed', laneId, now, chatTarget, rawItemsByNumber.get(item.number)))
       }
     }
 
     // 4. Active Workers.
     project.activeWorkers.forEach((worker, idx) => {
-      pushNode(buildWorkerNode(worker, idx, laneId, project.lastActiveAt, chatTarget, secrets))
+      pushNode(buildWorkerNode(worker, idx, laneId, project.lastActiveAt, chatTarget))
     })
 
     // 5. Build lane edges and topologically order nodes left-to-right.
@@ -771,25 +757,25 @@ export function buildCanvasView(input: BuildCanvasInput): CanvasView {
     const orderedNodes = orderLaneNodes(nodes, edges)
 
     const decisionCount = orderedNodes.filter(n => n.stage === 'decision').length
-    const runningCount = orderedNodes.filter(n => n.stage === 'running' || n.stage === 'verifying').length
+    const runningCount = orderedNodes.filter(n => RUNNING_STAGES.has(n.stage)).length
     const queuedCount = orderedNodes.filter(n => n.stage === 'queued').length
     const blockedCount = orderedNodes.filter(n => n.blocked).length
     const doneCount = orderedNodes.filter(n => n.stage === 'done').length
     const hasBlocked = blockedCount > 0 || edges.some(e => e.kind === 'blocks')
     const hasWork = decisionCount > 0 || runningCount > 0 || queuedCount > 0 ||
-      orderedNodes.some(n => n.stage === 'paused' || n.stage === 'failed')
+      orderedNodes.some(n => BLOCKING_STAGES.has(n.stage))
 
     // Hide archived projects that have no remaining active/blocked work.
     if (project.archived && !hasWork) continue
 
     const category: 'active' | 'idle' = hasWork ||
-      (!project.archived && (project.status === 'needs_you' || project.status === 'running' || project.status === 'paused'))
+      (!project.archived && ACTIVE_PROJECT_STATUSES.has(project.status))
       ? 'active' : 'idle'
 
-    const stageNote = sanitizeCanvasText(project.stage, 120, secrets)
+    const stageNote = sanitizeCanvasText(project.stage, 120)
     const lane: CanvasLane = {
       id: laneId,
-      projectName: sanitizeCanvasText(project.name, 100, secrets) || project.name,
+      projectName: sanitizeCanvasText(project.name, 100) || project.name,
       source: project.source ?? 'bot',
       category,
       status: project.status,
@@ -824,8 +810,8 @@ export function buildCanvasView(input: BuildCanvasInput): CanvasView {
     return b.lastActiveAt - a.lastActiveAt || a.projectName.localeCompare(b.projectName)
   })
 
-  const warnings = dedupWarnings(input.warnings ?? snapshot.warnings ?? [], secrets)
-  const syncError = input.syncError ? sanitizeCanvasText(input.syncError, 160, secrets) : ''
+  const warnings = dedupWarnings(input.warnings ?? snapshot.warnings ?? [])
+  const syncError = input.syncError ? sanitizeCanvasText(input.syncError, 160) : ''
   const canvas: CanvasView = {
     generatedAt: now,
     lastSyncedAt: input.lastSyncedAt ?? now,
@@ -843,14 +829,12 @@ export function preserveCanvasOnFailure(
   previous: CanvasView | undefined,
   syncError: string,
   warnings: string[],
-  now: number,
-  redactSecrets: string[] = []
+  now: number
 ): CanvasView {
-  const cleanError = sanitizeCanvasText(syncError || '数据同步未完成，请稍后刷新重试', 160, redactSecrets) || '数据同步未完成'
+  const cleanError = sanitizeCanvasText(syncError || '数据同步未完成，请稍后刷新重试', 160) || '数据同步未完成'
   const base = previous && previous.lanes.length > 0 ? previous : fresh
   const mergedWarnings = dedupWarnings(
-    [...warnings, ...(previous && previous.lanes.length > 0 ? [] : fresh.warnings)],
-    redactSecrets
+    [...warnings, ...(previous && previous.lanes.length > 0 ? [] : fresh.warnings)]
   )
   return {
     generatedAt: now,
