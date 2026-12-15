@@ -251,6 +251,7 @@ function mergeKernel(
     const project: Project = {
       ...(matched ?? newProject(row.name, snapshot.botName)), name: row.name, source: 'kernel', projectId: row.id,
       runningItems: [...(matched?.runningItems ?? [])], plannedItems: [...(matched?.plannedItems ?? [])],
+      ...(matched?.waitingItems?.length ? { waitingItems: [...matched.waitingItems] } : {}),
       recentClosed: [...(matched?.recentClosed ?? [])],
       repos: matched?.repos ?? (path ? [{ name: path.split(/[/\\]/).pop() || path, hasAgentsMd: pathExists(path + '/AGENTS.md') }] : []),
       lastActiveAt: Math.max(row.createdAt, row.updatedAt, matched?.lastActiveAt ?? 0),
@@ -424,15 +425,23 @@ export function aggregate(
     const number = Number(item.number)
     if (!Number.isSafeInteger(number) || number <= 0) continue
     const title = str(item.title) || '项目待办 ' + number
-    const info: ItemSummary = { number, title, at: activity(item) }
+    const rawStatus = str(item.status)
+    const normalizedStatus = rawStatus === 'canceled' ? 'cancelled' : rawStatus
+    const info: ItemSummary = {
+      number, title, at: activity(item), botName: owner,
+      ...(normalizedStatus ? { status: normalizedStatus } : {})
+    }
     p.lastActiveAt = Math.max(p.lastActiveAt, info.at)
-    if (item.status === 'in_progress') {
+    if (rawStatus === 'in_progress') {
       const dispatchIds = rows(item.links).filter(link => link.kind === 'dispatch').map(link => str(link.latest) || str(link.ref)).filter(Boolean)
       p.runningItems.push(dispatchIds.length ? { ...info, dispatchIds } : info)
     }
-    if (item.status === 'planned') p.plannedItems.push({ ...info, at: time(item.createdAt) || info.at })
-    if (item.status === 'waiting') waiting.add(p)
-    if (['done', 'canceled', 'cancelled'].includes(str(item.status))) p.recentClosed.push({ ...info, at: time(item.closedAt) || info.at })
+    if (rawStatus === 'planned') p.plannedItems.push({ ...info, at: time(item.createdAt) || info.at })
+    if (rawStatus === 'waiting') {
+      waiting.add(p)
+      ;(p.waitingItems ??= []).push(info)
+    }
+    if (['done', 'canceled', 'cancelled'].includes(rawStatus)) p.recentClosed.push({ ...info, at: time(item.closedAt) || info.at })
     if (!needsYou(item)) continue
     const key = itemKey(number, owner, botName)
     live.add(key)
@@ -535,12 +544,16 @@ function selectQueueWindow(queue: QueueCard[], input: ViewRequest): QueueCard[] 
   const focusBotName = str(input.focusBotName)
   const hasItemNumber = typeof input.focusItemNumber === 'number' && Number.isSafeInteger(input.focusItemNumber)
   if (!focusDecisionId && !focusTaskId && !hasItemNumber) return queue.slice(0, 2)
-  const index = queue.findIndex(card => {
-    if (focusDecisionId && card.decisionId === focusDecisionId) return true
-    if (focusTaskId && card.taskId === focusTaskId) return true
-    if (hasItemNumber && card.number === input.focusItemNumber && (!focusBotName || card.botName === focusBotName)) return true
-    return false
-  })
+  let index = -1
+  if (focusDecisionId) {
+    index = queue.findIndex(card => card.decisionId === focusDecisionId)
+  }
+  if (index < 0 && focusTaskId) {
+    index = queue.findIndex(card => card.taskId === focusTaskId)
+  }
+  if (index < 0 && hasItemNumber) {
+    index = queue.findIndex(card => card.number === input.focusItemNumber && (!focusBotName || card.botName === focusBotName))
+  }
   if (index <= 0) return queue.slice(0, 2)
   const focused = queue[index]
   const next = queue[0]
@@ -594,7 +607,9 @@ export function currentView(s: Snapshot, input: ViewRequest = {}, canvasOverride
     archivedProjects: filteredArchived
   }
   if (tab === 'canvas') {
-    view.canvas = canvasOverride ?? buildCanvasView({ snapshot: s, now: Date.now() })
+    const canvas = canvasOverride ?? buildCanvasView({ snapshot: s, now: Date.now() })
+    view.canvas = canvas
+    view.warnings = canvas.warnings
   }
   return view
 }

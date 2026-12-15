@@ -446,8 +446,9 @@ function buildSummaryItemNode(
   const endedAt = isTerminal ? (asTime(rawItem?.closedAt) || updatedAt || now) : now
   const elapsed = computeElapsed(startedAt, endedAt)
 
+  const ownerTag = source === 'bot' && item.botName ? item.botName + ':' : ''
   const node: CanvasNode = {
-    id: `${source}-item:${laneId}:${bucket}:${item.number}`,
+    id: `${source}-item:${laneId}:${bucket}:${ownerTag}${item.number}`,
     laneId,
     kind: source === 'kernel' ? 'task' : 'bot_item',
     source,
@@ -463,6 +464,7 @@ function buildSummaryItemNode(
     updatedAt
   }
   if (source === 'bot' && item.number > 0) node.itemNumber = item.number
+  if (source === 'bot' && item.botName) node.botName = item.botName
   if (startedAt > 0) node.startedAt = startedAt
   if (elapsed.elapsedMs !== undefined) node.elapsedMs = elapsed.elapsedMs
   if (elapsed.elapsedLabel) node.elapsedLabel = elapsed.elapsedLabel
@@ -643,10 +645,24 @@ function buildSummary(lanes: CanvasLane[]): CanvasSummary {
 
 export function buildCanvasView(input: BuildCanvasInput): CanvasView {
   const { snapshot, ledger, source, now } = input
-  const rawItemsByNumber = new Map<number, Row>()
+  const defaultBot = input.botName || snapshot.botName
+  const rawItemKey = (bot: string, num: number) => `${bot}\0${num}`
+  const rawItemsByOwner = new Map<string, Row>()
+  const rawItemsByNumCount = new Map<number, number>()
+  const rawItemsByNum = new Map<number, Row>()
   for (const row of source?.items ?? []) {
     const num = Number(row.number)
-    if (Number.isSafeInteger(num) && num > 0 && !rawItemsByNumber.has(num)) rawItemsByNumber.set(num, row)
+    if (!Number.isSafeInteger(num) || num <= 0) continue
+    const owner = asString(row.__botName) || defaultBot
+    const key = rawItemKey(owner, num)
+    if (!rawItemsByOwner.has(key)) rawItemsByOwner.set(key, row)
+    rawItemsByNumCount.set(num, (rawItemsByNumCount.get(num) ?? 0) + 1)
+    if (!rawItemsByNum.has(num)) rawItemsByNum.set(num, row)
+  }
+  const findRawItem = (item: ItemSummary): Row | undefined => {
+    if (item.source === 'kernel') return undefined
+    if (item.botName) return rawItemsByOwner.get(rawItemKey(item.botName, item.number))
+    return rawItemsByNumCount.get(item.number) === 1 ? rawItemsByNum.get(item.number) : undefined
   }
 
   const lanes: CanvasLane[] = []
@@ -711,14 +727,17 @@ export function buildCanvasView(input: BuildCanvasInput): CanvasView {
       }
     }
 
-    // 2. Queue cards (Bot cards always; kernel cards when raw ledger wasn't supplied).
-    const projectNames = new Set([project.name, ...(project.botProjectName ? [project.botProjectName] : [])])
+    // 2. Queue cards (Bot cards strictly matched by Bot project identity; kernel cards by projectId when ledger is absent).
     const cards = snapshot.activeQueue.filter(card => {
       if (card.source === 'kernel') {
         if (ledger) return false
+        if (project.source !== 'kernel') return false
         return project.projectId !== undefined ? card.projectId === project.projectId : card.projectName === project.name
       }
-      return projectNames.has(card.projectName)
+      if (project.source === 'kernel') {
+        return Boolean(project.botProjectName && card.projectName === project.botProjectName)
+      }
+      return card.projectName === project.name
     })
     for (const card of cards) {
       pushNode(buildQueueCardNode(card, laneId, now, chatTarget))
@@ -728,22 +747,22 @@ export function buildCanvasView(input: BuildCanvasInput): CanvasView {
     const shouldIncludeItem = (item: ItemSummary) => !(project.projectId && ledger && item.source === 'kernel')
     for (const item of project.runningItems) {
       if (shouldIncludeItem(item)) {
-        pushNode(buildSummaryItemNode(item, 'running', laneId, now, chatTarget, rawItemsByNumber.get(item.number)))
+        pushNode(buildSummaryItemNode(item, 'running', laneId, now, chatTarget, findRawItem(item)))
       }
     }
     for (const item of project.plannedItems) {
       if (shouldIncludeItem(item)) {
-        pushNode(buildSummaryItemNode(item, 'planned', laneId, now, chatTarget, rawItemsByNumber.get(item.number)))
+        pushNode(buildSummaryItemNode(item, 'planned', laneId, now, chatTarget, findRawItem(item)))
       }
     }
     for (const item of project.waitingItems ?? []) {
       if (shouldIncludeItem(item)) {
-        pushNode(buildSummaryItemNode(item, 'waiting', laneId, now, chatTarget, rawItemsByNumber.get(item.number)))
+        pushNode(buildSummaryItemNode(item, 'waiting', laneId, now, chatTarget, findRawItem(item)))
       }
     }
     for (const item of project.recentClosed) {
       if (shouldIncludeItem(item)) {
-        pushNode(buildSummaryItemNode(item, 'closed', laneId, now, chatTarget, rawItemsByNumber.get(item.number)))
+        pushNode(buildSummaryItemNode(item, 'closed', laneId, now, chatTarget, findRawItem(item)))
       }
     }
 

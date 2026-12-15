@@ -22,7 +22,7 @@ export type QueueLocalState = {
 }
 
 export type Reply = { label: string; detail: string; recommended: boolean }
-export type ItemSummary = { number: number; title: string; at: number; source?: DataSource; status?: string; dispatchIds?: string[] }
+export type ItemSummary = { number: number; title: string; at: number; source?: DataSource; status?: string; botName?: string; dispatchIds?: string[] }
 
 export type QueueCard = ItemSummary & {
   eventId: string

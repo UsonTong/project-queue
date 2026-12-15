@@ -369,3 +369,37 @@ test('画布同步异常保底展示与 XSS 转义防护', async () => {
   assert.match(root.innerHTML, /暂时连不上编排内核/)
   assert.doesNotMatch(root.innerHTML, /待处理已全部清空|当前没有活跃或阻塞项目/)
 })
+
+test('回归：内核断线导致实时待办归零时不误弹「待处理已全部清空」，画布仅展示脱敏告警', async () => {
+  let state: Record<string, unknown> = sampleCanvasState({
+    activeCount: 1,
+    warnings: ['原始未脱敏告警 token=leak_me_12345'],
+    canvas: {
+      ...sampleCanvasState().canvas,
+      stale: false,
+      warnings: ['已脱敏画布告警 token=[已脱敏]']
+    }
+  })
+  const { root, panel } = createPanelHarness(async () => state)
+  panel.ui.selectedTab = 'canvas'
+  await panel.loadView()
+  // Canvas tab renders canvas.warnings (sanitized), never raw s.warnings.
+  assert.doesNotMatch(root.innerHTML, /leak_me_12345/)
+  assert.match(root.innerHTML, /已脱敏画布告警 token=\[已脱敏\]/)
+
+  // Now simulate kernel disconnect causing activeCount 1 -> 0 while canvas is stale.
+  state = sampleCanvasState({
+    activeCount: 0,
+    kernelStatus: { mode: 'hybrid', connected: false, url: 'http://127.0.0.1:7420', activeTasks: 0, pendingDecisions: 0, error: '暂时连不上编排内核' },
+    canvas: {
+      ...sampleCanvasState().canvas,
+      stale: true,
+      syncError: '暂时连不上编排内核',
+      warnings: ['暂时连不上编排内核']
+    }
+  })
+  await panel.loadView()
+  assert.equal(panel.ui.notice, '')
+  assert.doesNotMatch(root.innerHTML, /待处理已全部清空/)
+  assert.match(root.innerHTML, /同步异常 · 保留上次视图/)
+})

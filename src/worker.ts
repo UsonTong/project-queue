@@ -522,7 +522,8 @@ export function createWorker(
         next.warnings.push('队列状态暂未保存，当前窗口已记住你的操作，下次同步会重试。')
       }
       const active = next.activeQueue.length
-      const hasWarnings = next.warnings.length > 0 || Boolean(next.forwardStats?.alerts.length)
+      const hasWarnings = next.warnings.length > 0 || Boolean(next.forwardStats?.alerts.length) ||
+        next.kernelStatus?.connected === false || canvasView?.stale === true
       const badge = {
         id: 'queue-status',
         icon: active ? 'bell' as const : hasWarnings ? 'warning' as const : 'check' as const,

@@ -1568,7 +1568,13 @@ async function loadView() {
   if (ui.tab === 'canvas' && ui.canvasSelectedNodeId && !findCanvasNode(ui.canvasSelectedNodeId)) {
     ui.canvasSelectedNodeId = null;
   }
-  if (prevCount > 0 && res.activeCount === 0 && !ui.notice) {
+  const syncAbnormal = Boolean(
+    res.canvas?.stale ||
+    (res.kernelStatus && res.kernelStatus.connected === false) ||
+    (res.warnings && res.warnings.length > 0) ||
+    (res.forwardStats && res.forwardStats.alerts && res.forwardStats.alerts.length > 0)
+  );
+  if (prevCount > 0 && res.activeCount === 0 && !syncAbnormal && !ui.notice) {
     showNotice('待处理已全部清空');
     return;
   }
@@ -2007,7 +2013,7 @@ function renderProjectRow(p, isArchived) {
 
     const waitingBlock = p.waitingItems?.length
       ? `<div class="kv-row"><div class="kv-k">暂停或待推进</div><div class="kv-v"><div class="flat-list">
-          ${p.waitingItems.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span><span class="meta-txt">${i.status === 'paused' ? '已暂停' : i.status === 'ready_to_merge' ? '待合并' : '待决策'}</span></div>`).join('')}
+          ${p.waitingItems.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span><span class="meta-txt">${i.status === 'paused' ? '已暂停' : i.status === 'ready_to_merge' ? '待合并' : i.status === 'waiting' ? '等待中' : '待决策'}</span></div>`).join('')}
         </div></div></div>` : '';
 
     const closedBlock = p.recentClosed.length
@@ -2701,10 +2707,11 @@ function render() {
   }
 
   const filterActive = ui.showFilter || ui.filter !== 'all' || Boolean(ui.query.trim());
+  const warningList = ui.tab === 'canvas' ? (s?.canvas?.warnings || []) : (s?.warnings || []);
   const banners = [
     ui.error ? `<div class="banner err">${esc(ui.error)}</div>` : '',
     ui.notice ? `<div class="banner ok">${esc(ui.notice)}</div>` : '',
-    ...(s && s.warnings ? s.warnings.map(w => `<div class="banner warn">${esc(w)}</div>`) : []),
+    ...warningList.map(w => `<div class="banner warn">${esc(w)}</div>`),
     ...(s?.forwardStats?.alerts || []).map(alert => `<div class="banner warn forward-alert">
       <span>${esc(alert.message)}</span>
       <button type="button" class="btn xs" data-act="confirm-forward" data-event="${esc(alert.eventId)}" ${ui.busy ? 'disabled' : ''}>已人工核对</button>

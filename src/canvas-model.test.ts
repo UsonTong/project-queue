@@ -414,3 +414,137 @@ test('容错处理畸形可选元数据、依赖成环不死循环，以及 Bot 
   assert.equal(focused.activeQueue[1]?.number, 11)
   assert.equal(snapshot.activeQueue[0]?.number, 11)
 })
+
+test('回归：同 taskId 多决策卡精准聚焦、双 Bot 同号不串摘要、同名异仓不重复挂卡、保留 waiting/cancelled 与脱敏告警', () => {
+  const now = 1_700_000_000_000
+  const ledger: KernelLedger = {
+    projects: [
+      { id: 'k-same', name: '同名项目', repoPath: '/repos/kernel-only', status: 'active', createdAt: now - 9000, updatedAt: now }
+    ],
+    tasks: [
+      { id: 't-shared', projectId: 'k-same', title: '共享任务', status: 'running', priority: 1, queueOrder: 1, createdAt: now - 5000, updatedAt: now }
+    ],
+    decisions: [
+      { id: 'd-first', projectId: 'k-same', taskId: 't-shared', kind: 'decide', title: '第一张卡', contextMd: '背景 1', question: '先选 1？', options: ['是'], recommendedOption: '是', status: 'open', answerText: null, answeredAt: null, createdAt: now - 4000 },
+      { id: 'd-second', projectId: 'k-same', taskId: 't-shared', kind: 'decide', title: '第二张卡', contextMd: '背景 2', question: '再选 2？', options: ['好'], recommendedOption: '好', status: 'open', answerText: null, answeredAt: null, createdAt: now - 3000 }
+    ]
+  }
+  const botSources = {
+    repos: [
+      { id: 'r-same', kind: 'git', path: '/repos/bot-only', displayName: '同名项目' },
+      { id: 'r-dual', kind: 'git', path: '/repos/dual', displayName: '双号项目' }
+    ],
+    chats: [
+      { id: 'home', home: true },
+      { id: 'c-same', title: '同名项目负责人' },
+      { id: 'c-dual', title: '双号项目负责人' }
+    ],
+    worktrees: [],
+    items: [
+      { number: 1, __botName: '项目', title: '同名项目 Bot 拍板卡', status: 'needs_you', createdAt: now - 2000, lastEventId: 'e1', chat: { id: 'c-same' }, question: 'Bot 问题？' },
+      { number: 10, __botName: '项目', title: '双号项目 前台十号', status: 'planned', createdAt: now - 1500, description: '前台专属摘要 alpha', chat: { id: 'c-dual' } },
+      { number: 10, __botName: '项目经理', title: '双号项目 后台十号', status: 'planned', createdAt: now - 1400, description: '后台专属摘要 beta', chat: { id: 'c-dual' } },
+      { number: 11, __botName: '项目', title: '双号项目 等待中项', status: 'waiting', createdAt: now - 1300, description: '等外部审批', chat: { id: 'c-dual' } },
+      { number: 12, __botName: '项目', title: '双号项目 已取消项', status: 'canceled', closedAt: now - 1200, description: '不再需要', chat: { id: 'c-dual' } }
+    ]
+  }
+
+  let seq = 0
+  const { snapshot } = aggregate(
+    botSources, localState(), now, () => false, '项目', true, DEFAULT_GROUPS, {}, 2, [],
+    { kernel: { ledger, numberFor: () => -1 - seq++, complete: true } }
+  )
+  snapshot.warnings = ['待办没有读全：Authorization Bearer secret-bot-token-999 token=rawbot123']
+
+  // 1. Same taskId with two decisions: focusing d-second must land on d-second, NOT d-first.
+  const focusedSecond = currentView(snapshot, { tab: 'queue', focusDecisionId: 'd-second', focusTaskId: 't-shared' })
+  assert.equal(focusedSecond.activeQueue[0]?.decisionId, 'd-second')
+
+  // 2. Canvas view sanitizes both view.warnings and view.canvas.warnings.
+  const canvas = buildCanvasView({ snapshot, ledger, source: botSources, now, botName: '项目' })
+  const canvasViewResp = currentView(snapshot, { tab: 'canvas' }, canvas)
+  assert.ok(!JSON.stringify(canvasViewResp.warnings).includes('secret-bot-token-999'))
+  assert.ok(!JSON.stringify(canvasViewResp.warnings).includes('rawbot123'))
+  assert.ok(canvasViewResp.warnings.some(w => w.includes('[已脱敏]')))
+
+  // 3. Same-name different-repo kernel lane must NOT duplicate the Bot card.
+  const kernelSameLane = canvas.lanes.find(l => l.projectId === 'k-same')!
+  const botSameLane = canvas.lanes.find(l => !l.projectId && l.projectName === '同名项目')!
+  assert.equal(kernelSameLane.nodes.some(n => n.source === 'bot'), false)
+  assert.equal(botSameLane.nodes.filter(n => n.kind === 'decision' && n.itemNumber === 1).length, 1)
+
+  // 4. Dual Bot same item #10 keeps separate nodes and non-mixed summaries; waiting & canceled preserved.
+  const dualLane = canvas.lanes.find(l => l.projectName === '双号项目')!
+  const front10 = dualLane.nodes.find(n => n.botName === '项目' && n.itemNumber === 10)!
+  const mgr10 = dualLane.nodes.find(n => n.botName === '项目经理' && n.itemNumber === 10)!
+  assert.ok(front10 && mgr10 && front10.id !== mgr10.id)
+  assert.match(front10.summary, /前台专属摘要 alpha/)
+  assert.match(mgr10.summary, /后台专属摘要 beta/)
+
+  const waitNode = dualLane.nodes.find(n => n.itemNumber === 11)!
+  assert.equal(waitNode.stage, 'paused')
+  assert.equal(waitNode.stageLabel, '已暂停')
+  assert.equal(waitNode.blocked, true)
+
+  const cancelNode = dualLane.nodes.find(n => n.itemNumber === 12)!
+  assert.equal(cancelNode.stage, 'cancelled')
+  assert.equal(cancelNode.stageLabel, '已取消')
+})
+
+test('回归：hybrid 模式下仅有内核决策且断线归零时，底栏报同步异常而非已清空', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pq-canvas-badge-'))
+  const kernelConfigPath = join(root, 'client.json')
+  const token = randomUUID()
+  writeFileSync(kernelConfigPath, JSON.stringify({ url: 'http://127.0.0.1:7422', token }), 'utf8')
+
+  let offline = false
+  let now = 1_700_000_000_000
+  const fetcher: typeof fetch = async (input) => {
+    if (offline) throw new Error('offline ' + token)
+    const path = new URL(String(input)).pathname
+    if (path === '/health') return Response.json({ status: 'ok', now: new Date(now).toISOString(), activeTasks: 0, pendingDecisions: 1 })
+    if (path === '/api/projects') return Response.json([{ id: 'k1', name: '仅核内项目', repoPath: '/repos/k1', status: 'active', createdAt: now - 5000, updatedAt: now }])
+    if (path === '/api/tasks') return Response.json({ tasks: [] })
+    if (path === '/api/decisions') return Response.json([{ id: 'kd-only', projectId: 'k1', taskId: null, kind: 'decide', title: '唯一内核卡', contextMd: '说明', question: '继续？', options: ['继续'], recommendedOption: '继续', status: 'open', answerText: null, answeredAt: null, createdAt: now - 1000 }])
+    if (path === '/api/events') return Response.json([])
+    return Response.json({}, { status: 404 })
+  }
+
+  const w = await mountWorker(createWorker(
+    async (args) => {
+      if (args[0] === 'repo') return { repos: [] }
+      if (args[0] === 'worktree') return { worktrees: [] }
+      if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+      if (args[1] === 'item') return { items: [] }
+      return {}
+    },
+    () => now,
+    () => ({ groups: DEFAULT_GROUPS, stages: {}, archived: [] }),
+    () => {},
+    () => {},
+    {
+      botMetaLoader: name => ({ name, exists: name === '项目', agent: 'antigravity' }),
+      modelConfigLoader: () => ({ config: defaultModelConfig() }),
+      kernelFetch: fetcher,
+      catalogLoader: async () => ({ agents: [], synced: true, fetchedAt: 0 }),
+      botLaunchLoader: async () => null
+    }
+  ), { host: mockHost({ settings: { kernelConfigPath, dataSourceMode: 'hybrid', stallWatchMode: 'off' } }) })
+
+  try {
+    assert.equal((await w.request('queue.getState')).activeCount, 1)
+    offline = true
+    now += 15_000
+    await w.request('queue.refresh')
+    const after = await w.request('queue.getState', { tab: 'canvas' })
+    assert.equal(after.activeCount, 0)
+    assert.equal(after.canvas?.stale, true)
+    assert.equal(after.canvas?.lanes.length, 1)
+    assert.deepEqual(w.host.callsOf('statusBar.update').at(-1), {
+      id: 'queue-status', icon: 'warning', text: '同步异常', tone: 'warning'
+    })
+  } finally {
+    await w.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
