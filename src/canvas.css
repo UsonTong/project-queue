@@ -53,11 +53,11 @@ html.light body, html[data-theme="light"] body {
 main { flex: 1; min-height: 0; position: relative }
 button { color: inherit; background: transparent; border: 0; font: inherit; cursor: pointer; border-radius: 6px; padding: 5px 9px; white-space: nowrap; transition: background .12s, color .12s, border-color .12s }
 button:hover, .switch button[aria-pressed=true], .probeToggle[aria-pressed=true] { color: var(--hover-ink); background: var(--hover) }
-button:disabled { opacity: .48; cursor: wait }
-button:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px }
+button:disabled { opacity: .48; cursor: not-allowed }
+button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px }
 h2, h3, h4, p { margin: 0 }
 
-button, header, footer, .tools, .switch, .metrics, .metrics span, .sync, .laneTitle, .badge, .line, small, .actions, .deliveredHead, .stat, .footMeta {
+button, header, footer, .tools, .switch, .metrics, .metrics span, .sync, .laneTitle, .badge, .line, small, .actions, .deliveredHead, .stat, .footMeta, .compactMeta, .drawerBadges, .reviewHead, .reviewMeta, .concurrencyBar, .concGroup, .modalHead, .modalFoot, .modalBtns, .modalConc, .projectPickRow, .cmdMetrics {
   display: flex; align-items: center; gap: 6px;
 }
 
@@ -87,6 +87,19 @@ footer span, code { white-space: nowrap; overflow: hidden; text-overflow: ellips
 .switch button { padding: 4px 10px; font-size: 12px }
 .switch button[aria-pressed=true] { font-weight: 600; box-shadow: 0 1px 3px rgba(0, 0, 0, .18) }
 .probeToggle { border: 1px solid var(--line); font-size: 11.5px; color: var(--sub); padding: 4px 9px }
+
+.dispatchBtn {
+  border: 1px solid color-mix(in srgb, var(--blue) 45%, var(--line));
+  background: color-mix(in srgb, var(--blue) 14%, var(--surface));
+  color: color-mix(in srgb, var(--blue) 70%, var(--ink-strong));
+  font-weight: 600;
+  padding: 5px 10px;
+}
+.dispatchBtn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--blue) 22%, var(--surface));
+  border-color: var(--blue);
+  color: var(--ink-strong);
+}
 
 time, small { font: 11.5px var(--mono); color: var(--sub) }
 
@@ -125,15 +138,15 @@ i { width: 7px; height: 7px; border-radius: 50%; background: var(--tone); displa
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 10px;
-  padding: 16px 14px 16px 16px;
+  gap: 8px;
+  padding: 12px 14px 12px 16px;
   border-right: 1px solid var(--line-soft);
   background: color-mix(in srgb, var(--base) 26%, transparent);
 }
 .laneTitle {
   align-items: flex-start;
   gap: 7px;
-  font-size: 14.5px;
+  font-size: 14px;
   line-height: 1.32;
   color: var(--ink-strong);
 }
@@ -156,7 +169,7 @@ code {
 .laneStats {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   font-size: 12px;
 }
 .stat { color: var(--ink-soft); gap: 6px }
@@ -167,6 +180,46 @@ code {
 .stat.muted b { color: var(--sub); font-weight: 500 }
 .stat.decision { color: var(--gold); font-weight: 600 }
 .stat.decision b { color: var(--gold) }
+
+/* ── Swimlane Header Concurrency Hot-Switcher ── */
+.concurrencyBar {
+  pointer-events: auto;
+  margin-top: 2px;
+  padding-top: 7px;
+  border-top: 1px solid var(--line-soft);
+  justify-content: space-between;
+  gap: 6px;
+}
+.concLabel {
+  font-size: 11px;
+  color: var(--sub);
+  flex: none;
+}
+.concGroup {
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--base) 72%, transparent);
+  border: 1px solid var(--line);
+}
+.concBtn {
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  font: 600 11px var(--mono);
+  color: var(--sub);
+  border-radius: 4px;
+  justify-content: center;
+}
+.concBtn:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--hover);
+}
+.concBtn[aria-pressed=true] {
+  color: var(--ink-strong);
+  background: color-mix(in srgb, var(--blue) 26%, var(--surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 55%, transparent);
+}
 
 .laneTrack {
   flex: 1;
@@ -183,7 +236,7 @@ code {
   display: flex;
   flex-direction: column;
   border-radius: var(--round);
-  border: 1px solid color-mix(in srgb, var(--green) 24%, var(--line));
+  border: 1px solid color-mix(in srgb, var(--green) 26%, var(--line));
   background: color-mix(in srgb, var(--green) 5%, var(--card-compact));
   padding: 9px 11px;
   gap: 6px;
@@ -244,7 +297,7 @@ code {
   overflow-wrap: anywhere;
 }
 
-/* ── Shared Task Card Base ── */
+/* ── Shared Task Card Base (Uniform 1px Border on All 4 Sides) ── */
 article.card {
   height: 100%;
   width: 100%;
@@ -271,25 +324,49 @@ article.card {
 }
 .badge i { width: 6px; height: 6px }
 
-/* ── A-Tier: Focus Hero Card (Running / Decision / Background) ── */
+.sourceChip {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  font-size: 10.5px;
+  line-height: 16px;
+  font-weight: 500;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  color: var(--sub);
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+.sourceChip.src-ut {
+  color: color-mix(in srgb, var(--blue) 72%, var(--sub));
+  border-color: color-mix(in srgb, var(--blue) 28%, var(--line));
+}
+.sourceChip.src-project {
+  color: color-mix(in srgb, var(--violet) 72%, var(--sub));
+  border-color: color-mix(in srgb, var(--violet) 28%, var(--line));
+}
+
+/* ── A-Tier: Focus Hero Card (Uniform 1px Semantic Border + Soft Shadow) ── */
 article.focus {
   position: relative;
   background: var(--card-focus);
-  border: 1px solid color-mix(in srgb, var(--tone) 58%, var(--line));
-  border-left: 3.5px solid var(--tone);
-  box-shadow: 0 4px 18px rgba(0, 0, 0, .24), 0 0 0 1px color-mix(in srgb, var(--tone) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--tone) 46%, var(--line));
+  box-shadow: 0 3px 14px rgba(0, 0, 0, .20);
   padding: 11px 14px 10px 14px;
   gap: 7px;
 }
+article.focus.decision {
+  border: 1px solid color-mix(in srgb, var(--gold) 62%, var(--line));
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--gold) 14%, rgba(0, 0, 0, .22));
+}
 article.focus.isBackground, article.focus.paused {
   background: color-mix(in srgb, var(--slate) 6%, var(--surface));
-  border-color: color-mix(in srgb, var(--slate) 38%, var(--line));
-  border-left: 3.5px solid var(--slate);
-  box-shadow: 0 3px 12px rgba(0, 0, 0, .18);
+  border: 1px solid color-mix(in srgb, var(--slate) 38%, var(--line));
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .14);
 }
 article.focus:hover, article.focus.isSelected {
   border-color: var(--tone);
-  box-shadow: 0 6px 22px rgba(0, 0, 0, .28), 0 0 0 2px color-mix(in srgb, var(--tone) 26%, transparent);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .26), 0 0 0 1px color-mix(in srgb, var(--tone) 32%, transparent);
 }
 .focusTitle {
   font-size: 13.5px;
@@ -378,7 +455,7 @@ article.focus.isBackground .liveBox, article.focus.paused .liveBox {
   color: var(--ink-soft);
   background: color-mix(in srgb, var(--ink) 7%, transparent);
 }
-.repoTag { max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.repoTag { max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .decideBtn {
   flex: none;
   padding: 3px 10px;
@@ -399,12 +476,19 @@ html.light body .decideBtn:hover, html[data-theme="light"] body .decideBtn:hover
   background: color-mix(in srgb, var(--gold) 86%, #000000 14%);
 }
 
-/* ── B-Tier: Compact Queued / Paused / Failed Card (Right) ── */
+/* ── B-Tier: Compact Queued / Paused / Waiting / Failed Card (Right) ── */
 article.compact {
   background: var(--card-compact);
   border: 1px solid var(--line);
-  padding: 10px 12px;
-  gap: 7px;
+  padding: 9px 11px;
+  gap: 5px;
+}
+article.compact.paused {
+  background: color-mix(in srgb, var(--slate) 7%, var(--card-compact));
+  border-color: color-mix(in srgb, var(--slate) 34%, var(--line));
+}
+article.compact.failed {
+  border-color: color-mix(in srgb, var(--red) 34%, var(--line));
 }
 article.compact:hover, article.compact.isSelected {
   border-color: color-mix(in srgb, var(--tone) 75%, var(--line));
@@ -417,13 +501,27 @@ article.compact .badge {
   background: color-mix(in srgb, var(--tone) 11%, transparent);
 }
 .compactHead { min-height: 18px }
+.compactMeta { gap: 5px; flex: none }
 .compactTitle {
   font-size: 12.5px;
-  line-height: 1.4;
+  line-height: 1.38;
   font-weight: 500;
   color: var(--ink-soft);
   display: -webkit-box;
   -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.compactTitle.singleLine {
+  -webkit-line-clamp: 1;
+}
+.compactNote {
+  font-size: 11px;
+  line-height: 1.32;
+  color: var(--sub);
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
   -webkit-box-orient: vertical;
   overflow: hidden;
   overflow-wrap: anywhere;
@@ -476,7 +574,7 @@ article.compact .badge {
 .blank, output { position: absolute; top: 42%; left: 50%; transform: translateX(-50%); color: var(--sub); pointer-events: none }
 output {
   top: 14px;
-  z-index: 30;
+  z-index: 40;
   background: var(--surface);
   color: var(--ink);
   padding: 9px 14px;
@@ -485,14 +583,14 @@ output {
   box-shadow: 0 8px 24px rgba(0, 0, 0, .28);
 }
 
-/* ── Detail Drawer ── */
+/* ── Deep Detail Drawer (448px responsive) ── */
 aside {
   position: absolute;
   right: 0;
   top: 0;
   bottom: 0;
   z-index: 20;
-  width: min(400px, 100%);
+  width: min(448px, 100%);
   overflow: auto;
   background: var(--surface);
   border-left: 1px solid var(--line);
@@ -502,6 +600,14 @@ aside {
   overflow-wrap: anywhere;
 }
 @keyframes enter { from { transform: translateX(100%) } }
+.drawerBadges { flex-wrap: wrap }
+.kindTag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--soft);
+  color: var(--sub);
+}
 h2 { font-size: 16.5px; line-height: 1.4; margin: 12px 0 6px; color: var(--ink-strong) }
 .drawerSub, dt { color: var(--sub); font-size: 12px }
 aside .steps { margin: 16px 0 14px }
@@ -509,9 +615,9 @@ aside .steps em { font-size: 11.5px }
 .drawerLive { margin: 14px 0; padding: 8px 10px }
 .drawerLive span, .drawerLive .liveSub { -webkit-line-clamp: unset; display: block; white-space: normal }
 .drawerActions { margin: 12px 0 4px }
-.actions { flex-wrap: wrap; gap: 8px }
-.actions button { border: 1px solid var(--line); background: var(--soft); padding: 6px 11px; font-size: 12.5px }
-.actions button:hover { background: var(--hover); border-color: var(--line-strong) }
+.actions { flex-wrap: wrap; gap: 7px }
+.actions button { border: 1px solid var(--line); background: var(--soft); padding: 6px 10px; font-size: 12px }
+.actions button:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong) }
 .actions button.primaryDecide {
   background: var(--gold);
   border-color: var(--gold);
@@ -519,23 +625,54 @@ aside .steps em { font-size: 11.5px }
   font-weight: 600;
 }
 html.light body .actions button.primaryDecide, html[data-theme="light"] body .actions button.primaryDecide { color: #ffffff }
-.actions button.primaryDecide:hover {
+.actions button.primaryDecide:hover:not(:disabled) {
   background: color-mix(in srgb, var(--gold) 88%, #ffffff 12%);
   color: #1a1204;
 }
-html.light body .actions button.primaryDecide:hover, html[data-theme="light"] body .actions button.primaryDecide:hover {
+html.light body .actions button.primaryDecide:hover:not(:disabled), html[data-theme="light"] body .actions button.primaryDecide:hover:not(:disabled) {
   color: #ffffff;
   background: color-mix(in srgb, var(--gold) 86%, #000000 14%);
 }
+.actions button.dangerBtn {
+  color: var(--red);
+  border-color: color-mix(in srgb, var(--red) 35%, var(--line));
+  background: color-mix(in srgb, var(--red) 8%, var(--surface));
+}
+.actions button.dangerBtn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--red) 16%, var(--surface));
+  border-color: var(--red);
+  color: var(--red);
+}
 
-.decisionCardBox {
-  margin: 14px 0;
+.confirmCancelBox {
+  margin-top: 10px;
   padding: 10px 12px;
+  border-radius: var(--round);
+  border: 1px solid color-mix(in srgb, var(--red) 45%, var(--line));
+  background: color-mix(in srgb, var(--red) 9%, var(--base));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink);
+}
+.confirmCancelActs { display: flex; gap: 8px }
+.confirmCancelActs button { border: 1px solid var(--line); background: var(--surface); padding: 4px 10px; font-size: 12px }
+.confirmCancelActs button.dangerSolid {
+  background: var(--red);
+  border-color: var(--red);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.drawerCardBox {
+  margin: 14px 0;
+  padding: 11px 13px;
   border-radius: var(--round);
   border: 1px solid var(--line);
   background: color-mix(in srgb, var(--base) 52%, transparent);
 }
-.decisionCardBox h4 { margin: 0 0 6px; font-size: 12.5px; color: var(--ink-strong) }
+.drawerCardBox h4 { margin: 0 0 8px; font-size: 12.5px; color: var(--ink-strong) }
 .decisionQuestion { font-size: 12.5px; line-height: 1.48; color: var(--ink-soft) }
 .decisionOpts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px }
 .decisionOpt {
@@ -547,8 +684,75 @@ html.light body .actions button.primaryDecide:hover, html[data-theme="light"] bo
   color: var(--ink-soft);
 }
 
+.specBlock { margin-top: 8px }
+.specBlock:first-of-type { margin-top: 0 }
+.specLabel { display: block; font-size: 11px; font-weight: 600; color: var(--sub); margin-bottom: 3px }
+.specWarnLabel { color: var(--gold) }
+.specText { font-size: 12.5px; line-height: 1.5; color: var(--ink-soft); white-space: pre-wrap }
+.specList { margin: 0; padding-left: 17px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; line-height: 1.45; color: var(--ink-soft) }
+.constraintList li { color: color-mix(in srgb, var(--gold) 28%, var(--ink-soft)) }
+
+.workerList { display: flex; flex-direction: column; gap: 5px }
+.workerRow { display: flex; align-items: center; gap: 7px; font-size: 12px; flex-wrap: wrap }
+.workerState {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 15%, transparent);
+}
+.workerAgent { color: var(--ink-strong); font-weight: 500 }
+.workerId { font-size: 10.5px }
+
+/* ── 6 Verification Gates & Offline Test Stats ── */
+.checkList { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px }
+.checkRow {
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line-soft);
+  background: color-mix(in srgb, var(--surface) 65%, transparent);
+}
+.checkRow.chk-failed {
+  border-color: color-mix(in srgb, var(--red) 42%, var(--line));
+  background: color-mix(in srgb, var(--red) 7%, var(--surface));
+}
+.checkHead { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+.checkName { font-size: 12px; font-weight: 600; color: var(--ink-strong) }
+.checkBadge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+.checkBadge.chk-passed { color: var(--green); background: color-mix(in srgb, var(--green) 15%, transparent) }
+.checkBadge.chk-failed { color: var(--red); background: color-mix(in srgb, var(--red) 15%, transparent) }
+.checkBadge.chk-skipped, .checkBadge.chk-unknown { color: var(--sub); background: color-mix(in srgb, var(--ink) 8%, transparent) }
+.checkDetail { margin-top: 4px; font-size: 11.5px; line-height: 1.42; color: var(--sub) }
+.checkPaths { margin-top: 3px; font: 11px var(--mono); color: var(--red) }
+
+.cmdSummary {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+.cmdMetrics { flex-wrap: wrap; gap: 12px }
+.cmdMetrics b { font-family: var(--mono); color: var(--ink-strong) }
+.cmdMetrics .cmdFail b { color: var(--red) }
+.cmdDetails { margin-top: 6px }
+.cmdDetails summary { cursor: pointer; font-size: 11.5px; color: var(--sub); user-select: none }
+.cmdList { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px }
+.cmdList li { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px }
+.cmdList li.cmdOk span { color: var(--green); flex: none }
+.cmdList li.cmdErr span { color: var(--red); flex: none }
+
+.reviewHead { justify-content: space-between; margin-bottom: 6px }
+.reviewHead h4 { margin: 0 }
+.reviewText { font-size: 12.5px; line-height: 1.55; color: var(--ink-soft); white-space: pre-wrap }
+
 h4 { margin: 18px 0 8px; font-size: 13px; color: var(--ink-strong) }
-.event { display: flex; align-items: baseline; gap: 12px; padding: 6px 0; font-size: 12.5px; color: var(--ink-soft) }
+.event { display: flex; align-items: baseline; gap: 12px; padding: 5px 0; font-size: 12.5px; color: var(--ink-soft) }
 
 .techDetails {
   margin-top: 18px;
@@ -572,6 +776,135 @@ dl { font-size: 12px; padding: 8px 0 0; margin: 6px 0 0 }
 dl div { display: flex; padding: 4px 0; gap: 8px }
 dt { flex: 0 0 72px }
 dd { margin: 0; font-family: var(--mono); color: var(--ink-soft) }
+
+/* ── Batch Dispatch Modal ── */
+.modalBackdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  background: rgba(0, 0, 0, .52);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.modalCard {
+  width: min(560px, 100%);
+  max-height: min(640px, 100%);
+  display: flex;
+  flex-direction: column;
+  border-radius: calc(var(--round) + 4px);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, .44);
+  overflow: hidden;
+}
+.modalHead {
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+}
+.modalHead h3 { font-size: 15px; font-weight: 600; color: var(--ink-strong) }
+.modalBody {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow: auto;
+}
+.fieldRow { display: flex; flex-direction: column; gap: 6px }
+.fieldLabel { font-size: 12px; color: var(--sub) }
+.projectPickRow { gap: 10px; flex-wrap: wrap }
+.modalSelect {
+  flex: 1;
+  min-width: 180px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--base);
+  color: var(--ink);
+  font: inherit;
+}
+.modalConc { font-size: 12px; color: var(--sub) }
+.modalTabs {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--round);
+  background: var(--base);
+  border: 1px solid var(--line);
+}
+.modalTabs button {
+  flex: 1;
+  justify-content: center;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  color: var(--sub);
+}
+.modalTabs button[aria-selected=true] {
+  background: var(--surface);
+  color: var(--ink-strong);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .2);
+}
+.modalTextarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 116px;
+  padding: 10px 12px;
+  border-radius: var(--round);
+  border: 1px solid var(--line);
+  background: var(--base);
+  color: var(--ink);
+  font: 13px/1.5 var(--font-sans, var(--orca-font-sans, "Segoe UI", "Microsoft YaHei", sans-serif));
+}
+.dispatchOptions { display: flex; flex-direction: column; gap: 10px }
+.optGroup { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+.pillSwitch {
+  display: flex;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--base);
+  border: 1px solid var(--line);
+}
+.pillSwitch button {
+  font-size: 12px;
+  padding: 4px 10px;
+  color: var(--sub);
+}
+.pillSwitch button[aria-pressed=true] {
+  background: var(--hover);
+  color: var(--hover-ink);
+  font-weight: 600;
+}
+.modalError {
+  font-size: 12px;
+  color: var(--red);
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+}
+.modalFoot {
+  justify-content: space-between;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--base) 32%, var(--surface));
+}
+.modalHint { font-size: 12px; color: var(--sub) }
+.modalBtns button { border: 1px solid var(--line); padding: 6px 12px }
+.modalBtns button.modalPrimary {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #ffffff;
+  font-weight: 600;
+}
+.modalBtns button.modalPrimary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--blue) 86%, #ffffff 14%);
+  color: #ffffff;
+}
 
 @media (max-width: 1100px) {
   header { gap: 8px; padding: 8px 12px }

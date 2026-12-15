@@ -8,7 +8,7 @@ import { assert, test } from 'orca/testing'
 import { connections, deliveredId, overflowId, swimlaneConnections, taskId } from './canvas-edges'
 import { arrange, CARD_GAP_X, COMPACT_H, computeSafeViewport, FOCUS_H, groupId, ZONE_GAP, type FlowNode } from './canvas-layout'
 import { aggregate, emptySources, localState } from './queue-core'
-import { canvasState, CanvasHistory, describeTask, isProbeTask, summarizeDecisionReason, summarizeWaitingNote } from './canvas-core'
+import { canvasState, CanvasHistory, describeTask, isProbeTask, parseVerdictEvidence, sanitizeReviewSummary, summarizeDecisionReason, summarizeWaitingNote } from './canvas-core'
 import type { KernelDecision, KernelProject, KernelTask } from './kernel-client'
 
 const now = new Date(2026, 11, 15, 15).getTime()
@@ -387,5 +387,209 @@ test('画布组件锁死节点拖拽、开启平滑平移并精简顶栏与直�
   assert.match(tsx, /等你拍板/)
   assert.match(tsx, /进行中/)
   assert.match(tsx, /今日已交付/)
+  assert.match(tsx, /批量派活/)
+  assert.match(tsx, /并发/)
+  assert.match(tsx, /取消任务/)
+  assert.match(tsx, /确认取消/)
+  assert.match(tsx, /打开工作区\/终端/)
+  assert.match(tsx, /验货关口与离线测试/)
+  assert.match(tsx, /跨模型审查意见/)
   assert.ok(!/自有产品|外部甲方|私有仓/.test(tsx))
+
+  const css = readFileSync(join(dir, 'canvas.css'), 'utf8')
+  assert.ok(!/border-left\s*:\s*[2-9](?:\.\d+)?px/i.test(css), 'canvas.css must not use thick left border on cards')
+})
+
+test('详情抽屉解析 6 道验货关口、离线测试统计、去暗号审查意见与 20 条心跳折叠时间线', () => {
+  const history = new CanvasHistory()
+  let seq = 0
+  const push = (eventType: string, payload = {}) => history.append([{
+    eventId: 'e-' + (++seq), seq, eventType, payload, taskId: 'rich-task', entityId: 'rich-task', ts: now - (30 - seq) * 1000
+  }])
+  push('task.enqueued')
+  push('task.claimed')
+  push('task.dispatched', { provider: 'codex', model: 'gpt-6.2-sol', branch: 'ak-rich-1', dispatchId: 'ctx_abc123' })
+  for (let i = 0; i < 8; i++) push('lease.heartbeat')
+  push('task.verification_started', { baseCommit: '11111111aaaa', headCommit: '22222222bbbb' })
+  for (let i = 0; i < 5; i++) push('lease.heartbeat')
+  push('verify.review_dispatched', { reviewer: 'antigravity', model: 'gemini-4-neon' })
+  push('task.completed', { delivery: { branch: 'ak-rich-1', commit: '22222222bbbb' } })
+
+  const richTask: KernelTask = {
+    ...task('rich-task', 'done', 'project-queue'),
+    title: '实现全源掌控台',
+    reworkCount: 1,
+    maxRework: 2,
+    spec: {
+      kind: 'frontend',
+      goal: '补齐深度详情抽屉与批量派活',
+      acceptance: ['展示 6 道关口', '展示跨模型审查意见'],
+      constraints: ['严禁修改真实线上并发']
+    },
+    verdictEvidence: {
+      baseCommit: '11111111aaaa',
+      headCommit: '22222222bbbb',
+      branch: 'ak-rich-1',
+      dispatchId: 'ctx_abc123',
+      checks: [
+        { id: 'cross_model_review', status: 'passed', detail: 'Cross-model reviewer approved the candidate' },
+        { id: 'new_commit', status: 'passed', detail: 'The candidate is a new descendant of the baseline' },
+        { id: 'sensitive_paths', status: 'passed', detail: 'Sensitive configuration is intact' },
+        { id: 'protected_files', status: 'passed', detail: 'Protected file SHA-256 fingerprints match the baseline' },
+        { id: 'source_test_refs', status: 'failed', detail: 'Detected test ref', paths: ['src/foo.ts'] },
+        { id: 'clean_commands', status: 'passed', detail: 'All acceptance commands passed in the clean commit export' }
+      ],
+      commands: [
+        { file: '/usr/bin/npm', args: ['run', 'typecheck'], exitCode: 0, timedOut: false },
+        { file: '/usr/bin/orca', args: ['plugin', 'test', '.'], exitCode: 0, timedOut: false, testRun: { executed: 98, passed: 98, failed: 0 } }
+      ],
+      review: {
+        status: 'approved',
+        authorProvider: 'codex',
+        reviewerProvider: 'antigravity',
+        summary: 'REVIEW_DECISION=APPROVE\n- Reviewer: antigravity\n整体改动清晰，边界和单测覆盖到位。'
+      }
+    }
+  }
+  // Attach huge junk fields simulating raw kernel payload to ensure parser strips them out.
+  ;(richTask.verdictEvidence as Record<string, unknown>).protectedFileHashes = { 'a.ts': 'hash'.repeat(100) }
+  ;(richTask.verdictEvidence!.commands![0] as Record<string, unknown>).stdout = 'HUGE_LOG'.repeat(500)
+
+  const described = describeTask(richTask, history.traces.get('rich-task'), now, false, { environment: 'wsl-local' })
+  assert.equal(described.source, 'kernel')
+  assert.equal(described.environment, 'wsl-local')
+  assert.equal(described.dispatchId, 'ctx_abc123')
+  assert.equal(described.baseCommit, '11111111aaaa')
+  assert.equal(described.headCommit, '22222222bbbb')
+  assert.equal(described.spec?.goal, '补齐深度详情抽屉与批量派活')
+  assert.deepEqual(described.spec?.acceptance, ['展示 6 道关口', '展示跨模型审查意见'])
+  assert.deepEqual(described.spec?.constraints, ['严禁修改真实线上并发'])
+  assert.deepEqual(described.checks?.map(c => c.label), [
+    '新提交校验', '敏感路径保护', '受保护指纹', '防作弊静态扫描', '离线构建与单测', '跨模型审查'
+  ])
+  assert.equal(described.checks?.[0].detail, '检测到基于基线的新提交')
+  assert.equal(described.checks?.[3].status, 'failed')
+  assert.deepEqual(described.checks?.[3].paths, ['src/foo.ts'])
+  assert.equal(described.commandStats?.total, 2)
+  assert.equal(described.commandStats?.passed, 2)
+  assert.equal(described.commandStats?.testsExecuted, 98)
+  assert.equal(described.review?.reviewerProvider, 'Antigravity')
+  assert.equal(described.review?.summary, '整体改动清晰，边界和单测覆盖到位。')
+  assert.ok(!JSON.stringify(described).includes('HUGE_LOG'))
+  assert.ok(!JSON.stringify(described).includes('protectedFileHashes'))
+  assert.ok(!JSON.stringify(described).includes('REVIEW_DECISION'))
+  // Heartbeats folded into at most 1 entry in timeline.
+  const hbCount = (described.timeline ?? []).filter(e => e.text === '收到执行端心跳').length
+  assert.equal(hbCount, 1)
+  assert.equal(sanitizeReviewSummary('REVIEW_DECISION=REJECT\n请补齐空态单测'), '请补齐空态单测')
+  assert.equal(parseVerdictEvidence(null).checks, undefined)
+})
+
+test('全源任务聚合：融合内核与 UT/项目 Bot 活跃项、严格防重、屏蔽项目经理噪音且布局零重叠', () => {
+  const pq = { ...project('project-queue'), maxConcurrency: 2 }
+  const aidou = { ...project('aidou-ev-platform'), maxConcurrency: 1 }
+  const aidouTask = { ...task('95e3b13c-2256-4954-a8b9-c3fb6d6b0b32', 'needs_decision', 'aidou-ev-platform'), title: '买家端 5 类车型改造' }
+  const ledger = {
+    projects: [pq, aidou],
+    tasks: [aidouTask],
+    decisions: [openDecision('d-aidou', 'aidou-ev-platform', aidouTask.id)]
+  }
+  const botItems = [
+    // UT in_progress for project-queue
+    {
+      uid: 'u-237', number: 237, status: 'in_progress', __botName: 'UT',
+      title: 'project-queue v0.9.0：全源任务掌控台',
+      doneMeans: '补齐详情抽屉、批量派活与并发热调并目检验收',
+      createdAt: now - 300000, updatedAt: now - 10000,
+      links: [{ kind: 'dispatch', ref: 'ctx_ut_237', state: 'working', agent: 'antigravity', startedAt: now - 120000 }]
+    },
+    // UT waiting for agent-kernel (non-kernel repo)
+    {
+      uid: 'u-149', number: 149, status: 'waiting', __botName: 'UT',
+      title: '无头编排内核阶段 3 试点',
+      wait: { text: '等待试点跑满 3 天；12-17 10:00 兜底提醒（abc12345）。' },
+      createdAt: now - 600000, updatedAt: now - 60000
+    },
+    // UT needs_you unmapped -> 通用事务
+    {
+      uid: 'u-224', number: 224, status: 'needs_you', __botName: 'UT',
+      title: '下线旧流程确认',
+      question: { text: '现在彻底停用旧流程吗？\n- 立即停用 (recommended)\n- 再观察两天' },
+      createdAt: now - 200000, updatedAt: now - 20000
+    },
+    // bot:项目 waiting referencing kernel task 95e3b13c -> MUST be deduplicated (no 2nd card!)
+    {
+      uid: 'p-226', number: 226, status: 'waiting', __botName: '项目',
+      title: 'aidou-ev-platform 阶段 3 冲刺',
+      wait: { text: '买家端 5 类车型改造（95e3b13c）等内核修复后重跑审查。' },
+      createdAt: now - 500000, updatedAt: now - 30000
+    },
+    // bot:项目 planned for project-queue
+    {
+      uid: 'p-240', number: 240, status: 'planned', __botName: '项目',
+      title: 'project-queue 暗色主题微调',
+      createdAt: now - 100000, updatedAt: now - 10000
+    },
+    // bot:项目经理 noise -> MUST be completely ignored!
+    {
+      uid: 'm-999', number: 999, status: 'in_progress', __botName: '项目经理',
+      title: 'project-queue 历史噪音不应出现在画布',
+      createdAt: now - 100000, updatedAt: now - 10000
+    }
+  ]
+
+  const state = canvasState(ledger, new CanvasHistory(), now, [], {
+    botItems,
+    frontBotName: '项目',
+    utBotName: 'UT',
+    repos: [{ kind: 'git', path: 'C:/Users/SC990785/projects/agent-kernel', displayName: 'agent-kernel' }]
+  })
+
+  const pqLane = state.projects.find(p => p.id === 'project-queue')!
+  assert.equal(pqLane.kernelProjectId, 'project-queue')
+  assert.equal(pqLane.maxConcurrency, 2)
+  assert.equal(pqLane.active, true)
+  assert.equal(pqLane.running, 1)
+  assert.equal(pqLane.queued, 1)
+  const utCard = pqLane.tasks.find(t => t.itemNumber === 237)!
+  assert.equal(utCard.source, 'ut')
+  assert.equal(utCard.tone, 'running')
+  assert.equal(utCard.label, '进行中')
+  assert.equal(utCard.dispatchId, 'ctx_ut_237')
+  assert.match(utCard.detail, /1 个 Worker 执行中/)
+  assert.equal(pqLane.tasks.find(t => t.itemNumber === 240)?.label, '已立项')
+  assert.equal(pqLane.tasks.some(t => t.itemNumber === 999), false)
+
+  // aidou deduplication: only 1 card (kernel task with backgroundHandled), zero duplicate Bot waiting card
+  const aidouLane = state.projects.find(p => p.id === 'aidou-ev-platform')!
+  assert.equal(aidouLane.tasks.length, 1)
+  assert.equal(aidouLane.tasks[0].source, 'kernel')
+  assert.equal(aidouLane.tasks[0].backgroundHandled, true)
+
+  // agent-kernel repo lane lit up by UT waiting item
+  const kernelLane = state.projects.find(p => p.name === 'agent-kernel')!
+  assert.equal(kernelLane.active, true)
+  assert.equal(kernelLane.tasks[0].label, '等待外部')
+  assert.equal(kernelLane.tasks[0].source, 'ut')
+
+  // Unmapped UT needs_you falls into 通用事务
+  const generalLane = state.projects.find(p => p.name === '通用事务')!
+  assert.equal(generalLane.decisions, 1)
+  assert.equal(generalLane.tasks[0].tone, 'decision')
+  assert.equal(generalLane.tasks[0].source, 'ut')
+
+  // Verify layout zero-overlap & non-draggable for all mixed lanes
+  const nodes = arrange(state.projects.filter(p => p.active))
+  for (const node of nodes) {
+    assert.equal(node.draggable, false)
+    assert.equal(node.selectable, false)
+  }
+  for (const proj of state.projects.filter(p => p.active)) {
+    const children = nodes.filter(n => n.parentId === groupId(proj))
+    for (let i = 0; i < children.length; i++) {
+      for (let j = i + 1; j < children.length; j++) {
+        assert.equal(boxesOverlap(children[i], children[j]), false)
+      }
+    }
+  }
 })

@@ -60,7 +60,8 @@ export function arrange(projects: CanvasProject[], expanded: ReadonlySet<string>
     const rightH = rightRows === 2 ? COMPACT_H * 2 + CARD_GAP_Y : rightRows === 1 ? COMPACT_H : 0
 
     const hasContent = hasLeft || hasFocus || hasRight
-    const contentH = hasContent ? Math.max(leftH, focusH, rightH, 96) : EMPTY_LANE_H - LANE_PAD_Y * 2
+    const minContentH = project.kernelProjectId ? 132 : 96
+    const contentH = hasContent ? Math.max(leftH, focusH, rightH, minContentH) : Math.max(EMPTY_LANE_H - LANE_PAD_Y * 2, minContentH)
     const laneH = contentH + LANE_PAD_Y * 2
 
     const parent = groupId(project)

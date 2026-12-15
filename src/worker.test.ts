@@ -74,7 +74,7 @@ function fakeKernel() {
   const url = 'http://127.0.0.1:7420'
   writeFileSync(kernelConfigPath, JSON.stringify({ url, token }), 'utf8')
   const project = (id: string, name: string, repoPath: string, status = 'active') =>
-    ({ id, name, repoPath, status, createdAt: 10, updatedAt: 20, autopilotEnabled: false })
+    ({ id, name, repoPath, status, maxConcurrency: 1, createdAt: 10, updatedAt: 20, autopilotEnabled: false })
   const task = (id: string, status: string, priority = 0, queueOrder = 1) =>
     ({ id, projectId: 'k-alpha', title: id, status, priority, queueOrder, createdAt: 10, updatedAt: 20 })
   const decision = (id: string, taskId: string | null, createdAt: number) => ({
@@ -117,13 +117,26 @@ function fakeKernel() {
       case 'GET /api/decisions': return Response.json(decisions.filter(card => card.status === 'open'))
       case 'POST /api/tasks': {
         const row = { ...task('new-' + tasks.length, 'queued', Number(body.priority ?? 0), tasks.length + 1),
-          projectId: body.projectId as string, title: body.title as string }
+          projectId: body.projectId as string, title: body.title as string,
+          spec: body.spec as Record<string, unknown> | undefined }
         tasks.push(row)
         return Response.json(row, { status: 201 })
+      }
+      case 'POST /api/requests': {
+        const created = ['req-1', 'req-2']
+        return Response.json({ id: 'req-plan-1', taskIds: created }, { status: 201 })
       }
     }
     const parts = address.pathname.split('/')
     const id = decodeURIComponent(parts[3] ?? '')
+    if (parts[2] === 'projects' && parts[4] === 'concurrency') {
+      const proj = projects.find(p => p.id === id)
+      const val = Number(body.maxConcurrency)
+      if (!proj || !Number.isSafeInteger(val) || val < 1 || val > 8) return Response.json({ error: token }, { status: 400 })
+      const previousMaxConcurrency = proj.maxConcurrency
+      proj.maxConcurrency = val
+      return Response.json({ projectId: proj.id, previousMaxConcurrency, maxConcurrency: val })
+    }
     if (parts[4] === 'answer') {
       const card = decisions.find(card => card.id === id)
       if (!card || typeof body.answer !== 'string') return Response.json({ error: token }, { status: 400 })
@@ -135,6 +148,12 @@ function fakeKernel() {
       const row = tasks.find(task => task.id === id)
       if (!row) return Response.json({}, { status: 404 })
       row.status = parts[4] === 'pause' ? 'paused' : 'queued'
+      return Response.json(row)
+    }
+    if (parts[4] === 'cancel') {
+      const row = tasks.find(task => task.id === id)
+      if (!row || typeof body.reason !== 'string' || !body.reason.trim()) return Response.json({ error: token }, { status: 400 })
+      row.status = 'cancelled'
       return Response.json(row)
     }
     if (parts[4] === 'defer') {
@@ -1518,6 +1537,128 @@ test('混合模式画布透传 bot:项目 waiting 待办，后台接管任务不
     assert.equal(card.label, '后台处理中')
     assert.equal(card.backgroundHandled, true)
     assert.equal(card.decision?.id, 'dec-95e3b13c')
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
+test('画布并发热调、批量并行与串行派活、AI 拆单、取消任务与工作区跳转安全降级', async () => {
+  const kernel = fakeKernel()
+  const w = await mountWorker(createTestWorker(async args => {
+    if (args[0] === 'worktree' && args[1] === 'activate') throw new Error('wsl_only')
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    return emptySources()
+  }, { kernelFetch: kernel.fetcher }), { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    const initial = await w.request('canvas.getState')
+    assert.equal(initial.projects[0].kernelProjectId, 'k-alpha')
+    assert.equal(initial.projects[0].maxConcurrency, 1)
+
+    // 1. Hot-tune concurrency via POST /api/projects/:id/concurrency
+    const conc = await w.request('canvas.setConcurrency', { projectId: 'k-alpha', maxConcurrency: 3 })
+    assert.equal(conc.previousMaxConcurrency, 1)
+    assert.equal(conc.maxConcurrency, 3)
+    assert.match(conc.message, /并发调为 3/)
+    await assert.rejects(w.request('canvas.setConcurrency', { projectId: 'k-alpha', maxConcurrency: 9 }), /1 到 8/)
+
+    // 2. Parallel batch dispatch (no dependsOn)
+    const par = await w.request('canvas.batchDispatch', {
+      projectId: 'k-alpha', mode: 'list', sequential: false, kind: 'backend',
+      tasks: [{ title: '并行任务 A', goal: '目标 A' }, { title: '并行任务 B' }]
+    })
+    assert.equal(par.count, 2)
+    assert.match(par.message, /已批量入队 2 条并行任务/)
+    const parCalls = kernel.seen.filter(c => c.route === 'POST /api/tasks').slice(-2)
+    assert.deepEqual((parCalls[0].body.spec as Record<string, unknown>).dependsOn, undefined)
+    assert.deepEqual((parCalls[1].body.spec as Record<string, unknown>).dependsOn, undefined)
+    assert.equal((parCalls[0].body.spec as Record<string, unknown>).kind, 'backend')
+
+    // 3. Sequential batch dispatch (chains previous returned task id into dependsOn)
+    const seq = await w.request('canvas.batchDispatch', {
+      projectId: 'k-alpha', mode: 'list', sequential: true, kind: 'frontend',
+      tasks: [{ title: '串行 1' }, { title: '串行 2' }, { title: '串行 3' }]
+    })
+    assert.equal(seq.count, 3)
+    assert.match(seq.message, /已批量入队 3 条串行任务/)
+    const seqCalls = kernel.seen.filter(c => c.route === 'POST /api/tasks').slice(-3)
+    assert.equal((seqCalls[0].body.spec as Record<string, unknown>).dependsOn, undefined)
+    assert.deepEqual((seqCalls[1].body.spec as Record<string, unknown>).dependsOn, [seq.taskIds[0]])
+    assert.deepEqual((seqCalls[2].body.spec as Record<string, unknown>).dependsOn, [seq.taskIds[1]])
+
+    // 4. AI auto-split request mode
+    const reqRes = await w.request('canvas.batchDispatch', {
+      projectId: 'k-alpha', mode: 'request', prompt: '完成个人中心改版并补齐单测'
+    })
+    assert.equal(reqRes.count, 2)
+    const reqCall = kernel.seen.find(c => c.route === 'POST /api/requests')
+    assert.deepEqual(reqCall?.body, { projectId: 'k-alpha', prompt: '完成个人中心改版并补齐单测', mode: 'auto' })
+
+    // 5. Cancel task with required non-empty reason
+    await w.request('canvas.refresh')
+    const cancelRes = await w.request('canvas.taskAction', {
+      taskId: '另一条排队', action: 'cancel', reason: '用户在任务画布手动取消'
+    })
+    assert.equal(cancelRes.message, '已取消任务')
+    const cancelCall = kernel.seen.find(c => c.route === 'POST /api/tasks/' + encodeURIComponent('另一条排队') + '/cancel')
+    assert.deepEqual(cancelCall?.body, { reason: '用户在任务画布手动取消' })
+
+    // 6. Open workspace degrades safely without throwing when worktree activate fails
+    const ws = await w.request('canvas.openWorkspace', {
+      taskId: '正在施工', projectId: 'k-alpha', branch: 'ak-test-1', dispatchId: 'ctx_999'
+    })
+    assert.equal(ws.opened, false)
+    assert.match(ws.message, /ak-test-1/)
+    assert.match(ws.message, /ctx_999/)
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
+test('混合模式全源画布融合 bot:UT 与 bot:项目 活跃项并严格屏蔽 bot:项目经理噪音', async () => {
+  const kernel = fakeKernel()
+  const pq = kernel.project('project-queue', 'project-queue', '/repos/project-queue')
+  kernel.projects.splice(0, kernel.projects.length, pq)
+  kernel.tasks.length = 0
+  kernel.decisions.length = 0
+  const cliCalls: string[][] = []
+  const w = await mountWorker(createTestWorker(async args => {
+    cliCalls.push(args)
+    if (args[0] === 'repo') return { repos: [{ id: 'r-pq', kind: 'git', path: '/repos/project-queue', displayName: 'project-queue' }] }
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    if (args[1] === 'item' && args.includes('UT')) {
+      return {
+        items: [{
+          uid: 'ut-237', number: 237, status: 'in_progress',
+          title: 'project-queue v0.9.0 全源任务掌控台',
+          doneMeans: '升级完成并目检验收',
+          createdAt: Date.now() - 60000, updatedAt: Date.now(),
+          links: [{ kind: 'dispatch', ref: 'ctx_ut237', state: 'working', agent: 'antigravity' }]
+        }]
+      }
+    }
+    if (args[1] === 'item' && args.includes('项目经理')) {
+      return {
+        items: [{ uid: 'mgr-1', number: 88, status: 'in_progress', title: 'project-queue 历史噪音' }]
+      }
+    }
+    return { items: [] }
+  }, {
+    kernelFetch: kernel.fetcher,
+    botMetaLoader: name => ({ name, exists: ['项目', '项目经理', 'UT'].includes(name), agent: 'antigravity' })
+  }), { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'hybrid' } }) })
+  try {
+    const state = await w.request('canvas.getState')
+    const lane = state.projects.find(p => p.id === 'project-queue')!
+    assert.equal(lane.active, true)
+    assert.equal(lane.running, 1)
+    assert.equal(lane.tasks.length, 1)
+    assert.equal(lane.tasks[0].source, 'ut')
+    assert.equal(lane.tasks[0].itemNumber, 237)
+    assert.equal(lane.tasks.some(t => t.itemNumber === 88), false)
+    assert.ok(cliCalls.some(a => a[1] === 'item' && a.includes('UT')))
   } finally {
     await w.deactivate()
     kernel.cleanup()

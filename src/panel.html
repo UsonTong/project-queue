@@ -582,6 +582,46 @@ html.light {
 .q-headline { font-size: 17px; font-weight: 600; line-height: 1.42; letter-spacing: -.015em; color: var(--fg) }
 .q-desc { font-size: 13px; color: var(--muted); line-height: 1.6 }
 .q-desc.kernel-context { white-space: pre-wrap; overflow-wrap: anywhere }
+.techDetails {
+  border-top: 1px solid var(--line-soft);
+  padding-top: 10px;
+}
+.techDetails summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  user-select: none;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.techDetails summary::-webkit-details-marker { display: none }
+.techDetails summary::before { content: '▸'; font-size: 11px; transition: transform .12s ease }
+.techDetails[open] summary::before { transform: rotate(90deg) }
+.techDetails summary:hover { color: var(--fg) }
+.techDetails-body {
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--line-soft);
+  background: var(--surface);
+  display: grid;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.techDetails-kv { display: flex; gap: 8px; flex-wrap: wrap }
+.techDetails-kv code { font-family: var(--mono); color: var(--fg); word-break: break-all }
+.techDetails-raw {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.48;
+  color: var(--muted);
+}
 
 .opt-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px }
 .opt-row {
@@ -1130,6 +1170,53 @@ function cleanTitle(t) {
   return String(t || '').replace(/^\[[^\]]{1,40}\]\s*/, '').trim() || String(t || '');
 }
 
+function formatKernelContext(cur) {
+  const rawSummary = String(cur.summary || '').trim();
+  if (cur.source !== 'kernel') return { summary: rawSummary, tech: null };
+  if (cur.techDetails && cur.techDetails.raw) return { summary: rawSummary, tech: cur.techDetails };
+  if (!rawSummary) return { summary: '', tech: null };
+  const branchMatch = rawSummary.match(/(?:分支\s*)?`?((?:ak|kernel)[/-][0-9a-z._/-]{4,})`?/i);
+  const commitMatch = rawSummary.match(/(?:提交|commit)\s*`?([0-9a-f]{7,40})`?\b/i);
+  const branch = branchMatch ? branchMatch[1] : '';
+  const commit = commitMatch ? commitMatch[1] : '';
+  let stripped = Boolean(branch || commit);
+  const out = [];
+  for (const rawLine of rawSummary.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    const before = line;
+    if (/^(?:[-*•]\s*)?REVIEW_DECISION\s*=\s*(?:REJECT|APPROVE)\b.*$/i.test(line)) { stripped = true; continue; }
+    if (/^(?:[-*•]\s*)?Reviewer\s*:\s*[\w.-]+\s*$/i.test(line)) { stripped = true; continue; }
+    line = line
+      .replace(/^(?:[-*•]\s*)?分支\s*`?(?:ak|kernel)[/-][^\s`，,。`]+`?\s*[，,、]?\s*/gi, '')
+      .replace(/^(?:提交|commit)\s*`?[0-9a-f]{7,40}`?\s*[，,、]?\s*/gi, '')
+      .replace(/(?:分支\s*)?`?(?:ak|kernel)[/-][0-9a-f-]{8,}(?:-\d+)?`?\s*[，,、]?/gi, '')
+      .replace(/(?:提交|commit)\s*`?[0-9a-f]{12,40}`?\b\s*[，,、]?/gi, '')
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '')
+      .replace(/\b[0-9a-f]{24,40}\b/gi, '')
+      .replace(/^(?:[-*•]\s*)?cross_model_review\s*:\s*Cross-model reviewer rejected the candidate\.?\s*/i, '· 跨模型审查未通过：')
+      .replace(/^(?:[-*•]\s*)?cross_model_review\s*:\s*/i, '· 跨模型审查未通过：')
+      .replace(/^(?:[-*•]\s*)?source_test_refs\s*:\s*/i, '· 防作弊静态检查未通过：')
+      .replace(/^(?:[-*•]\s*)?clean_commands\s*:\s*/i, '· 离线构建或测试未通过：')
+      .replace(/^(?:[-*•]\s*)?protected_files\s*:\s*/i, '· 受保护测试或配置被改动：')
+      .replace(/^(?:[-*•]\s*)?sensitive_paths\s*:\s*/i, '· 敏感路径保护未通过：')
+      .replace(/^(?:[-*•]\s*)?new_commit\s*:\s*/i, '· 未检测到有效新提交：')
+      .replace(/\bREVIEW_DECISION\s*=\s*(?:REJECT|APPROVE)\b\s*/gi, '')
+      .replace(/(?:^|\s)[-*•]?\s*Reviewer\s*:\s*/gi, ' ')
+      .replace(/：\s*$/g, '')
+      .replace(/^[，,、;；\s]+/, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (line !== before) stripped = true;
+    if (line && line !== '·') out.push(line);
+  }
+  if (!stripped) return { summary: rawSummary, tech: null };
+  return {
+    summary: out.join('\n').trim() || '请结合下方技术细节确认下一步处理方式。',
+    tech: { branch, commit, raw: rawSummary }
+  };
+}
+
 function relTime(ms) {
   if (!ms) return '';
   const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
@@ -1550,11 +1637,20 @@ function renderQueueView(s) {
       ? '直接用大白话补充（Enter 发送，Shift+Enter 换行）…'
       : '或者直接说你的想法（Enter 发送，Shift+Enter 换行）…';
 
+    const ctx = formatKernelContext(cur);
+    const techHtml = ctx.tech
+      ? `<details class="techDetails"><summary>查看技术细节</summary><div class="techDetails-body">
+          ${ctx.tech.branch ? `<div class="techDetails-kv"><span>分支：</span><code>${esc(ctx.tech.branch)}</code></div>` : ''}
+          ${ctx.tech.commit ? `<div class="techDetails-kv"><span>提交：</span><code>${esc(ctx.tech.commit)}</code></div>` : ''}
+          ${ctx.tech.raw ? `<pre class="techDetails-raw">${esc(ctx.tech.raw)}</pre>` : ''}
+        </div></details>`
+      : '';
+
     mainBody = `
       <div class="q-titles">
         ${cur.title !== cur.question ? `<div class="q-ctx">${cur.source === 'kernel' ? '' : '#' + cur.number + ' · '}${esc(cleanTitle(cur.title))}</div>` : ''}
         <div class="q-headline">${esc(cur.question)}</div>
-        ${cur.summary ? `<div class="q-desc${cur.source === 'kernel' ? ' kernel-context' : ''}">${esc(cur.summary)}</div>` : ''}
+        ${ctx.summary ? `<div class="q-desc${cur.source === 'kernel' ? ' kernel-context' : ''}">${esc(ctx.summary)}</div>` : ''}
         ${cur.decisionCount > 1 ? `<div class="q-ctx">共 ${cur.decisionCount} 问，先答第 1 问</div>` : ''}
       </div>
       <div class="opt-list">${optsHtml}${notDoneRow}</div>
@@ -1566,7 +1662,8 @@ function renderQueueView(s) {
           </div>
           <button class="btn solid xs" id="queue-send-btn" data-act="send-draft" data-num="${cur.number}" data-key="${esc(key)}" ${ui.busy || !draft.trim() ? 'disabled' : ''}>发送 ↵</button>
         </div>
-      </div>`;
+      </div>
+      ${techHtml}`;
   }
 
   return `<div class="q-wrap">
@@ -1588,9 +1685,9 @@ function renderQueueView(s) {
     <div class="q-foot">
       <span>${next ? `下一条 · ${esc(next.projectName)}` : '最后一条'}</span>
       <div class="shortcuts">
-        ${!cur.grillWaiting ? '<span><span class="kbd">1-9</span>选</span>' : ''}
-        ${(cur.kind === 'decide' || cur.source === 'kernel') && !cur.grillWaiting ? '<span><span class="kbd">G</span>盘一盘</span>' : ''}
-        ${s.activeCount > 1 ? '<span><span class="kbd">S</span>跳过</span>' : ''}
+        ${!cur.grillWaiting ? '<span><span class="kbd">Alt+1-9</span>选</span>' : ''}
+        ${(cur.kind === 'decide' || cur.source === 'kernel') && !cur.grillWaiting ? '<span><span class="kbd">Alt+G</span>盘一盘</span>' : ''}
+        ${s.activeCount > 1 ? '<span><span class="kbd">Alt+S</span>跳过</span>' : ''}
       </div>
     </div>
   </div>`;
@@ -2490,7 +2587,36 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (typing || ui.busy || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (typing || ui.busy || e.metaKey || e.ctrlKey) return;
+
+  if (e.altKey) {
+    if (ui.tab !== 'queue' || !ui.view || !ui.view.activeQueue || !ui.view.activeQueue[0]) return;
+    const cur = ui.view.activeQueue[0];
+    const keyLower = typeof e.key === 'string' ? e.key.toLowerCase() : '';
+    const code = typeof e.code === 'string' ? e.code : '';
+    const digitMatch = /^[1-9]$/.test(e.key || '') ? e.key : (code.match(/^Digit([1-9])$/)?.[1] || '');
+    if ((keyLower === 's' || code === 'KeyS') && ui.view.activeCount > 1) {
+      e.preventDefault();
+      const btn = document.querySelector(`[data-act="defer"][data-num="${cur.number}"]`);
+      if (btn && !btn.disabled) btn.click();
+    } else if ((keyLower === 'g' || code === 'KeyG') && (cur.kind === 'decide' || cur.source === 'kernel') && !cur.grillWaiting) {
+      e.preventDefault();
+      const btn = document.querySelector(`[data-act="grill-item"][data-num="${cur.number}"]`);
+      if (btn && !btn.disabled) btn.click();
+    } else if (digitMatch && !cur.grillWaiting) {
+      const idx = Number(digitMatch) - 1;
+      if (idx < cur.replies.length) {
+        e.preventDefault();
+        const btn = document.querySelector(`[data-act="choose"][data-num="${cur.number}"][data-opt="${idx}"]`);
+        if (btn && !btn.disabled) btn.click();
+      } else if (cur.kind === 'review' && cur.source !== 'kernel' && idx === cur.replies.length) {
+        e.preventDefault();
+        const btn = document.querySelector(`[data-act="not-done"][data-num="${cur.number}"]`);
+        if (btn && !btn.disabled) btn.click();
+      }
+    }
+    return;
+  }
 
   if (e.key === '/' && ui.tab !== 'models') {
     e.preventDefault();
@@ -2505,24 +2631,6 @@ document.addEventListener('keydown', (e) => {
   } else if (e.key === 'r' || e.key === 'R') {
     const btn = document.querySelector('[data-act="refresh"]');
     if (btn && !btn.disabled) btn.click();
-  } else if (ui.tab === 'queue' && ui.view && ui.view.activeQueue && ui.view.activeQueue[0]) {
-    const cur = ui.view.activeQueue[0];
-    if ((e.key === 's' || e.key === 'S') && ui.view.activeCount > 1) {
-      const btn = document.querySelector(`[data-act="defer"][data-num="${cur.number}"]`);
-      if (btn && !btn.disabled) btn.click();
-    } else if ((e.key === 'g' || e.key === 'G') && (cur.kind === 'decide' || cur.source === 'kernel') && !cur.grillWaiting) {
-      const btn = document.querySelector(`[data-act="grill-item"][data-num="${cur.number}"]`);
-      if (btn && !btn.disabled) btn.click();
-    } else if (/^[1-9]$/.test(e.key) && !cur.grillWaiting) {
-      const idx = Number(e.key) - 1;
-      if (idx < cur.replies.length) {
-        const btn = document.querySelector(`[data-act="choose"][data-num="${cur.number}"][data-opt="${idx}"]`);
-        if (btn && !btn.disabled) btn.click();
-      } else if (cur.kind === 'review' && cur.source !== 'kernel' && idx === cur.replies.length) {
-        const btn = document.querySelector(`[data-act="not-done"][data-num="${cur.number}"]`);
-        if (btn && !btn.disabled) btn.click();
-      }
-    }
   }
 });
 

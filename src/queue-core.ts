@@ -1,4 +1,4 @@
-import type { BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueLocalState, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
+import type { BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueLocalState, QueueTechDetails, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
 import type { KernelDecision, KernelLedger } from './kernel-client'
 
 export type Row = Record<string, unknown>
@@ -219,10 +219,78 @@ export function kernelReplies(options: unknown, recommendedOption: string | null
   })
 }
 
+export function formatKernelDecisionContext(raw: string): { summary: string; techDetails?: QueueTechDetails } {
+  const trimmed = str(raw)
+  if (!trimmed) return { summary: '' }
+
+  const branchMatch = trimmed.match(/(?:分支\s*)?`?((?:ak|kernel)[/-][0-9a-z._/-]{4,})`?/i)
+  const commitMatch = trimmed.match(/(?:提交|commit)\s*`?([0-9a-f]{7,40})`?\b/i)
+  const branch = branchMatch?.[1]
+  const commit = commitMatch?.[1]
+
+  const cleanedLines: string[] = []
+  let strippedAny = Boolean(branch || commit)
+
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    let line = rawLine.trim()
+    if (!line) continue
+    const before = line
+    // Drop standalone machine decision tokens or bare reviewer metadata lines.
+    if (/^(?:[-*•]\s*)?REVIEW_DECISION\s*=\s*(?:REJECT|APPROVE)\b.*$/i.test(line)) {
+      strippedAny = true
+      continue
+    }
+    if (/^(?:[-*•]\s*)?Reviewer\s*:\s*[\w.-]+\s*$/i.test(line)) {
+      strippedAny = true
+      continue
+    }
+    // Strip leading branch/commit prefix while preserving "已返工 X 轮（上限 Y）".
+    line = line
+      .replace(/^(?:[-*•]\s*)?分支\s*`?(?:ak|kernel)[/-][^\s`，,。`]+`?\s*[，,、]?\s*/gi, '')
+      .replace(/^(?:提交|commit)\s*`?[0-9a-f]{7,40}`?\s*[，,、]?\s*/gi, '')
+      .replace(/(?:分支\s*)?`?(?:ak|kernel)[/-][0-9a-f-]{8,}(?:-\d+)?`?\s*[，,、]?/gi, '')
+      .replace(/(?:提交|commit)\s*`?[0-9a-f]{12,40}`?\b\s*[，,、]?/gi, '')
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '')
+      .replace(/\b[0-9a-f]{24,40}\b/gi, '')
+      // Translate common kernel English gate lines into plain Chinese.
+      .replace(/^(?:[-*•]\s*)?cross_model_review\s*:\s*Cross-model reviewer rejected the candidate\.?\s*/i, '· 跨模型审查未通过：')
+      .replace(/^(?:[-*•]\s*)?cross_model_review\s*:\s*/i, '· 跨模型审查未通过：')
+      .replace(/^(?:[-*•]\s*)?source_test_refs\s*:\s*/i, '· 防作弊静态检查未通过：')
+      .replace(/^(?:[-*•]\s*)?clean_commands\s*:\s*/i, '· 离线构建或测试未通过：')
+      .replace(/^(?:[-*•]\s*)?protected_files\s*:\s*/i, '· 受保护测试或配置被改动：')
+      .replace(/^(?:[-*•]\s*)?sensitive_paths\s*:\s*/i, '· 敏感路径保护未通过：')
+      .replace(/^(?:[-*•]\s*)?new_commit\s*:\s*/i, '· 未检测到有效新提交：')
+      // Strip inline machine tokens & Reviewer tags.
+      .replace(/\bREVIEW_DECISION\s*=\s*(?:REJECT|APPROVE)\b\s*/gi, '')
+      .replace(/(?:^|\s)[-*•]?\s*Reviewer\s*:\s*/gi, ' ')
+      .replace(/：\s*$/g, '')
+      .replace(/^[，,、;；\s]+/, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+
+    if (line !== before) strippedAny = true
+    if (line && line !== '·') cleanedLines.push(line)
+  }
+
+  const summary = cleanedLines.join('\n').trim()
+  if (!strippedAny) return { summary: trimmed }
+  const techDetails: QueueTechDetails = {
+    ...(branch ? { branch } : {}),
+    ...(commit ? { commit } : {}),
+    raw: trimmed
+  }
+  return { summary: summary || '请结合下方技术细节确认下一步处理方式。', techDetails }
+}
+
 function kernelQuestion(decision: KernelDecision) {
   const replies = kernelReplies(decision.options, decision.recommendedOption)
   const kind = Object.hasOwn(kernelKinds, decision.kind) ? decision.kind as CardKind : 'decide'
-  return { kind, kindLabel: kernelKinds[kind], replies, question: decision.question, summary: decision.contextMd }
+  const formatted = formatKernelDecisionContext(decision.contextMd)
+  return {
+    kind, kindLabel: kernelKinds[kind], replies, question: decision.question,
+    summary: formatted.summary,
+    ...(formatted.techDetails ? { techDetails: formatted.techDetails } : {})
+  }
 }
 
 type KernelSource = { ledger: KernelLedger; numberFor: (id: string) => number; complete: boolean }

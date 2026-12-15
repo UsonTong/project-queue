@@ -24,6 +24,12 @@ export type QueueLocalState = {
 export type Reply = { label: string; detail: string; recommended: boolean }
 export type ItemSummary = { number: number; title: string; at: number; source?: DataSource; status?: string; dispatchIds?: string[] }
 
+export type QueueTechDetails = {
+  branch?: string
+  commit?: string
+  raw: string
+}
+
 export type QueueCard = ItemSummary & {
   eventId: string
   botName: string
@@ -31,6 +37,7 @@ export type QueueCard = ItemSummary & {
   chatId: string | null
   question: string
   summary: string
+  techDetails?: QueueTechDetails
   replies: Reply[]
   decisionCount: number
   kind: CardKind
@@ -200,7 +207,8 @@ export type QueueView = Snapshot & QueueUpdate & {
 
 type Change<T> = { input: T; output: QueueUpdate }
 
-export type CanvasAction = 'pause' | 'resume' | 'defer'
+export type CanvasAction = 'pause' | 'resume' | 'defer' | 'cancel'
+export type CanvasSource = 'kernel' | 'ut' | 'project'
 export type CanvasDecisionInfo = {
   id: string
   title: string
@@ -208,6 +216,49 @@ export type CanvasDecisionInfo = {
   reason: string
   contextMd?: string
   options: string[]
+}
+export type CanvasCheckItem = {
+  id: string
+  label: string
+  status: 'passed' | 'failed' | 'skipped' | 'unknown'
+  detail: string
+  paths?: string[]
+}
+export type CanvasCommandItem = {
+  command: string
+  ok: boolean
+  exitCode: number | null
+  timedOut: boolean
+  testsExecuted: number
+}
+export type CanvasCommandStats = {
+  total: number
+  passed: number
+  failed: number
+  timedOut: number
+  testsExecuted: number
+  items: CanvasCommandItem[]
+}
+export type CanvasReviewInfo = {
+  status: string
+  authorProvider: string
+  reviewerProvider: string
+  summary: string
+}
+export type CanvasTaskSpec = {
+  kind?: string
+  goal?: string
+  description?: string
+  doneMeans?: string
+  acceptance?: string[]
+  constraints?: string[]
+}
+export type CanvasWorkerSummary = {
+  dispatchId?: string
+  agent: string
+  state: string
+  title?: string
+  workspace?: string
 }
 export type CanvasTask = {
   id: string
@@ -218,6 +269,10 @@ export type CanvasTask = {
   label: string
   tone: 'running' | 'queued' | 'decision' | 'paused' | 'done' | 'failed'
   detail: string
+  source?: CanvasSource
+  itemNumber?: number
+  botName?: string
+  chatId?: string
   backgroundNote?: string
   backgroundHandled?: boolean
   decision?: CanvasDecisionInfo
@@ -226,16 +281,36 @@ export type CanvasTask = {
   provider: string
   model: string
   branch: string
+  baseCommit?: string
   headCommit: string
+  dispatchId?: string
+  workspace?: string
+  environment?: string
+  reworkCount?: number
+  maxRework?: number
+  spec?: CanvasTaskSpec
+  checks?: CanvasCheckItem[]
+  commandStats?: CanvasCommandStats
+  review?: CanvasReviewInfo
+  workers?: CanvasWorkerSummary[]
   heartbeat: number
   events: { at: number; text: string }[]
+  timeline?: { at: number; text: string }[]
   actions: CanvasAction[]
   predecessors: string[]
+}
+export type CanvasProjectMember = {
+  id: string
+  name: string
+  environment: string
+  maxConcurrency?: number
 }
 export type CanvasProject = {
   id: string
   name: string
-  members: { id: string; name: string; environment: string }[]
+  kernelProjectId?: string
+  maxConcurrency?: number
+  members: CanvasProjectMember[]
   active: boolean
   running: number
   queued: number
@@ -253,14 +328,36 @@ export type CanvasState = {
 }
 
 export type CanvasStateRequest = { includeProbes?: boolean } | undefined
-export type CanvasOpenQueueRequest = { decisionId?: string } | undefined
+export type CanvasOpenQueueRequest = { decisionId?: string; itemNumber?: number; botName?: string } | undefined
+export type CanvasSetConcurrencyRequest = { projectId: string; maxConcurrency: number }
+export type CanvasSetConcurrencyResult = { projectId: string; previousMaxConcurrency: number; maxConcurrency: number; message: string }
+export type CanvasBatchDispatchRequest = {
+  projectId: string
+  mode: 'list' | 'request'
+  tasks?: { title: string; goal?: string }[]
+  sequential?: boolean
+  kind?: string
+  prompt?: string
+}
+export type CanvasBatchDispatchResult = { count: number; taskIds: string[]; message: string }
+export type CanvasOpenWorkspaceRequest = {
+  taskId: string
+  projectId: string
+  branch?: string
+  dispatchId?: string
+  workspace?: string
+}
+export type CanvasOpenWorkspaceResult = { message: string; opened: boolean; detail?: string }
 
 declare module 'orca' {
   interface PluginRequests {
     'canvas.getState': { input: CanvasStateRequest; output: CanvasState }
     'canvas.refresh': { input: CanvasStateRequest; output: CanvasState }
-    'canvas.taskAction': { input: { taskId: string; action: CanvasAction }; output: { message: string } }
-    'canvas.openChat': { input: { projectId: string }; output: { message: string } }
+    'canvas.taskAction': { input: { taskId: string; action: CanvasAction; reason?: string }; output: { message: string } }
+    'canvas.setConcurrency': { input: CanvasSetConcurrencyRequest; output: CanvasSetConcurrencyResult }
+    'canvas.batchDispatch': { input: CanvasBatchDispatchRequest; output: CanvasBatchDispatchResult }
+    'canvas.openWorkspace': { input: CanvasOpenWorkspaceRequest; output: CanvasOpenWorkspaceResult }
+    'canvas.openChat': { input: { projectId: string; botName?: string; chatId?: string }; output: { message: string } }
     'canvas.openQueue': { input: CanvasOpenQueueRequest; output: { message: string; opened?: boolean; focused?: boolean } }
     'queue.getState': { input: ViewRequest | undefined; output: QueueView }
     'queue.refresh': { output: QueueUpdate }

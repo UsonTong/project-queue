@@ -10,6 +10,8 @@ export const DEFAULT_KERNEL_CONFIG = '~/.config/agent-kernel/client.json'
 export type KernelHealth = { status: string; now: string; activeTasks: number; pendingDecisions: number }
 export type KernelProject = {
   id: string; name: string; repoPath: string; status: string; createdAt: number; updatedAt: number
+  maxConcurrency?: number
+  max_concurrency?: number
   autopilotEnabled?: boolean
   executionEnvironment?: string
   execution_environment?: string
@@ -18,10 +20,37 @@ export type KernelEvent = {
   seq: number; eventId: string; ts: number; entityId: string; taskId: string | null
   eventType: string; payload: unknown; fencingToken?: number | null
 }
+export type KernelVerdictCheck = {
+  id: string; status: string; detail?: string; paths?: string[]
+}
+export type KernelVerdictCommand = {
+  file?: string; args?: string[]; exitCode?: number | null; timedOut?: boolean
+  testRun?: { executed?: number; passed?: number; failed?: number; skipped?: number } | null
+}
+export type KernelVerdictReview = {
+  status?: string; authorProvider?: string; reviewerProvider?: string; summary?: string
+}
+export type KernelVerdictEvidence = {
+  baseCommit?: string; headCommit?: string; branch?: string; dispatchId?: string
+  checks?: KernelVerdictCheck[]
+  commands?: KernelVerdictCommand[]
+  review?: KernelVerdictReview | null
+}
+export type KernelTaskSpec = {
+  kind?: string
+  goal?: string
+  description?: string
+  acceptance?: string[]
+  constraints?: string[]
+  dependsOn?: string[]
+  provider?: string
+}
 export type KernelTask = {
   id: string; projectId: string; title: string; status: string; priority: number; queueOrder: number
   createdAt: number; updatedAt: number; verdict?: string | null
-  dependsOn?: string[]; spec?: { dependsOn?: string[] }
+  reworkCount?: number; maxRework?: number; deferCount?: number
+  dependsOn?: string[]; spec?: KernelTaskSpec
+  verdictEvidence?: KernelVerdictEvidence | null
 }
 export type KernelDecision = {
   id: string; projectId: string; taskId: string | null; kind: string; title: string; contextMd: string
@@ -29,7 +58,30 @@ export type KernelDecision = {
   answerText: string | null; answeredAt: number | null; createdAt: number
 }
 export type KernelLedger = { projects: KernelProject[]; tasks: KernelTask[]; decisions: KernelDecision[] }
-type TaskInput = { projectId: string; title: string; spec: { description: string }; priority?: number }
+export type TaskInput = {
+  projectId: string
+  title: string
+  spec: {
+    description?: string
+    kind?: string
+    goal?: string
+    acceptance?: string[]
+    constraints?: string[]
+    dependsOn?: string[]
+  }
+  priority?: number
+  maxRework?: number
+}
+export type KernelConcurrencyResult = {
+  projectId: string
+  previousMaxConcurrency: number
+  maxConcurrency: number
+}
+export type KernelRequestInput = {
+  projectId: string
+  prompt: string
+  mode?: 'auto' | 'grill'
+}
 
 export class KernelHttpError extends Error {
   constructor(readonly status: number) {
@@ -167,8 +219,39 @@ export class KernelClient {
     return parseTask(await this.request('/api/tasks', task))
   }
 
+  async submitRequest(input: KernelRequestInput) {
+    const raw = fields(await this.request('/api/requests', {
+      projectId: input.projectId,
+      prompt: input.prompt,
+      mode: input.mode ?? 'auto'
+    }))
+    const taskIds = Array.isArray(raw.taskIds) ? raw.taskIds.filter((v): v is string => typeof v === 'string')
+      : Array.isArray(raw.tasks) ? raw.tasks.map(t => fields(t).id).filter((v): v is string => typeof v === 'string')
+      : []
+    const requestId = typeof raw.id === 'string' ? raw.id : typeof raw.requestId === 'string' ? raw.requestId : ''
+    return { requestId, taskIds }
+  }
+
+  async setConcurrency(projectId: string, maxConcurrency: number) {
+    const value = Math.floor(maxConcurrency)
+    if (!Number.isSafeInteger(value) || value < 1 || value > 8) {
+      throw new Error('并发数必须为 1 到 8 之间的整数')
+    }
+    return record<KernelConcurrencyResult>(
+      await this.request('/api/projects/' + encodeURIComponent(projectId) + '/concurrency', { maxConcurrency: value }),
+      ['projectId'],
+      ['previousMaxConcurrency', 'maxConcurrency']
+    )
+  }
+
   async setPaused(id: string, paused: boolean) {
     await this.request('/api/tasks/' + encodeURIComponent(id) + (paused ? '/pause' : '/resume'), {})
+  }
+
+  async cancelTask(id: string, reason: string) {
+    const trimmed = reason.trim()
+    if (!trimmed) throw new Error('取消任务需要填写原因')
+    await this.request('/api/tasks/' + encodeURIComponent(id) + '/cancel', { reason: trimmed })
   }
 
   async deferTask(id: string) {

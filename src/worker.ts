@@ -481,7 +481,10 @@ export function createWorker(
         if (truncated) next.warnings.push('内核的决策列表已达返回上限，处理当前卡片后会继续同步。')
       }
       if (focusedDecisionId) {
-        const focusedIndex = next.activeQueue.findIndex(c => c.decisionId === focusedDecisionId)
+        const focusedIndex = next.activeQueue.findIndex(c =>
+          c.decisionId === focusedDecisionId ||
+          (c.source === 'bot' && ('bot:' + c.botName + ':' + c.number) === focusedDecisionId)
+        )
         if (focusedIndex > 0) {
           const [card] = next.activeQueue.splice(focusedIndex, 1)
           next.activeQueue.unshift(card)
@@ -1075,21 +1078,49 @@ export function createWorker(
 
     // The canvas owns its reads and cursor. It never runs the Bot CLI scan,
     // waits for serialize(), or consumes the notification journal's receipts.
+    const UT_BOT = 'UT'
+    const UT_CACHE_TTL_MS = 15000
     let history = new CanvasHistory()
     let canvas: CanvasState | undefined, reading: Promise<CanvasState> | undefined
     let canvasClient: KernelClient | undefined
     let canvasLedger: KernelLedger | undefined
     let canvasError: string | undefined
     let canvasIncludeProbes = false
+    let utItemsCache: Row[] = []
+    let utItemsFetchedAt = 0
+    let utItemsLoading: Promise<Row[]> | undefined
     function invalidateCanvas() {
       canvas = reading = canvasClient = canvasLedger = canvasError = undefined
       history = new CanvasHistory()
     }
+    async function loadCanvasUtItems(force = false): Promise<Row[]> {
+      if (simulated || mode === 'kernel') return utItemsCache
+      if (!botMetaLoader(UT_BOT).exists) return []
+      const now = clock()
+      if (!force && utItemsFetchedAt && now - utItemsFetchedAt < UT_CACHE_TTL_MS) return utItemsCache
+      if (utItemsLoading) return utItemsLoading
+      utItemsLoading = (async () => {
+        try {
+          const result = await run(['bot', 'item', 'list', '--bot', UT_BOT, '--all', '--limit', '100', '--json'], true)
+          if (Array.isArray(result.items)) {
+            utItemsCache = rows(result.items).map(row => ({ ...row, __botName: UT_BOT }))
+            utItemsFetchedAt = clock()
+          }
+        } catch {
+          // Keep previous cache on transient CLI errors; never block or break canvas.
+        }
+        return utItemsCache
+      })().finally(() => { utItemsLoading = undefined })
+      return utItemsLoading
+    }
     function buildCanvas(data: KernelLedger, at: number, includeProbes: boolean, error?: string): CanvasState {
+      const frontItems = source.items.filter(item => belongsTo(item, bot) === bot)
       const next = canvasState(data, history, at, snapshot.projects, {
         includeProbes,
-        botItems: source.items,
-        frontBotName: bot
+        botItems: [...frontItems, ...utItemsCache],
+        frontBotName: bot,
+        utBotName: UT_BOT,
+        repos: source.repos
       })
       if (error) next.error = error
       canvasIncludeProbes = includeProbes
@@ -1100,7 +1131,7 @@ export function createWorker(
       return { projects: [], syncedAt: 0, totals: { running: 0, queued: 0, decisions: 0, delivered: 0 },
         ...canvas, connected: false, error }
     }
-    async function readCanvas(events: CanvasHistory, includeProbes: boolean) {
+    async function readCanvas(events: CanvasHistory, includeProbes: boolean, forceUt = false) {
       if (mode === 'bots') return offlineCanvas('当前仅使用机器人数据，请在设置中启用内核')
       const version = kernelWrites
       try {
@@ -1116,7 +1147,11 @@ export function createWorker(
             if (page.length < 1000) break
           }
         }
-        const [data, eventError] = await Promise.all([client.readLedger(), readEvents().catch(() => '事件同步延迟')])
+        const [data, eventError] = await Promise.all([
+          client.readLedger(),
+          readEvents().catch(() => '事件同步延迟'),
+          loadCanvasUtItems(forceUt)
+        ])
         if (history !== events || version !== kernelWrites || stopped) return canvas ?? offlineCanvas('正在重新同步')
         canvasClient = client
         canvasLedger = data.ledger
@@ -1130,36 +1165,193 @@ export function createWorker(
         return canvas ?? offlineCanvas('等待同步')
       }
     }
-    function refreshCanvas(includeProbes = false) {
+    function refreshCanvas(includeProbes = false, forceUt = false) {
       if (!reading) {
-        const pending = readCanvas(history, includeProbes).finally(() => { if (reading === pending) reading = undefined })
+        const pending = readCanvas(history, includeProbes, forceUt).finally(() => { if (reading === pending) reading = undefined })
         reading = pending
       }
       return reading.then(result => canvasLedger && canvasIncludeProbes !== includeProbes
         ? buildCanvas(canvasLedger, result.syncedAt || clock(), includeProbes, canvasError) : result)
     }
-    function taskAction({ taskId, action }: PluginRequestInput<'canvas.taskAction'>) {
+    function taskAction({ taskId, action, reason }: PluginRequestInput<'canvas.taskAction'>) {
       return interact('canvas/' + taskId, async () => {
         const task = canvas?.projects.flatMap(p => p.tasks).find(t => t.id === taskId)
         const client = canvasClient
         if (!client || mode === 'bots' || !task?.actions.includes(action)) throw new Error('任务状态已变化，请刷新后重试')
         if (action === 'defer') await client.deferTask(task.id)
+        else if (action === 'cancel') await client.cancelTask(task.id, str(reason) || '用户在任务画布手动取消')
         else await client.setPaused(task.id, action === 'pause')
         kernelWrites++
         reading = undefined
         canvas = undefined
         canvasLedger = undefined
         refreshAfterAction()
-        return { message: action === 'defer' ? '已排到队尾' : action === 'pause' ? '已暂停任务' : '已恢复任务' }
+        return {
+          message: action === 'defer' ? '已排到队尾'
+            : action === 'cancel' ? '已取消任务'
+            : action === 'pause' ? '已暂停任务'
+            : '已恢复任务'
+        }
       })
     }
-    async function openQueue(decisionId?: string): Promise<{ message: string; opened: boolean; focused: boolean }> {
-      const targetId = str(decisionId)
+    function setConcurrency({ projectId, maxConcurrency }: PluginRequestInput<'canvas.setConcurrency'>) {
+      const targetId = str(projectId)
+      const value = Math.floor(Number(maxConcurrency))
+      if (!targetId) throw new Error('请选择目标项目')
+      if (!Number.isSafeInteger(value) || value < 1 || value > 8) throw new Error('并发数必须为 1 到 8 之间的整数')
+      return interact('canvas/concurrency/' + targetId, async () => {
+        const client = canvasClient ?? (mode === 'bots' ? undefined : await KernelClient.fromFile(kernelConfigPath, kernelFetch))
+        if (!client || mode === 'bots') throw new Error('内核暂未连接，请刷新后重试')
+        const res = await client.setConcurrency(targetId, value)
+        for (const list of [canvasLedger?.projects, ledger?.projects]) {
+          const hit = list?.find(p => p.id === targetId)
+          if (hit) hit.maxConcurrency = res.maxConcurrency
+        }
+        const name = canvasLedger?.projects.find(p => p.id === targetId)?.name
+          || ledger?.projects.find(p => p.id === targetId)?.name || targetId
+        kernelWrites++
+        reading = undefined
+        canvas = undefined
+        refreshAfterAction()
+        return { ...res, message: `已将 ${name} 并发调为 ${res.maxConcurrency}（即时生效）` }
+      })
+    }
+    function batchDispatch(input: PluginRequestInput<'canvas.batchDispatch'>) {
+      const projectId = str(input.projectId)
+      if (!projectId) throw new Error('请先选择目标项目')
+      return interact('canvas/dispatch/' + projectId, async () => {
+        const client = canvasClient ?? (mode === 'bots' ? undefined : await KernelClient.fromFile(kernelConfigPath, kernelFetch))
+        if (!client || mode === 'bots') throw new Error('内核暂未连接，请刷新后重试')
+        if (input.mode === 'request') {
+          const prompt = nonempty(input.prompt)
+          const res = await client.submitRequest({ projectId, prompt, mode: 'auto' })
+          kernelWrites++
+          reading = undefined
+          canvas = undefined
+          canvasLedger = undefined
+          refreshAfterAction()
+          const count = res.taskIds.length
+          return {
+            count,
+            taskIds: res.taskIds,
+            message: count > 0 ? `已交给内核规划师自动拆解并入队 ${count} 条任务` : '已提交给内核规划师自动拆单入队'
+          }
+        }
+        const rawTasks = Array.isArray(input.tasks) ? input.tasks : []
+        const items = rawTasks
+          .map(t => ({ title: str(t?.title), goal: str(t?.goal) }))
+          .filter(t => t.title.length > 0)
+        if (!items.length) throw new Error('请至少输入一条任务')
+        const sequential = input.sequential === true
+        const kind = str(input.kind)
+        const createdIds: string[] = []
+        let prevId = ''
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i]
+          const title = item.title.length <= 500 ? item.title : item.title.slice(0, 499).replace(/[\uD800-\uDBFF]$/, '').trimEnd() + '…'
+          const goal = item.goal || title
+          try {
+            const saved = await client.addTask({
+              projectId,
+              title,
+              spec: {
+                goal,
+                description: goal,
+                ...(kind && kind !== 'auto' ? { kind } : {}),
+                ...(sequential && prevId ? { dependsOn: [prevId] } : {})
+              }
+            })
+            createdIds.push(saved.id)
+            prevId = saved.id
+            if (ledger) ledger.tasks = [...ledger.tasks.filter(t => t.id !== saved.id), saved]
+          } catch (error) {
+            if (createdIds.length > 0) {
+              kernelWrites++
+              reading = undefined
+              canvas = undefined
+              canvasLedger = undefined
+              refreshAfterAction()
+              throw new Error(`已入队 ${createdIds.length}/${items.length} 条，第 ${i + 1} 条失败：${errorText(error)}`)
+            }
+            throw error
+          }
+        }
+        kernelWrites++
+        reading = undefined
+        canvas = undefined
+        canvasLedger = undefined
+        refreshAfterAction()
+        return {
+          count: createdIds.length,
+          taskIds: createdIds,
+          message: `已批量入队 ${createdIds.length} 条${sequential ? '串行' : '并行'}任务`
+        }
+      })
+    }
+    function openWorkspace(input: PluginRequestInput<'canvas.openWorkspace'>) {
+      return interact('canvas/workspace/' + input.taskId, async () => {
+        const branch = str(input.branch)
+        const dispatchId = str(input.dispatchId)
+        const workspace = str(input.workspace)
+        const matchedTree = source.worktrees.find(tree => {
+          const id = str(tree.id) || str(tree.worktreeId)
+          const treeBranch = str(tree.branch)
+          const treeName = str(tree.displayName)
+          return (workspace && (id === workspace || treeName === workspace)) ||
+            (branch && treeBranch === branch)
+        })
+        const selector = matchedTree
+          ? (str(matchedTree.id) ? 'id:' + str(matchedTree.id) : str(matchedTree.branch) ? 'branch:' + str(matchedTree.branch) : '')
+          : workspace && workspace.includes('::') ? 'id:' + workspace
+          : branch ? 'branch:' + branch : ''
+        const detail = [branch && ('分支 ' + branch), dispatchId && ('派发 ' + dispatchId), workspace && ('工作区 ' + workspace)].filter(Boolean).join(' · ')
+        if (selector && !simulated) {
+          try {
+            await deliver(['worktree', 'activate', '--worktree', selector, '--json'])
+            return { opened: true, ...(detail ? { detail } : {}), message: '已打开任务工作区' }
+          } catch {
+            // Safe degradation for remote/WSL worktrees or already-cleaned worktrees.
+          }
+        }
+        if (simulated && selector) {
+          return { opened: true, ...(detail ? { detail } : {}), message: '已打开任务工作区' }
+        }
+        return {
+          opened: false,
+          ...(detail ? { detail } : {}),
+          message: detail ? `暂无法直接唤起本地工作区（${detail}）` : '该任务暂无可唤起的本地工作区'
+        }
+      })
+    }
+    async function openQueue(input?: PluginRequestInput<'canvas.openQueue'>): Promise<{ message: string; opened: boolean; focused: boolean }> {
+      const targetId = str(input?.decisionId)
+      const itemNumber = typeof input?.itemNumber === 'number' && Number.isSafeInteger(input.itemNumber) && input.itemNumber > 0 ? input.itemNumber : 0
+      const targetBot = str(input?.botName)
+
+      // UT needs_you items live in bot:UT rather than bot:项目's queue — open bot:UT directly.
+      if (targetBot === UT_BOT && !targetId) {
+        if (!simulated) {
+          try {
+            const res = await deliver(['bot', 'chats', '--bot', UT_BOT, '--json'])
+            const utHome = homeChatFor(rows(res.chats), UT_BOT, UT_BOT)
+            if (utHome) {
+              await deliver(['bot', 'chats', 'open', utHome, '--bot', UT_BOT, '--focus', '--json'])
+              return { message: '已打开 UT 对话处理待拍板事项', opened: true, focused: true }
+            }
+          } catch { /* fall back to opening queue panel */ }
+        }
+      }
+
       let focused = false
-      if (targetId) {
-        focusedDecisionId = targetId
-        delete state.tailOrder['kernel/' + targetId]
-        const existsInQueue = snapshot.activeQueue.some(c => c.decisionId === targetId)
+      const focusKey = targetId || (itemNumber && targetBot ? 'bot:' + targetBot + ':' + itemNumber : '')
+      if (focusKey) {
+        focusedDecisionId = focusKey
+        if (targetId) delete state.tailOrder['kernel/' + targetId]
+        else if (itemNumber && targetBot) delete state.tailOrder[itemKey(itemNumber, targetBot, bot)]
+        const existsInQueue = snapshot.activeQueue.some(c =>
+          (targetId && c.decisionId === targetId) ||
+          (itemNumber && c.source === 'bot' && c.number === itemNumber && (!targetBot || c.botName === targetBot))
+        )
         focused = true
         if (existsInQueue) {
           await publish(true)
@@ -1180,8 +1372,8 @@ export function createWorker(
         }
       }
       const message = opened
-        ? (targetId ? '已定位该决策卡，可直接在队列拍板' : '已打开项目待处理队列')
-        : (targetId ? '已定位该决策卡，请点顶栏「项目待处理队列」直接拍板' : '已切好队列视图，请点顶栏「项目待处理队列」查看')
+        ? (focusKey ? '已定位该决策卡，可直接在队列拍板' : '已打开项目待处理队列')
+        : (focusKey ? '已定位该决策卡，请点顶栏「项目待处理队列」直接拍板' : '已切好队列视图，请点顶栏「项目待处理队列」查看')
       return { message, opened, focused }
     }
 
@@ -1196,12 +1388,25 @@ export function createWorker(
         }
         return refreshCanvas(includeProbes)
       }),
-      handlePanel('canvas.refresh', input => refreshCanvas(input?.includeProbes === true)),
+      handlePanel('canvas.refresh', input => refreshCanvas(input?.includeProbes === true, true)),
       handlePanel('canvas.taskAction', taskAction),
-      handlePanel('canvas.openQueue', input => openQueue(input?.decisionId)),
-      handlePanel('canvas.openChat', ({ projectId }) => interact('canvas/chat', async () => {
-        const project = snapshot.projects.find(p => p.projectId === projectId || p.kernelProjectIds?.includes(projectId))
-        const target = project?.primaryChatId || await frontChat()
+      handlePanel('canvas.setConcurrency', setConcurrency),
+      handlePanel('canvas.batchDispatch', batchDispatch),
+      handlePanel('canvas.openWorkspace', openWorkspace),
+      handlePanel('canvas.openQueue', input => openQueue(input)),
+      handlePanel('canvas.openChat', ({ projectId, botName: targetBot, chatId: targetChatId }) => interact('canvas/chat', async () => {
+        const owner = str(targetBot) === UT_BOT ? UT_BOT : bot
+        if (owner === UT_BOT) {
+          let chat = str(targetChatId)
+          if (!chat && !simulated) {
+            const res = await deliver(['bot', 'chats', '--bot', UT_BOT, '--json'])
+            chat = homeChatFor(rows(res.chats), UT_BOT, UT_BOT) || ''
+          }
+          if (!simulated && chat) await deliver(['bot', 'chats', 'open', chat, '--bot', UT_BOT, '--focus', '--json'])
+          return { message: '已打开 UT 对话' }
+        }
+        const project = snapshot.projects.find(p => p.projectId === projectId || p.kernelProjectIds?.includes(projectId) || p.name === projectId)
+        const target = str(targetChatId) || project?.primaryChatId || await frontChat()
         if (!simulated) await deliver(['bot', 'chats', 'open', target, '--bot', bot, '--focus', '--json'])
         return { message: '已打开项目对话' }
       })),

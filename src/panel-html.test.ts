@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 // @ts-ignore Node built-in
 import { runInNewContext } from 'node:vm'
 import { assert as orcaAssert, test } from 'orca/testing'
+import { formatKernelDecisionContext } from './queue-core'
 
 // Orca re-exports node:assert/strict but declares only a subset of its methods.
 type PanelAssert = typeof orcaAssert & { doesNotMatch(value: string, pattern: RegExp): void }
@@ -409,4 +410,148 @@ test('收到 queue.focus 事件后无论当前在哪一页都自动切回待处�
   assert.equal(panel.ui.selectedTab, 'queue')
   assert.equal(panel.ui.tab, 'queue')
   assert.match(root.innerHTML, /现在拍板吗？/)
+})
+
+test('内核决策卡正面清洗机器参数并翻译英文门禁，原始分支哈希收纳进默认折叠技术细节区', async () => {
+  const dirtyContext = [
+    '分支 `ak-95e3b13c-2256-4954-a8b9-c3fb6d6b0b32-11`，提交 ba0d18c137c85bc8753a6aa63ba63cc4b38e84cd，已返工 2 轮（上限 2）。',
+    '- cross_model_review: Cross-model reviewer rejected the candidate',
+    '- Reviewer: antigravity',
+    'REVIEW_DECISION=REJECT',
+    '请补充边界单测再重新提交。',
+    '- source_test_refs: 生产文件存在测试分支引用',
+    '- clean_commands: 离线单测失败',
+    '- protected_files: 受保护配置变更',
+    '- sensitive_paths: 触碰敏感目录',
+    '- new_commit: 未产生新提交'
+  ].join('\n')
+
+  const cleaned = formatKernelDecisionContext(dirtyContext)
+  assert.match(cleaned.summary, /已返工 2 轮（上限 2）/)
+  assert.match(cleaned.summary, /跨模型审查未通过/)
+  assert.match(cleaned.summary, /请补充边界单测再重新提交/)
+  assert.match(cleaned.summary, /防作弊静态检查未通过/)
+  assert.match(cleaned.summary, /离线构建或测试未通过/)
+  assert.match(cleaned.summary, /受保护测试或配置被改动/)
+  assert.match(cleaned.summary, /敏感路径保护未通过/)
+  assert.match(cleaned.summary, /未检测到有效新提交/)
+  assert.doesNotMatch(cleaned.summary, /ak-95e3b13c|ba0d18c137c85bc8753a6aa63ba63cc4b38e84cd|REVIEW_DECISION|cross_model_review|source_test_refs/)
+  assert.equal(cleaned.techDetails?.branch, 'ak-95e3b13c-2256-4954-a8b9-c3fb6d6b0b32-11')
+  assert.equal(cleaned.techDetails?.commit, 'ba0d18c137c85bc8753a6aa63ba63cc4b38e84cd')
+
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  const panel = runInNewContext(script + '\n({ loadView });', {
+    document: { addEventListener() {}, getElementById: (id: string) => id === 'app' ? root : null },
+    window: {
+      orca: {
+        on() {},
+        plugin: {
+          on() {},
+          request: () => Promise.resolve({
+            tab: 'queue', activeCount: 1, page: 0, projects: [],
+            activeQueue: [{
+              source: 'kernel', decisionId: 'd-clean', number: -1, title: '验收复核',
+              question: '接下来怎么处理？', summary: dirtyContext,
+              projectName: 'aidou-ev-platform', kind: 'decide', at: 0,
+              replies: [{ label: '重跑审查', recommended: true }], decisionCount: 1
+            }]
+          })
+        }
+      }
+    },
+    setInterval() {}
+  })
+  await panel.loadView()
+  const descMatch = root.innerHTML.match(/<div class="q-desc kernel-context">([\s\S]*?)<\/div>/)?.[1] ?? ''
+  assert.match(descMatch, /已返工 2 轮（上限 2）/)
+  assert.match(descMatch, /跨模型审查未通过/)
+  assert.doesNotMatch(descMatch, /ak-95e3b13c|ba0d18c137c85bc8753a6aa63ba63cc4b38e84cd|REVIEW_DECISION=REJECT|cross_model_review:/)
+  assert.match(root.innerHTML, /<details class="techDetails"><summary>查看技术细节<\/summary>[\s\S]*ak-95e3b13c-2256-4954-a8b9-c3fb6d6b0b32-11[\s\S]*ba0d18c137c85bc8753a6aa63ba63cc4b38e84cd[\s\S]*<\/details>/)
+  assert.doesNotMatch(root.innerHTML, /<details class="techDetails" open/)
+})
+
+test('待处理队列快捷键改为 Alt+1-9 / Alt+G / Alt+S 防误触，裸单键与 Ctrl 组合键均不触发', async () => {
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  let keydown!: (event: Record<string, unknown>) => void
+  const clicked: string[] = []
+  const panel = runInNewContext(script + '\n({ loadView, ui });', {
+    document: {
+      addEventListener(name: string, fn: typeof keydown) { if (name === 'keydown') keydown = fn },
+      getElementById: (id: string) => id === 'app' ? root : null,
+      querySelector(selector: string) {
+        return { disabled: false, click() { clicked.push(selector) } }
+      }
+    },
+    window: {
+      orca: {
+        on() {},
+        plugin: {
+          on() {},
+          request: () => Promise.resolve({
+            tab: 'queue', activeCount: 2, page: 0, projects: [],
+            activeQueue: [
+              {
+                source: 'kernel', decisionId: 'd-key', number: -1, title: '方案确认',
+                question: '选哪一个？', summary: '背景', projectName: '示例项目',
+                kind: 'decide', at: 0, grillWaiting: false,
+                replies: [{ label: '方案 A', recommended: true }, { label: '方案 B', recommended: false }],
+                decisionCount: 1
+              },
+              { source: 'bot', number: 2, projectName: '下一个项目', question: '下一题' }
+            ]
+          })
+        }
+      }
+    },
+    setInterval() {}
+  })
+  await panel.loadView()
+
+  // 底栏提示文案已切换为 Alt 组合键
+  assert.match(root.innerHTML, /<span class="kbd">Alt\+1-9<\/span>选/)
+  assert.match(root.innerHTML, /<span class="kbd">Alt\+G<\/span>盘一盘/)
+  assert.match(root.innerHTML, /<span class="kbd">Alt\+S<\/span>跳过/)
+
+  const fire = (init: Record<string, unknown>) => {
+    let prevented = false
+    keydown({
+      key: '', code: '', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false,
+      target: { tagName: 'BODY' },
+      preventDefault() { prevented = true },
+      ...init
+    })
+    return prevented
+  }
+
+  // 裸单键 1 / g / s 与 Ctrl 组合键均不得触发队列操作
+  for (const ev of [
+    { key: '1', code: 'Digit1' },
+    { key: 'g', code: 'KeyG' },
+    { key: 'G', code: 'KeyG' },
+    { key: 's', code: 'KeyS' },
+    { key: 'S', code: 'KeyS' },
+    { key: '1', code: 'Digit1', ctrlKey: true },
+    { key: 's', code: 'KeyS', ctrlKey: true },
+    { key: 'g', code: 'KeyG', ctrlKey: true },
+    { key: '1', code: 'Digit1', altKey: true, ctrlKey: true }
+  ]) {
+    assert.equal(fire(ev), false)
+  }
+  assert.deepEqual(clicked, [])
+
+  // Alt+1（兼容 e.key 与 e.code Digit1）、Alt+G、Alt+S 正确触发且 preventDefault
+  assert.equal(fire({ key: '1', code: 'Digit1', altKey: true }), true)
+  assert.equal(fire({ key: '¡', code: 'Digit2', altKey: true }), true)
+  assert.equal(fire({ key: 'g', code: 'KeyG', altKey: true }), true)
+  assert.equal(fire({ key: 'S', code: 'KeyS', altKey: true }), true)
+  assert.deepEqual(clicked, [
+    '[data-act="choose"][data-num="-1"][data-opt="0"]',
+    '[data-act="choose"][data-num="-1"][data-opt="1"]',
+    '[data-act="grill-item"][data-num="-1"]',
+    '[data-act="defer"][data-num="-1"]'
+  ])
 })
