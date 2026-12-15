@@ -16,8 +16,9 @@ import {
   homeChatFor, itemKey, localState, object, parseModelConfig, parseProjectConfig, rows, short, str
 } from './queue-core.ts'
 import type { ProjectConfig, ProjectGroup, Row, Sources } from './queue-core'
-import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
+import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, CanvasView, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
 import type { QueueCard, QueueUpdate } from './protocol'
+import { buildCanvasView, canvasFingerprint, preserveCanvasOnFailure } from './canvas-model.ts'
 import { botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues, parseCachedCatalog } from './model-catalog.ts'
 import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
@@ -370,7 +371,7 @@ export function createWorker(
     const simulated = mock != null
     const fixture = object(mock)
     const firstTab = await orca.storage.get('__initialTab')
-    const initialTab: TabId = firstTab === 'projects' || firstTab === 'models' ? firstTab : 'queue'
+    const initialTab: TabId = firstTab === 'projects' || firstTab === 'models' || firstTab === 'canvas' ? firstTab : 'queue'
     const prefs = await orca.settings.get()
     let bot = frontBotName(prefs.botName), staleDays = Math.min(30, Math.max(1, Number(prefs.staleDays) || 2))
     let managerBot = str(prefs.managerBotName) || '项目经理'
@@ -395,7 +396,8 @@ export function createWorker(
     let modelConfig = defaultModelConfig(), modelWarning = ''
     let catalog: ModelCatalog = emptyCatalog(), catalogCheckedAt = 0, catalogSync: Promise<void> | undefined
     let launches: { launch: BotLaunch | null; error: string }[] = []
-    let revision = 0, warnings: string[] = [], itemsComplete = true
+    let revision = 0, warnings: string[] = [], botSourceWarnings: string[] = [], itemsComplete = true
+    let canvasView: CanvasView | undefined, lastGoodCanvas: CanvasView | undefined, lastCanvasFingerprint = ''
     let projectGroups: ProjectGroup[] = DEFAULT_GROUPS
     let projectStages: Record<string, string> = {}
     let projectArchived: string[] = []
@@ -448,8 +450,9 @@ export function createWorker(
     }
 
     function publish(force = false) {
+      const now = clock()
       const { snapshot: next, state: cleaned } = aggregate(
-        source, state, clock(),
+        source, state, now,
         simulated ? path => Array.isArray(fixture.rules) && fixture.rules.includes(path) : hasRules,
         bot, itemsComplete, projectGroups, projectStages, staleDays, projectArchived,
         { botLayers, modelConfig, useBots: mode !== 'kernel',
@@ -477,7 +480,36 @@ export function createWorker(
         if (mode === 'kernel' && !kernelStatus.connected && kernelStatus.error) next.warnings.push(kernelStatus.error)
         if (truncated) next.warnings.push('内核的决策列表已达返回上限，处理当前卡片后会继续同步。')
       }
-      const current = commit(next, force)
+      const kernelSyncFailed = mode !== 'bots' && kernelStatus?.connected === false
+      const botSyncFailed = mode !== 'kernel' && (!itemsComplete || botSourceWarnings.length > 0)
+      const syncFailed = kernelSyncFailed || botSyncFailed
+      const canvasWarnings = [
+        ...next.warnings,
+        ...(kernelSyncFailed && kernelStatus?.error ? [kernelStatus.error] : [])
+      ]
+      const freshCanvas = buildCanvasView({
+        snapshot: next,
+        ledger,
+        source,
+        now,
+        botName: bot,
+        warnings: canvasWarnings,
+        lastSyncedAt: now
+      })
+      if (syncFailed) {
+        const reasons = [
+          kernelSyncFailed ? (kernelStatus?.error || '暂时连不上编排内核') : '',
+          botSyncFailed ? (botSourceWarnings[0] || 'Bot 待办数据没有读全') : ''
+        ].filter(Boolean)
+        canvasView = preserveCanvasOnFailure(freshCanvas, lastGoodCanvas, reasons.join('；'), canvasWarnings, now)
+      } else {
+        canvasView = freshCanvas
+        lastGoodCanvas = freshCanvas
+      }
+      const nextCanvasFp = canvasFingerprint(canvasView)
+      const canvasChanged = nextCanvasFp !== lastCanvasFingerprint
+      lastCanvasFingerprint = nextCanvasFp
+      const current = commit(next, force || canvasChanged)
       return enqueueWrite(() => syncHost(current)).then(() => snapshot)
     }
 
@@ -565,6 +597,7 @@ export function createWorker(
     async function loadBotData() {
       if (simulated) {
         for (const key of Object.keys(source) as (keyof Sources)[]) source[key] = rows(fixture[key])
+        botSourceWarnings = []
         return
       }
       const loaded = await loadSources(run, bot, separateManager(), source)
@@ -574,6 +607,7 @@ export function createWorker(
       projectGroups = cfg.groups
       projectStages = cfg.stages || {}
       projectArchived = cfg.archived || []
+      botSourceWarnings = loaded.warnings
       warnings = cfg.warning ? [...loaded.warnings, cfg.warning] : loaded.warnings
       itemsComplete = loaded.itemsComplete
       await checkDone()
@@ -1063,7 +1097,7 @@ export function createWorker(
     await refresh()
     if (stopped) return
     subscriptions.push(
-      handlePanel('queue.getState', input => currentView(snapshot, input)),
+      handlePanel('queue.getState', input => currentView(snapshot, input, canvasView)),
       handlePanel('queue.refresh', async () => counts(await refresh())),
       handlePanel('queue.confirmForward', ({ eventId }) => serialize(async () => {
         await forwarding
@@ -1163,7 +1197,11 @@ export function createWorker(
             if (mode === 'kernel' && previous !== mode) {
               source = emptySources()
               warnings = []
+              botSourceWarnings = []
             }
+            lastGoodCanvas = undefined
+            canvasView = undefined
+            lastCanvasFingerprint = ''
             await refreshState()
           }
           if (key === 'refreshSeconds') schedule(await orca.settings.get(key))
@@ -1178,6 +1216,10 @@ export function createWorker(
             bot = nextBot
             state = localState(await orca.storage.get(archiveKey(bot)))
             source = emptySources()
+            botSourceWarnings = []
+            lastGoodCanvas = undefined
+            canvasView = undefined
+            lastCanvasFingerprint = ''
             await refreshState()
           }
           if (key === 'managerBotName') {

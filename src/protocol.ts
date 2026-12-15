@@ -1,4 +1,4 @@
-export type TabId = 'queue' | 'projects' | 'models'
+export type TabId = 'queue' | 'projects' | 'canvas' | 'models'
 export type CardKind = 'decide' | 'review' | 'grill' | 'grill_confirm'
 export type ProjectStatus = 'needs_you' | 'running' | 'paused' | 'idle' | 'dormant'
 export type DataSource = 'kernel' | 'bot'
@@ -177,8 +177,127 @@ export type AddTask = ProjectAction & { taskText: string }
 export type SetStage = ProjectReference & { stage: string }
 export type SetArchived = ProjectReference & { archived: boolean }
 
+export type CanvasStage = 'queued' | 'running' | 'verifying' | 'decision' | 'paused' | 'done' | 'failed' | 'cancelled'
+export type CanvasTone = 'blue' | 'violet' | 'amber' | 'red' | 'green' | 'gray'
+export type CanvasNodeKind = 'task' | 'decision' | 'bot_item' | 'worker'
+export type CanvasEdgeKind = 'sequence' | 'blocks'
+
+export type CanvasFocusTarget = {
+  decisionId?: string
+  itemNumber?: number
+  botName?: string
+  taskId?: string
+}
+
+export type CanvasChatTarget = {
+  chatId?: string
+  botName?: string
+  source?: DataSource
+}
+
+export type CanvasDeliverySummary = {
+  branch?: string
+  commit?: string
+}
+
+export type CanvasNode = {
+  id: string
+  laneId: string
+  kind: CanvasNodeKind
+  source: DataSource
+  title: string
+  shortTitle: string
+  rawStatus: string
+  stage: CanvasStage
+  stageLabel: string
+  tone: CanvasTone
+  actionText: string
+  summary: string
+  blocked: boolean
+  priority?: number
+  queueOrder?: number
+  reworkCount?: number
+  elapsedMs?: number
+  elapsedLabel?: string
+  startedAt?: number
+  updatedAt: number
+  delivery?: CanvasDeliverySummary
+  agent?: string
+  workspace?: string
+  taskId?: string
+  decisionId?: string
+  itemNumber?: number
+  botName?: string
+  focusTarget?: CanvasFocusTarget
+  chatTarget?: CanvasChatTarget
+}
+
+export type CanvasEdge = {
+  id: string
+  laneId: string
+  from: string
+  to: string
+  kind: CanvasEdgeKind
+  label: string
+}
+
+export type CanvasLane = {
+  id: string
+  projectName: string
+  projectId?: string
+  source: DataSource
+  mixed?: boolean
+  category: 'active' | 'idle'
+  status: ProjectStatus
+  stageNote?: string
+  repos: string[]
+  hasBlocked: boolean
+  decisionCount: number
+  runningCount: number
+  queuedCount: number
+  blockedCount: number
+  doneCount: number
+  lastActiveAt: number
+  chatTarget?: CanvasChatTarget
+  nodes: CanvasNode[]
+  edges: CanvasEdge[]
+}
+
+export type CanvasSummary = {
+  totalLanes: number
+  activeLanes: number
+  idleLanes: number
+  blockedLanes: number
+  totalNodes: number
+  runningNodes: number
+  verifyingNodes: number
+  decisionNodes: number
+  blockedNodes: number
+  queuedNodes: number
+  doneNodes: number
+}
+
+export type CanvasView = {
+  generatedAt: number
+  lastSyncedAt: number
+  stale: boolean
+  syncError?: string
+  warnings: string[]
+  summary: CanvasSummary
+  lanes: CanvasLane[]
+}
+
 export type QueueUpdate = { revision: number; activeCount: number }
-export type ViewRequest = { tab?: TabId; page?: number; query?: string; status?: string }
+export type ViewRequest = {
+  tab?: TabId
+  page?: number
+  query?: string
+  status?: string
+  focusDecisionId?: string
+  focusItemNumber?: number
+  focusBotName?: string
+  focusTaskId?: string
+}
 export type ProjectCounts = {
   total: number
   needsYou: number
@@ -195,6 +314,7 @@ export type QueueView = Snapshot & QueueUpdate & {
   projectCount: number
   projectCounts: ProjectCounts
   archivedProjects: Project[]
+  canvas?: CanvasView
 }
 
 type Change<T> = { input: T; output: QueueUpdate }

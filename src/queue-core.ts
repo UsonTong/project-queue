@@ -1,5 +1,6 @@
-import type { BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueLocalState, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
+import type { BotLayerInfo, CanvasView, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueLocalState, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
 import type { KernelDecision, KernelLedger } from './kernel-client'
+import { buildCanvasView } from './canvas-model.ts'
 
 export type Row = Record<string, unknown>
 export type Sources = { repos: Row[]; items: Row[]; chats: Row[]; worktrees: Row[] }
@@ -527,9 +528,31 @@ function pageIndex(index: number | undefined, length: number) {
   return Number.isSafeInteger(index) ? Math.min(last, Math.max(0, index!)) : 0
 }
 
-export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
-  const autoTab: TabId = s.initialTab === 'models' ? 'models' : s.activeQueue.length > 0 ? 'queue' : 'projects'
-  const tab: TabId = input.tab === 'projects' || input.tab === 'queue' || input.tab === 'models' ? input.tab : autoTab
+function selectQueueWindow(queue: QueueCard[], input: ViewRequest): QueueCard[] {
+  if (!queue.length) return []
+  const focusDecisionId = str(input.focusDecisionId)
+  const focusTaskId = str(input.focusTaskId)
+  const focusBotName = str(input.focusBotName)
+  const hasItemNumber = typeof input.focusItemNumber === 'number' && Number.isSafeInteger(input.focusItemNumber)
+  if (!focusDecisionId && !focusTaskId && !hasItemNumber) return queue.slice(0, 2)
+  const index = queue.findIndex(card => {
+    if (focusDecisionId && card.decisionId === focusDecisionId) return true
+    if (focusTaskId && card.taskId === focusTaskId) return true
+    if (hasItemNumber && card.number === input.focusItemNumber && (!focusBotName || card.botName === focusBotName)) return true
+    return false
+  })
+  if (index <= 0) return queue.slice(0, 2)
+  const focused = queue[index]
+  const next = queue[0]
+  return next ? [focused, next] : [focused]
+}
+
+export function currentView(s: Snapshot, input: ViewRequest = {}, canvasOverride?: CanvasView): QueueView {
+  const autoTab: TabId = s.initialTab === 'models' ? 'models'
+    : s.initialTab === 'canvas' ? 'canvas'
+    : s.activeQueue.length > 0 ? 'queue' : 'projects'
+  const tab: TabId = input.tab === 'projects' || input.tab === 'queue' || input.tab === 'canvas' || input.tab === 'models'
+    ? input.tab : autoTab
   const query = str(input.query).toLowerCase(), status = input.status
   const activeAll = s.projects.filter(p => !p.archived)
   const archivedAll = s.projects.filter(p => p.archived)
@@ -559,15 +582,19 @@ export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
     archived: archivedAll.length
   }
 
-  return {
+  const view: QueueView = {
     ...s,
     ...counts(s),
     tab,
     page,
     projectCount: filteredActive.length,
     projectCounts,
-    activeQueue: tab === 'queue' ? s.activeQueue.slice(0, 2) : [],
+    activeQueue: tab === 'queue' ? selectQueueWindow(s.activeQueue, input) : [],
     projects: visibleProjects,
     archivedProjects: filteredArchived
   }
+  if (tab === 'canvas') {
+    view.canvas = canvasOverride ?? buildCanvasView({ snapshot: s, now: Date.now() })
+  }
+  return view
 }

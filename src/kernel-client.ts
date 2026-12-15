@@ -16,9 +16,28 @@ export type KernelEvent = {
   seq: number; eventId: string; ts: number; entityId: string; taskId: string | null
   eventType: string; payload: unknown; fencingToken?: number | null
 }
+export type KernelTaskDelivery = {
+  branch?: string | null
+  commit?: string | null
+  prUrl?: string | null
+  summary?: string | null
+}
 export type KernelTask = {
   id: string; projectId: string; title: string; status: string; priority: number; queueOrder: number
   createdAt: number; updatedAt: number; verdict?: string | null
+  startedAt?: number | null
+  completedAt?: number | null
+  reworkCount?: number | null
+  deliveryBranch?: string | null
+  deliveryCommit?: string | null
+  delivery?: KernelTaskDelivery | null
+  dependsOn?: string[] | null
+  blockedBy?: string[] | null
+  summary?: string | null
+  currentAction?: string | null
+  blockerReason?: string | null
+  error?: string | null
+  spec?: { description?: string | null } | null
 }
 export type KernelDecision = {
   id: string; projectId: string; taskId: string | null; kind: string; title: string; contextMd: string

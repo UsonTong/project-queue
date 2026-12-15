@@ -1055,6 +1055,363 @@ html.light {
 .stall-item:last-child { border-bottom: 0 }
 .stall-item .meta-txt { white-space: normal }
 
+/* ==================== TASK CANVAS VIEW ==================== */
+.canvas-shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
+.canvas-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 2px 0;
+}
+.canvas-filters {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.canvas-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.canvas-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.canvas-sync-pill.stale { color: var(--amber-fg) }
+.canvas-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.canvas-zoom-group .btn.ghost.xs {
+  padding: 2px 6px;
+  min-width: 24px;
+  font-variant-numeric: tabular-nums;
+}
+.canvas-zoom-val { min-width: 44px }
+
+.canvas-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  min-width: 0;
+}
+.canvas-workspace.has-drawer {
+  grid-template-columns: minmax(0, 1fr) 304px;
+}
+.canvas-viewport {
+  position: relative;
+  min-width: 0;
+  min-height: 220px;
+  overflow: auto;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  padding: 14px;
+  cursor: grab;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.canvas-viewport.dragging { cursor: grabbing; user-select: none }
+.canvas-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  transform-origin: 0 0;
+  width: max-content;
+  min-width: 100%;
+}
+.canvas-lane {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 10px 12px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line-soft);
+  background: var(--bg);
+}
+.canvas-lane.is-idle { opacity: .82 }
+.canvas-lane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.canvas-lane-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.canvas-lane-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.canvas-lane-stage {
+  font-size: 11.5px;
+  color: var(--muted);
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.canvas-lane-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.canvas-lane-track {
+  position: relative;
+  min-width: 100%;
+}
+.canvas-lane-empty {
+  padding: 12px 4px;
+  font-size: 12px;
+  color: var(--faint);
+}
+.canvas-edges {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+.canvas-edge {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.canvas-edge.sequence {
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+.canvas-edge.blocks {
+  stroke: var(--amber);
+  stroke-width: 1.7;
+  stroke-dasharray: 4 3;
+}
+.canvas-edge-arrow.sequence { fill: var(--line-strong) }
+.canvas-edge-arrow.blocks { fill: var(--amber) }
+
+.canvas-node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 8px 10px 8px 11px;
+  text-align: left;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-left-width: 3px;
+  background: var(--surface);
+  color: var(--fg);
+  transition: background .12s ease, border-color .12s ease, box-shadow .12s ease;
+  overflow: hidden;
+}
+.canvas-node:hover { background: var(--surface-2); border-color: var(--line-strong) }
+.canvas-node.selected {
+  background: var(--surface-2);
+  border-color: var(--line-select);
+  box-shadow: 0 0 0 1px var(--line-select);
+}
+.canvas-node.tone-blue { border-left-color: var(--blue) }
+.canvas-node.tone-violet { border-left-color: var(--violet) }
+.canvas-node.tone-amber { border-left-color: var(--amber) }
+.canvas-node.tone-red { border-left-color: var(--red-fg) }
+.canvas-node.tone-green { border-left-color: var(--green) }
+.canvas-node.tone-gray { border-left-color: var(--line-strong) }
+
+.cn-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.cn-stage {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.canvas-node.tone-blue .cn-stage { color: var(--blue-fg) }
+.canvas-node.tone-violet .cn-stage { color: var(--violet) }
+.canvas-node.tone-amber .cn-stage { color: var(--amber-fg) }
+.canvas-node.tone-red .cn-stage { color: var(--red-fg) }
+.canvas-node.tone-green .cn-stage { color: var(--green-fg) }
+.cn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--faint);
+}
+.cn-dot.tone-blue { background: var(--blue) }
+.cn-dot.tone-violet { background: var(--violet) }
+.cn-dot.tone-amber { background: var(--amber) }
+.cn-dot.tone-red { background: var(--red-fg) }
+.cn-dot.tone-green { background: var(--green) }
+.cn-dot.tone-gray { background: var(--faint) }
+.cn-meta {
+  font-size: 10.5px;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cn-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--fg);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.cn-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--faint);
+  min-width: 0;
+}
+.cn-foot span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cn-badge-blk { color: var(--amber-fg) }
+
+.canvas-idle-wrap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.canvas-empty {
+  padding: 24px 16px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.canvas-empty.is-error {
+  border-color: color-mix(in srgb, var(--amber) 40%, var(--line));
+  background: var(--warn-bg);
+  color: var(--amber-fg);
+}
+.canvas-empty-title { font-size: 13px; font-weight: 600; color: inherit }
+
+.canvas-drawer {
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  padding: 12px 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.cd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cd-head-l {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cd-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--fg);
+}
+.cd-callout {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line-soft);
+  background: var(--bg);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg);
+}
+.cd-callout.tone-amber { border-color: color-mix(in srgb, var(--amber) 35%, var(--line)); color: var(--amber-fg) }
+.cd-callout.tone-red { border-color: color-mix(in srgb, var(--red-fg) 35%, var(--line)); color: var(--red-fg) }
+.cd-summary {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.cd-kv {
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr);
+  gap: 6px 8px;
+  font-size: 12px;
+  align-items: start;
+}
+.cd-k { color: var(--faint) }
+.cd-v { color: var(--fg); min-width: 0; overflow-wrap: anywhere }
+.cd-rel-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.cd-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid var(--line-soft);
+}
+
+@media (max-width: 780px) {
+  .canvas-workspace.has-drawer { grid-template-columns: minmax(0, 1fr) }
+}
+
 @media (max-width: 560px) {
   .shell { padding: 14px 16px 28px }
   .prow-line { flex-direction: column; gap: 1px }
@@ -1118,6 +1475,18 @@ const ui = {
   omMore: false,
   omSearch: '',
   ddOpen: null,
+  focusCard: null,
+  canvasFilter: 'active',
+  canvasShowIdle: false,
+  canvasZoom: 1,
+  canvasPanX: 0,
+  canvasPanY: 0,
+  canvasSelectedNodeId: null,
+  canvasDragging: false,
+  canvasDragStartX: 0,
+  canvasDragStartY: 0,
+  canvasDragOriginX: 0,
+  canvasDragOriginY: 0,
 };
 
 function esc(v) {
@@ -1182,6 +1551,12 @@ async function loadView() {
   const id = ++ui.loadId;
   const payload = { page: ui.page, query: ui.query, status: ui.filter };
   if (ui.selectedTab) payload.tab = ui.selectedTab;
+  if (ui.focusCard && (!ui.selectedTab || ui.selectedTab === 'queue')) {
+    if (ui.focusCard.decisionId) payload.focusDecisionId = ui.focusCard.decisionId;
+    if (typeof ui.focusCard.itemNumber === 'number') payload.focusItemNumber = ui.focusCard.itemNumber;
+    if (ui.focusCard.botName) payload.focusBotName = ui.focusCard.botName;
+    if (ui.focusCard.taskId) payload.focusTaskId = ui.focusCard.taskId;
+  }
   const res = await request('queue.getState', payload);
   if (id !== ui.loadId) return;
   const prevCount = ui.view ? ui.view.activeCount : 0;
@@ -1190,6 +1565,9 @@ async function loadView() {
   if (res.tab === 'projects') ui.page = res.page;
   const autoTab = res.activeCount > 0 ? 'queue' : 'projects';
   ui.tab = res.tab || autoTab;
+  if (ui.tab === 'canvas' && ui.canvasSelectedNodeId && !findCanvasNode(ui.canvasSelectedNodeId)) {
+    ui.canvasSelectedNodeId = null;
+  }
   if (prevCount > 0 && res.activeCount === 0 && !ui.notice) {
     showNotice('待处理已全部清空');
     return;
@@ -1221,6 +1599,7 @@ function submitDraft(num, key, rawText) {
       chatId: c.chatId, responseText: text
     });
     delete ui.drafts[key];
+    ui.focusCard = null;
     await acceptUpdate(upd);
     showNotice(c.source === 'kernel' ? '已答复内核决策卡' : c.kind === 'grill' ? '已补充，正在继续盘点…' : '已发送');
   });
@@ -1237,6 +1616,294 @@ function projectKey(p) {
 function findProject(key) {
   if (!ui.view) return null;
   return [...(ui.view.projects || []), ...(ui.view.archivedProjects || [])].find(p => projectKey(p) === key) || null;
+}
+
+function findCanvasNode(nodeId) {
+  const lanes = ui.view && ui.view.canvas && Array.isArray(ui.view.canvas.lanes) ? ui.view.canvas.lanes : [];
+  for (const lane of lanes) {
+    const node = (lane.nodes || []).find(n => n.id === nodeId);
+    if (node) return { lane, node };
+  }
+  return null;
+}
+
+function chatAttrs(target) {
+  if (!target) return '';
+  const attrs = [];
+  if (target.chatId) attrs.push(`data-chat="${esc(target.chatId)}"`);
+  if (target.botName) attrs.push(`data-bot="${esc(target.botName)}"`);
+  if (target.source) attrs.push(`data-source="${esc(target.source)}"`);
+  return attrs.join(' ');
+}
+
+function renderCanvasLane(lane, laneIdx) {
+  const nodes = Array.isArray(lane.nodes) ? lane.nodes : [];
+  const edges = Array.isArray(lane.edges) ? lane.edges : [];
+  const NODE_W = 204;
+  const NODE_H = 84;
+  const NODE_GAP = 44;
+  const PAD_X = 16;
+
+  const metaParts = [];
+  if (lane.decisionCount > 0) metaParts.push(`待拍板 ${lane.decisionCount}`);
+  if (lane.runningCount > 0) metaParts.push(`进行中 ${lane.runningCount}`);
+  if (lane.queuedCount > 0) metaParts.push(`排队 ${lane.queuedCount}`);
+  if (!metaParts.length && lane.doneCount > 0) metaParts.push(`已交付 ${lane.doneCount}`);
+  if (!metaParts.length) metaParts.push('空闲');
+
+  const laneChat = chatAttrs(lane.chatTarget);
+  let trackHtml = `<div class="canvas-lane-empty">当前无待办或运行中任务</div>`;
+
+  if (nodes.length) {
+    const posById = new Map();
+    const indexById = new Map();
+    nodes.forEach((n, idx) => indexById.set(n.id, idx));
+    const hasArc = edges.some(e => {
+      const fi = indexById.get(e.from);
+      const ti = indexById.get(e.to);
+      return fi != null && ti != null && (ti !== fi + 1);
+    });
+    const padTop = hasArc ? 28 : 14;
+    const padBottom = 14;
+    const trackH = padTop + NODE_H + padBottom;
+    const trackW = Math.max(360, PAD_X * 2 + nodes.length * NODE_W + Math.max(0, nodes.length - 1) * NODE_GAP);
+
+    nodes.forEach((n, idx) => {
+      posById.set(n.id, { x: PAD_X + idx * (NODE_W + NODE_GAP), y: padTop });
+    });
+
+    const seqMarker = `c-arr-seq-${laneIdx}`;
+    const blkMarker = `c-arr-blk-${laneIdx}`;
+    const edgePaths = edges.map(edge => {
+      const fromPos = posById.get(edge.from);
+      const toPos = posById.get(edge.to);
+      if (!fromPos || !toPos) return '';
+      const fi = indexById.get(edge.from);
+      const ti = indexById.get(edge.to);
+      let d = '';
+      if (ti === fi + 1) {
+        const x1 = fromPos.x + NODE_W;
+        const y1 = fromPos.y + NODE_H / 2;
+        const x2 = toPos.x - 4;
+        const y2 = toPos.y + NODE_H / 2;
+        const dx = Math.max(14, (x2 - x1) * 0.5);
+        d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+      } else {
+        const x1 = fromPos.x + NODE_W / 2;
+        const y1 = fromPos.y;
+        const x2 = toPos.x + NODE_W / 2;
+        const y2 = toPos.y - 3;
+        const span = Math.abs(ti - fi);
+        const arcY = Math.max(4, padTop - Math.min(22, 10 + span * 4));
+        d = `M ${x1} ${y1} C ${x1} ${arcY}, ${x2} ${arcY}, ${x2} ${y2}`;
+      }
+      const marker = edge.kind === 'blocks' ? blkMarker : seqMarker;
+      return `<path class="canvas-edge ${esc(edge.kind)}" data-edge-kind="${esc(edge.kind)}" data-from="${esc(edge.from)}" data-to="${esc(edge.to)}" d="${d}" marker-end="url(#${marker})"><title>${esc(edge.label || '')}</title></path>`;
+    }).join('');
+
+    const svgHtml = `<svg class="canvas-edges" width="${trackW}" height="${trackH}" viewBox="0 0 ${trackW} ${trackH}" aria-hidden="true">
+      <defs>
+        <marker id="${seqMarker}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+          <path class="canvas-edge-arrow sequence" d="M 0 1 L 7 4 L 0 7 z"/>
+        </marker>
+        <marker id="${blkMarker}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+          <path class="canvas-edge-arrow blocks" d="M 0 1 L 7 4 L 0 7 z"/>
+        </marker>
+      </defs>
+      ${edgePaths}
+    </svg>`;
+
+    const nodesHtml = nodes.map(node => {
+      const pos = posById.get(node.id);
+      const selected = ui.canvasSelectedNodeId === node.id;
+      const topMeta = [
+        node.reworkCount > 0 ? `返工×${node.reworkCount}` : '',
+        node.elapsedLabel || (typeof node.priority === 'number' && node.priority > 0 ? `P${node.priority}` : '')
+      ].filter(Boolean).join(' · ');
+      const footLeft = node.blocked && node.stage !== 'decision'
+        ? '已阻塞'
+        : node.delivery?.branch || (node.agent ? node.agent : (node.source === 'kernel' ? '内核' : 'Bot'));
+      const footRight = node.delivery?.commit
+        ? node.delivery.commit
+        : (typeof node.itemNumber === 'number' ? `#${node.itemNumber}` : '');
+      return `<button type="button" class="canvas-node tone-${esc(node.tone)} ${selected ? 'selected' : ''} ${node.blocked ? 'is-blocked' : ''}" data-act="select-canvas-node" data-node="${esc(node.id)}" data-lane="${esc(lane.id)}" aria-pressed="${selected}" style="left:${pos.x}px;top:${pos.y}px;width:${NODE_W}px;height:${NODE_H}px">
+        <span class="cn-top">
+          <span class="cn-stage"><span class="cn-dot tone-${esc(node.tone)}"></span>${esc(node.stageLabel)}</span>
+          ${topMeta ? `<span class="cn-meta">${esc(topMeta)}</span>` : ''}
+        </span>
+        <span class="cn-title">${esc(node.shortTitle || node.title)}</span>
+        <span class="cn-foot">
+          <span class="${node.blocked && node.stage !== 'decision' ? 'cn-badge-blk' : ''}">${esc(footLeft)}</span>
+          ${footRight ? `<span class="mono-id">${esc(footRight)}</span>` : ''}
+        </span>
+      </button>`;
+    }).join('');
+
+    trackHtml = `<div class="canvas-lane-track" style="width:${trackW}px;height:${trackH}px">${svgHtml}${nodesHtml}</div>`;
+  }
+
+  return `<section class="canvas-lane ${lane.category === 'idle' ? 'is-idle' : ''}" data-lane-id="${esc(lane.id)}" data-lane-cat="${esc(lane.category)}">
+    <div class="canvas-lane-head">
+      <div class="canvas-lane-title">
+        <span class="canvas-lane-name">${esc(lane.projectName)}</span>
+        ${sourceLabel(lane.source, Boolean(lane.mixed))}
+        ${lane.stageNote ? `<span class="canvas-lane-stage" title="${esc(lane.stageNote)}">${esc(lane.stageNote)}</span>` : ''}
+      </div>
+      <div class="canvas-lane-meta">
+        <span>${esc(metaParts.join(' · '))}</span>
+        ${laneChat ? `<button type="button" class="btn ghost xs" data-act="open-chat" ${laneChat} ${ui.busy ? 'disabled' : ''}>对话 ↗</button>` : ''}
+      </div>
+    </div>
+    ${trackHtml}
+  </section>`;
+}
+
+function renderCanvasDrawer(found) {
+  if (!found) return '';
+  const { lane, node } = found;
+  const edges = Array.isArray(lane.edges) ? lane.edges : [];
+  const byId = new Map((lane.nodes || []).map(n => [n.id, n]));
+  const incoming = edges.filter(e => e.to === node.id).map(e => ({ edge: e, peer: byId.get(e.from) })).filter(x => x.peer);
+  const outgoing = edges.filter(e => e.from === node.id).map(e => ({ edge: e, peer: byId.get(e.to) })).filter(x => x.peer);
+  const chat = chatAttrs(node.chatTarget || lane.chatTarget);
+
+  const metaRows = [
+    ['所属项目', esc(lane.projectName)],
+    ['当前阶段', `${esc(node.stageLabel)}${node.blocked && node.stage !== 'decision' ? ' · 已阻塞' : ''}`],
+    node.elapsedLabel ? ['耗时', esc(node.elapsedLabel)] : null,
+    node.reworkCount > 0 ? ['返工次数', `${node.reworkCount} 次`] : null,
+    typeof node.priority === 'number' ? ['优先级', `P${node.priority}${typeof node.queueOrder === 'number' ? ` · 队序 #${node.queueOrder}` : ''}`] : null,
+    node.delivery?.branch ? ['交付分支', `<span class="mono-id">${esc(node.delivery.branch)}</span>`] : null,
+    node.delivery?.commit ? ['提交摘要', `<span class="mono-id">${esc(node.delivery.commit)}</span>`] : null,
+    node.agent ? ['执行器', esc(node.agent + (node.workspace ? ' · ' + node.workspace : ''))] : null,
+    incoming.length ? ['上游依赖', `<div class="cd-rel-list">${incoming.map(({ edge, peer }) =>
+      `<button type="button" class="btn ghost xs" data-act="select-canvas-node" data-node="${esc(peer.id)}" title="${esc(edge.label)}">${esc(edge.kind === 'blocks' ? '阻塞源：' : '前序：')}${esc(peer.shortTitle)}</button>`).join('')}</div>`] : null,
+    outgoing.length ? ['下游影响', `<div class="cd-rel-list">${outgoing.map(({ edge, peer }) =>
+      `<button type="button" class="btn ghost xs" data-act="select-canvas-node" data-node="${esc(peer.id)}" title="${esc(edge.label)}">${esc(edge.kind === 'blocks' ? '阻塞：' : '后继：')}${esc(peer.shortTitle)}</button>`).join('')}</div>`] : null,
+  ].filter(Boolean);
+
+  return `<aside class="canvas-drawer" id="canvas-drawer" aria-label="节点详情">
+    <div class="cd-head">
+      <div class="cd-head-l">
+        <span class="cn-stage"><span class="cn-dot tone-${esc(node.tone)}"></span>${esc(node.stageLabel)}</span>
+        ${sourceLabel(node.source)}
+      </div>
+      <button type="button" class="btn ghost xs" data-act="close-canvas-drawer" aria-label="关闭详情">×</button>
+    </div>
+    <h2 class="cd-title">${esc(node.title)}</h2>
+    <div class="cd-callout tone-${esc(node.tone)}">${esc(node.actionText || node.stageLabel)}</div>
+    ${node.summary && node.summary !== node.actionText ? `<div class="cd-summary">${esc(node.summary)}</div>` : ''}
+    <div class="cd-kv">
+      ${metaRows.map(([k, v]) => `<span class="cd-k">${k}</span><span class="cd-v">${v}</span>`).join('')}
+    </div>
+    ${(node.focusTarget || chat) ? `<div class="cd-actions">
+      ${node.focusTarget ? `<button type="button" class="btn solid xs" data-act="jump-decision" data-node="${esc(node.id)}" ${ui.busy ? 'disabled' : ''}>跳至拍板卡 →</button>` : ''}
+      ${chat ? `<button type="button" class="btn xs" data-act="open-chat" ${chat} ${ui.busy ? 'disabled' : ''}>打开对话 ↗</button>` : ''}
+    </div>` : ''}
+  </aside>`;
+}
+
+function renderCanvasView(s) {
+  const canvas = s.canvas || {
+    generatedAt: 0, lastSyncedAt: 0, stale: false, warnings: [],
+    summary: { totalLanes: 0, activeLanes: 0, idleLanes: 0, blockedLanes: 0, totalNodes: 0, runningNodes: 0, verifyingNodes: 0, decisionNodes: 0, blockedNodes: 0, queuedNodes: 0, doneNodes: 0 },
+    lanes: []
+  };
+  const lanes = Array.isArray(canvas.lanes) ? canvas.lanes : [];
+  const summary = canvas.summary || { totalLanes: lanes.length, activeLanes: 0, idleLanes: 0, blockedLanes: 0 };
+  const activeLanes = lanes.filter(l => l.category === 'active');
+  const idleLanes = lanes.filter(l => l.category === 'idle');
+  const blockedLanes = lanes.filter(l => l.hasBlocked);
+
+  const filterButtons = [
+    { key: 'active', label: '仅看活跃与阻塞', count: summary.activeLanes ?? activeLanes.length },
+    { key: 'all', label: '全部项目', count: summary.totalLanes ?? lanes.length },
+    { key: 'blocked', label: '仅阻塞与待拍板', count: summary.blockedLanes ?? blockedLanes.length }
+  ];
+
+  const syncBadge = canvas.stale
+    ? `<span class="canvas-sync-pill stale" title="${esc(canvas.syncError || '同步异常')}"><span class="dot amber"></span><span>${lanes.length ? '同步异常 · 保留上次视图' : '同步异常'}</span></span>`
+    : `<span class="canvas-sync-pill ok"><span class="dot green"></span><span>自动热刷新${canvas.lastSyncedAt ? ' · ' + esc(relTime(canvas.lastSyncedAt)) : ''}</span></span>`;
+
+  const controlBar = `<div class="canvas-bar">
+    <div class="canvas-filters">
+      ${filterButtons.map(f => `<button type="button" class="ftab ${ui.canvasFilter === f.key ? 'active' : ''}" data-act="canvas-filter" data-cfilter="${f.key}" aria-pressed="${ui.canvasFilter === f.key}"><span>${f.label}</span><span class="n">${f.count}</span></button>`).join('')}
+    </div>
+    <div class="canvas-tools">
+      ${syncBadge}
+      <div class="canvas-zoom-group" aria-label="画布缩放">
+        <button type="button" class="btn ghost xs" data-act="canvas-zoom-out" title="缩小" aria-label="缩小">−</button>
+        <button type="button" class="btn ghost xs canvas-zoom-val" data-act="canvas-zoom-reset" title="重置适配" aria-label="重置适配">${Math.round(ui.canvasZoom * 100)}%</button>
+        <button type="button" class="btn ghost xs" data-act="canvas-zoom-in" title="放大" aria-label="放大">+</button>
+      </div>
+    </div>
+  </div>`;
+
+  const staleNotice = canvas.stale && lanes.length > 0
+    ? `<div class="banner warn canvas-stale-banner">同步异常（${esc(canvas.syncError || '拉取未完成')}），已保留上次有效任务画布，不会误报清空。</div>`
+    : '';
+
+  if (canvas.stale && lanes.length === 0) {
+    return `<div class="canvas-shell">
+      ${controlBar}
+      <div class="canvas-empty is-error">
+        <div class="canvas-empty-title">同步异常，暂未拉取到任务画布</div>
+        <div>${esc(canvas.syncError || '编排内核或 Bot 数据暂不可用，请检查连接后重试。')}</div>
+        <button type="button" class="btn xs" data-act="refresh" ${ui.busy ? 'disabled' : ''}>重试同步</button>
+      </div>
+    </div>`;
+  }
+
+  let primaryLanes = activeLanes;
+  let extraIdleLanes = [];
+  if (ui.canvasFilter === 'all') {
+    primaryLanes = activeLanes;
+    extraIdleLanes = idleLanes;
+  } else if (ui.canvasFilter === 'blocked') {
+    primaryLanes = blockedLanes;
+  }
+
+  let laneIdx = 0;
+  const primaryHtml = primaryLanes.map(l => renderCanvasLane(l, laneIdx++)).join('');
+  let idleHtml = '';
+  if (ui.canvasFilter === 'active' && idleLanes.length > 0) {
+    idleHtml = `<div class="canvas-idle-wrap">
+      <button type="button" class="arch-toggle" data-act="toggle-canvas-idle" aria-expanded="${ui.canvasShowIdle}">
+        <span>空闲项目</span><span class="sec-count">${idleLanes.length}</span>
+      </button>
+      ${ui.canvasShowIdle ? idleLanes.map(l => renderCanvasLane(l, laneIdx++)).join('') : ''}
+    </div>`;
+  } else if (ui.canvasFilter === 'all' && extraIdleLanes.length > 0) {
+    idleHtml = `<div class="canvas-idle-wrap">
+      <div class="sec-title"><span>空闲项目</span><span class="sec-count">${extraIdleLanes.length}</span></div>
+      ${extraIdleLanes.map(l => renderCanvasLane(l, laneIdx++)).join('')}
+    </div>`;
+  }
+
+  const hasVisibleContent = Boolean(primaryHtml || idleHtml);
+  const emptyMsg = ui.canvasFilter === 'blocked'
+    ? '当前没有阻塞或待拍板项目'
+    : '当前没有活跃或阻塞项目';
+  const stageContent = hasVisibleContent
+    ? `${primaryHtml}${idleHtml}`
+    : `<div class="canvas-empty"><div class="canvas-empty-title">${emptyMsg}</div>${lanes.length ? `<button type="button" class="btn xs" data-act="canvas-filter" data-cfilter="all">查看全部项目</button>` : ''}</div>`;
+
+  const selected = ui.canvasSelectedNodeId ? findCanvasNode(ui.canvasSelectedNodeId) : null;
+  const drawerHtml = renderCanvasDrawer(selected);
+  const transformStyle = `transform:translate(${Math.round(ui.canvasPanX)}px,${Math.round(ui.canvasPanY)}px) scale(${ui.canvasZoom})`;
+
+  return `<div class="canvas-shell">
+    ${controlBar}
+    ${staleNotice}
+    <div class="canvas-workspace ${drawerHtml ? 'has-drawer' : ''}">
+      <div class="canvas-viewport ${ui.canvasDragging ? 'dragging' : ''}" id="canvas-viewport">
+        <div class="canvas-stage" id="canvas-stage" data-zoom="${ui.canvasZoom}" data-pan-x="${Math.round(ui.canvasPanX)}" data-pan-y="${Math.round(ui.canvasPanY)}" style="${transformStyle}">
+          ${stageContent}
+        </div>
+      </div>
+      ${drawerHtml}
+    </div>
+  </div>`;
 }
 
 function sourceLabel(source, mixed = false) {
@@ -2021,10 +2688,16 @@ function render() {
   } else if (ui.tab === 'queue') {
     titleHtml = `<h1 class="topbar-title">待处理</h1>
       ${s && s.activeCount > 0 ? `<span class="topbar-meta">${s.activeCount}</span>` : ''}
+      <button type="button" class="btn ghost xs" data-act="switch-view" data-view="projects" ${ui.busy ? 'disabled' : ''}>项目总账</button>
+      <button type="button" class="btn ghost xs" data-act="switch-view" data-view="canvas" ${ui.busy ? 'disabled' : ''}>任务画布</button>`;
+  } else if (ui.tab === 'canvas') {
+    titleHtml = `<h1 class="topbar-title">任务画布</h1>
+      ${s && s.activeCount > 0 ? `<button type="button" class="topbar-pill" data-act="switch-view" data-view="queue" ${ui.busy ? 'disabled' : ''}><span class="dot amber"></span><span>待处理 ${s.activeCount}</span></button>` : ''}
       <button type="button" class="btn ghost xs" data-act="switch-view" data-view="projects" ${ui.busy ? 'disabled' : ''}>项目总账</button>`;
   } else {
     titleHtml = `<h1 class="topbar-title">项目总账</h1>
-      ${s && s.activeCount > 0 ? `<button type="button" class="topbar-pill" data-act="switch-view" data-view="queue" ${ui.busy ? 'disabled' : ''}><span class="dot amber"></span><span>待处理 ${s.activeCount}</span></button>` : ''}`;
+      ${s && s.activeCount > 0 ? `<button type="button" class="topbar-pill" data-act="switch-view" data-view="queue" ${ui.busy ? 'disabled' : ''}><span class="dot amber"></span><span>待处理 ${s.activeCount}</span></button>` : ''}
+      <button type="button" class="btn ghost xs" data-act="switch-view" data-view="canvas" ${ui.busy ? 'disabled' : ''}>任务画布</button>`;
   }
 
   const filterActive = ui.showFilter || ui.filter !== 'all' || Boolean(ui.query.trim());
@@ -2039,7 +2712,7 @@ function render() {
   ].filter(Boolean).join('');
 
   let body = `<div class="empty-block">正在加载…</div>`;
-  if (s) body = ui.tab === 'queue' ? renderQueueView(s) : ui.tab === 'models' ? renderModelsView(s) : renderProjectsView(s);
+  if (s) body = ui.tab === 'queue' ? renderQueueView(s) : ui.tab === 'models' ? renderModelsView(s) : ui.tab === 'canvas' ? renderCanvasView(s) : renderProjectsView(s);
   const patrol = s?.stallReport;
   const patrolStatus = patrol && (patrol.mode === 'off' ? '已关闭' :
     `${patrol.checkedAt ? '运行中' : '正在巡检'}${patrol.mode === 'dry-run' ? '（仅识别）' : ''}${patrol.errors ? ' · 部分检查未完成' : ''}`);
@@ -2117,7 +2790,43 @@ document.addEventListener('click', (e) => {
     if (act === 'switch-view') {
       ui.omOpen = null;
       ui.ddOpen = null;
+      ui.focusCard = null;
       ui.selectedTab = actBtn.dataset.view;
+      ui.returnTab = null;
+      ui.error = '';
+      void loadView().catch(err => { ui.error = String(err); render(); });
+    } else if (act === 'canvas-filter') {
+      const next = actBtn.dataset.cfilter;
+      if (next === 'active' || next === 'all' || next === 'blocked') {
+        ui.canvasFilter = next;
+        render();
+      }
+    } else if (act === 'toggle-canvas-idle') {
+      ui.canvasShowIdle = !ui.canvasShowIdle;
+      render();
+    } else if (act === 'canvas-zoom-in') {
+      ui.canvasZoom = Math.min(1.6, Number((ui.canvasZoom + 0.15).toFixed(2)));
+      render();
+    } else if (act === 'canvas-zoom-out') {
+      ui.canvasZoom = Math.max(0.5, Number((ui.canvasZoom - 0.15).toFixed(2)));
+      render();
+    } else if (act === 'canvas-zoom-reset') {
+      ui.canvasZoom = 1;
+      ui.canvasPanX = 0;
+      ui.canvasPanY = 0;
+      render();
+    } else if (act === 'select-canvas-node') {
+      const id = actBtn.dataset.node;
+      ui.canvasSelectedNodeId = ui.canvasSelectedNodeId === id ? null : id;
+      render();
+    } else if (act === 'close-canvas-drawer') {
+      ui.canvasSelectedNodeId = null;
+      render();
+    } else if (act === 'jump-decision') {
+      const found = findCanvasNode(actBtn.dataset.node);
+      if (!found || !found.node.focusTarget) return;
+      ui.focusCard = found.node.focusTarget;
+      ui.selectedTab = 'queue';
       ui.returnTab = null;
       ui.error = '';
       void loadView().catch(err => { ui.error = String(err); render(); });
@@ -2230,6 +2939,7 @@ document.addEventListener('click', (e) => {
       const c = findCard(Number(actBtn.dataset.num));
       if (!c) return;
       void runAction(async () => {
+        ui.focusCard = null;
         await acceptUpdate(await request('queue.defer', { itemNumber: c.number, botName: c.botName, decisionId: c.decisionId }));
         showNotice('已移到队尾');
       });
@@ -2244,6 +2954,7 @@ document.addEventListener('click', (e) => {
       const isApprove = c.kind === 'review' && c.decisionCount === 1 &&
         /^(?:满意(?:[，,、 ]*(?:标为完成|确认完成))?|确认满意|验收通过|通过验收|标为完成|确认完成)[。！!]?$/.test(opt.label);
       void runAction(async () => {
+        ui.focusCard = null;
         const upd = await request('queue.respond', {
           itemNumber: c.number, botName: c.botName, decisionId: c.decisionId, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
           chatId: c.chatId, responseText: opt.label, isApproveComplete: isApprove
@@ -2255,6 +2966,7 @@ document.addEventListener('click', (e) => {
       const c = findCard(Number(actBtn.dataset.num));
       if (!c) return;
       void runAction(async () => {
+        ui.focusCard = null;
         const upd = await request('queue.respond', {
           itemNumber: c.number, botName: c.botName, decisionId: c.decisionId, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
           chatId: c.chatId, responseText: '这条其实还没有彻底做完，请不要关闭，继续排查未收尾部分并推进。', isNotDone: true
@@ -2458,6 +3170,7 @@ document.addEventListener('keydown', (e) => {
     }
     if (ui.editingStage) { ui.editingStage = null; ui.stageDraft = ''; render(); return; }
     if (ui.addingTaskFor) { ui.addingTaskFor = null; ui.taskDraft = ''; render(); return; }
+    if (ui.tab === 'canvas' && ui.canvasSelectedNodeId) { ui.canvasSelectedNodeId = null; render(); return; }
     if (typing) { t.blur(); return; }
     if (ui.showFilter && !ui.query && ui.filter === 'all') { ui.showFilter = false; render(); return; }
     return;
@@ -2491,7 +3204,7 @@ document.addEventListener('keydown', (e) => {
 
   if (typing || ui.busy || e.metaKey || e.ctrlKey || e.altKey) return;
 
-  if (e.key === '/' && ui.tab !== 'models') {
+  if (e.key === '/' && ui.tab !== 'models' && ui.tab !== 'canvas') {
     e.preventDefault();
     if (ui.tab === 'projects') {
       if (!ui.showFilter) { ui.showFilter = true; render(); }
@@ -2524,6 +3237,47 @@ document.addEventListener('keydown', (e) => {
     }
   }
 });
+
+if (typeof document.addEventListener === 'function') {
+  document.addEventListener('mousedown', (e) => {
+    if (ui.tab !== 'canvas' || e.button !== 0 || !e.target || typeof e.target.closest !== 'function') return;
+    const viewport = e.target.closest('#canvas-viewport');
+    if (!viewport || e.target.closest('[data-act]') || e.target.closest('button')) return;
+    ui.canvasDragging = true;
+    ui.canvasDragStartX = e.clientX;
+    ui.canvasDragStartY = e.clientY;
+    ui.canvasDragOriginX = ui.canvasPanX;
+    ui.canvasDragOriginY = ui.canvasPanY;
+    if (viewport.classList) viewport.classList.add('dragging');
+  });
+  document.addEventListener('mousemove', (e) => {
+    if (!ui.canvasDragging) return;
+    ui.canvasPanX = ui.canvasDragOriginX + (e.clientX - ui.canvasDragStartX);
+    ui.canvasPanY = ui.canvasDragOriginY + (e.clientY - ui.canvasDragStartY);
+    const stage = document.getElementById('canvas-stage');
+    if (stage) {
+      if (stage.style) stage.style.transform = `translate(${Math.round(ui.canvasPanX)}px,${Math.round(ui.canvasPanY)}px) scale(${ui.canvasZoom})`;
+      if (stage.dataset) {
+        stage.dataset.panX = String(Math.round(ui.canvasPanX));
+        stage.dataset.panY = String(Math.round(ui.canvasPanY));
+      }
+    }
+  });
+  document.addEventListener('mouseup', () => {
+    if (!ui.canvasDragging) return;
+    ui.canvasDragging = false;
+    const viewport = document.getElementById('canvas-viewport');
+    if (viewport && viewport.classList) viewport.classList.remove('dragging');
+  });
+  document.addEventListener('wheel', (e) => {
+    if (ui.tab !== 'canvas' || (!e.ctrlKey && !e.metaKey) || !e.target || typeof e.target.closest !== 'function') return;
+    if (!e.target.closest('#canvas-viewport')) return;
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.1 : -0.1;
+    ui.canvasZoom = Math.min(1.6, Math.max(0.5, Number((ui.canvasZoom + delta).toFixed(2))));
+    render();
+  }, { passive: false });
+}
 
 window.orca.plugin.on('queue.updated', (upd) => { void acceptUpdate(upd); });
 window.orca.on('theme', () => { render(); });
