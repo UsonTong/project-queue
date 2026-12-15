@@ -100,6 +100,7 @@ test('面板首屏省略未选中的 tab，IPC 清理嵌套字段并保留可选
   })
   await panel.request('queue.resetModelConfig')
   await panel.request('queue.refresh', undefined, { timeoutMs: 120000 })
+  await panel.request('queue.respond', { itemNumber: 221, decisionId: undefined })
   assert.deepEqual(calls, [
     ['queue.getState', { page: 0, query: '', status: 'all' }],
     ['queue.getState', { tab: 'projects', page: 0, query: '', status: 'all' }],
@@ -109,7 +110,8 @@ test('面板首屏省略未选中的 tab，IPC 清理嵌套字段并保留可选
       projectOverrides: { alpha: { backend: { model: 'test' } } }, roles: { council: [{ id: 'chair' }] }
     }],
     ['queue.resetModelConfig'],
-    ['queue.refresh', undefined, { timeoutMs: 120000 }]
+    ['queue.refresh', undefined, { timeoutMs: 120000 }],
+    ['queue.respond', { itemNumber: 221 }, { timeoutMs: 120000 }]
   ])
   assert.match(root.innerHTML, /没有匹配的项目/)
 })

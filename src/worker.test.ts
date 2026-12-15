@@ -12,6 +12,7 @@ import type { Row } from './queue-core'
 import { createWorker, loadBotMeta, loadModelConfig, loadProjectConfig, loadProjectGroups, resolveOrcaCli, saveModelConfig, saveProjectArchived, saveProjectStage } from './worker'
 import { fixture, scenarios } from './test-fixture'
 import { KernelClient, type KernelEvent } from './kernel-client'
+import type { QueueCard } from './protocol'
 
 type WorkerArgs = Parameters<typeof createWorker>
 type TestWorkerOptions = NonNullable<WorkerArgs[5]> & {
@@ -424,6 +425,7 @@ test('仅内核模式只有一次启动通道自检，账本读写走 HTTP，回
     await w.request('queue.grillItem', ref(first))
     await w.request('queue.grill', { projectName: 'alpha', projectId: 'k-alpha' })
     await w.request('queue.openChat', { source: 'kernel' })
+    assert.equal(cli.filter(args => args[1] === 'chats' && args[2] !== 'open').length, 1)
     assert.equal(cli.filter(args => args[0] === 'agent' && args[2] === 'orca_session_id:kernel-front').length, 2)
     assert.ok(cli.some(args => args.includes('--focus')))
     assert.equal((await queue()).activeCount, 2)
@@ -636,6 +638,184 @@ test('离线场景单卡操作、底栏和重启持久化都不启动外部命�
     assert.equal(calls, 0)
     assert.deepEqual(w.refusals, [])
   } finally { await w.deactivate() }
+})
+
+function replyTo(card: QueueCard) {
+  return { itemNumber: card.number, botName: card.botName, decisionId: card.decisionId, eventId: card.eventId,
+    projectName: card.projectName, itemTitle: card.title, chatId: card.chatId, responseText: '按推荐方案' }
+}
+
+function gate() {
+  let release!: () => void
+  const ready = new Promise<void>(resolve => { release = resolve })
+  return { ready, release }
+}
+
+async function promptly<T>(result: Promise<T>) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([result, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('交互被后台任务阻塞')), 2000)
+    })])
+  } finally { clearTimeout(timer) }
+}
+
+test('queue.respond 复用缓存，在两路刷新均阻塞时立即更新，随后自动推送新问题', async () => {
+  const blocked = gate(), busy = gate(), followup = gate()
+  let reads = 0, waiting = 0
+  const calls: string[][] = []
+  const worker = await mountWorker(createTestWorker(async args => {
+    calls.push(args)
+    if (args[0] === 'repo') reads++
+    if (reads === 2 && ['repo', 'worktree'].includes(args[0])) {
+      if (++waiting === 2) busy.release()
+      await blocked.ready
+    }
+    if (args[1] === 'item' && reads >= 3) {
+      followup.release()
+      return { items: [{ ...fixture.items[0], lastEventId: 'next' }] }
+    }
+    return fixture
+  }), { host: mockHost({ settings: { dataSourceMode: 'bots' } }) })
+  const refresh = worker.request('queue.refresh')
+  try {
+    await promptly(busy.ready)
+    const [card, second] = (await worker.request('queue.getState')).activeQueue
+    const start = calls.length
+    const result = await promptly(worker.request('queue.respond', { ...replyTo(card), chatId: 'untrusted' }))
+    assert.equal(result.activeCount, 3)
+    assert.deepEqual(worker.posts.at(-1)?.payload, result)
+    assert.deepEqual(calls.slice(start).map(args => args.slice(0, 3)), [['agent', 'send', 'orca_session_id:c-erp']])
+    const [current, third] = (await worker.request('queue.getState')).activeQueue
+    assert.equal(current.number, second.number)
+    await promptly(worker.request('queue.defer', replyTo(second)))
+    await promptly(worker.request('queue.grillItem', replyTo(third)))
+    await promptly(worker.request('queue.grill', { projectName: card.projectName }))
+    blocked.release()
+    await refresh
+    assert.equal((await worker.request('queue.getState')).activeCount, 3)
+    await promptly(followup.ready)
+    await worker.request('queue.refresh')
+    const latest = await worker.request('queue.getState')
+    assert.equal(latest.activeQueue[0].eventId, 'next')
+    assert.deepEqual(worker.posts.at(-1)?.payload, { revision: latest.revision, activeCount: 1 })
+  } finally {
+    blocked.release()
+    await refresh
+    await worker.deactivate()
+  }
+})
+
+test('queue.respond 不等慢速存储，连续回复按最新状态持久化', async () => {
+  const blocked = gate(), writing = gate()
+  let hold = false
+  const host = mockHost(scenarios.focus)
+  const module = createTestWorker(async () => { throw new Error('离线模拟不应投递') })
+  const worker = await mountWorker({
+    ...module,
+    default: orca => module.default({ ...orca, storage: {
+      ...orca.storage,
+      async set(key, value) {
+        if (hold && key === 'queueState') {
+          writing.release()
+          await blocked.ready
+        }
+        return orca.storage.set(key, value)
+      }
+    } })
+  }, { host })
+  try {
+    hold = true
+    const [first, second] = (await worker.request('queue.getState')).activeQueue
+    assert.equal((await promptly(worker.request('queue.respond', replyTo(first)))).activeCount, 3)
+    await promptly(writing.ready)
+    assert.equal((await promptly(worker.request('queue.respond', replyTo(second)))).activeCount, 2)
+    blocked.release()
+    await worker.request('queue.refresh')
+    assert.deepEqual(Object.keys(localState(host.data().storage.queueState).pendingHandled), ['21', '22'])
+  } finally { blocked.release(); await worker.deactivate() }
+})
+
+test('queue.respond 缺失指定子对话时实时查找，找不到不改投主聊天', async () => {
+  const home = { id: 'front', home: true }
+  const sends: string[] = []
+  let lookups = 0
+  const worker = await mountWorker(createTestWorker(async args => {
+    if (args[1] === 'chats') return { chats: ++lookups < 3 ? [home] : [home, { id: 'c-erp' }] }
+    if (args[0] === 'agent') sends.push(args[2])
+    return { ...emptySources(), items: [fixture.items[0]] }
+  }), { host: mockHost({ settings: { dataSourceMode: 'bots' } }) })
+  try {
+    const answer = replyTo((await worker.request('queue.getState')).activeQueue[0])
+    await assert.rejects(worker.request('queue.respond', answer), /没有找到负责人的对话/)
+    assert.deepEqual(sends, [])
+    assert.equal((await worker.request('queue.getState')).activeCount, 1)
+    assert.equal((await worker.request('queue.respond', answer)).activeCount, 0)
+    assert.deepEqual(sends, ['orca_session_id:c-erp'])
+    assert.equal(lookups, 3)
+  } finally { await worker.deactivate() }
+})
+
+test('queue.respond 投递中不移卡且拒绝同卡并发，网络失败保留原题并允许重试', async () => {
+  const sending = gate(), blocked = gate()
+  let attempts = 0
+  const worker = await mountWorker(createTestWorker(async args => {
+    if (args[0] !== 'agent') return fixture
+    if (++attempts === 1) {
+      sending.release()
+      await blocked.ready
+      throw Object.assign(new Error('投递网络中断'), { uncertain: true })
+    }
+    return {}
+  }), { host: mockHost({ settings: { dataSourceMode: 'bots' } }) })
+  try {
+    const answer = replyTo((await worker.request('queue.getState')).activeQueue[0])
+    const first = worker.request('queue.respond', answer)
+    await promptly(sending.ready)
+    assert.equal((await worker.request('queue.getState')).activeCount, 4)
+    await assert.rejects(promptly(worker.request('queue.respond', { ...answer, botName: undefined })), /重复提交/)
+    await assert.rejects(promptly(worker.request('queue.grillItem', answer)), /重复提交/)
+    blocked.release()
+    await assert.rejects(first, /投递网络中断/)
+    assert.equal(attempts, 1)
+    assert.equal((await worker.request('queue.getState')).activeCount, 4)
+    assert.equal((await worker.request('queue.respond', answer)).activeCount, 3)
+    assert.equal(attempts, 2)
+  } finally { blocked.release(); await worker.deactivate() }
+})
+
+test('内核答复失败保留卡片，重复点击只提交一次，旧刷新不能恢复已回答的决策', async () => {
+  const kernel = fakeKernel(), reading = gate(), blocked = gate()
+  let hold = false
+  const worker = await mountWorker(createTestWorker(async () => ({}), {
+    kernelFetch: async (input, init) => {
+      const response = await kernel.fetcher(input, init)
+      if (hold && new URL(String(input)).pathname === '/api/decisions') {
+        reading.release()
+        await blocked.ready
+      }
+      return response
+    }
+  }), { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    const answer = replyTo((await worker.request('queue.getState')).activeQueue[0])
+    kernel.controls.unauthorized = true
+    await assert.rejects(worker.request('queue.respond', answer), /HTTP 401/)
+    assert.equal((await worker.request('queue.getState')).activeCount, 3)
+    kernel.controls.unauthorized = false
+    hold = true
+    const refresh = worker.request('queue.refresh')
+    await promptly(reading.ready)
+    const replies = await promptly(Promise.allSettled([worker.request('queue.respond', answer),
+      worker.request('queue.respond', answer)]))
+    assert.deepEqual(replies.map(r => r.status), ['fulfilled', 'rejected'])
+    assert.equal(kernel.seen.filter(call => call.route.endsWith('/answer')).length, 2) // 401 + one successful POST
+    blocked.release()
+    await refresh
+    const latest = await worker.request('queue.getState')
+    assert.equal(latest.kernelStatus?.pendingDecisions, 2)
+    assert.ok(latest.activeQueue.every(card => card.decisionId !== answer.decisionId))
+  } finally { blocked.release(); await worker.deactivate(); kernel.cleanup() }
 })
 
 test('注入命令执行器检查分页、重复提交、静默重开重试与负责人路由', async () => {

@@ -17,6 +17,7 @@ import {
 } from './queue-core.ts'
 import type { ProjectConfig, ProjectGroup, Row, Sources } from './queue-core'
 import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
+import type { QueueCard, QueueUpdate } from './protocol'
 import { botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues, parseCachedCatalog } from './model-catalog.ts'
 import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
@@ -332,10 +333,13 @@ export function createWorker(
     catalogLoader = loadOrcaCatalog, botLaunchLoader = loadBotLaunch }: WorkerConfig = {}
 ) {
   const run = limitCli(executeCommand)
+  // Polling and stall scans can occupy both read slots for an entire panel RPC.
+  const deliver = limitCli(executeCommand)
   const subscriptions: Disposable[] = []
   let poll: ReturnType<typeof setInterval> | undefined, configPoll: ReturnType<typeof setInterval> | undefined
   let stallPoll: ReturnType<typeof setInterval> | undefined
   let debounce: ReturnType<typeof setTimeout> | undefined
+  let afterAction: ReturnType<typeof setTimeout> | undefined
   let stopped = false, chain: Promise<unknown> = Promise.resolve()
   function serialize<T>(fn: () => Promise<T>) {
     const next = chain.then(() => { if (stopped) throw new Error('队列已关闭'); return fn() })
@@ -345,6 +349,7 @@ export function createWorker(
   function deactivate() {
     stopped = true
     clearTimeout(debounce)
+    clearTimeout(afterAction)
     clearInterval(poll)
     clearInterval(configPoll)
     clearInterval(stallPoll)
@@ -376,6 +381,7 @@ export function createWorker(
     let kernelRepos = Array.isArray(cachedKernelRepos) ? cachedKernelRepos.map(str).filter(Boolean) : []
     let kernelConfigPath = str(prefs.kernelConfigPath) || DEFAULT_KERNEL_CONFIG
     let kernelStatus: KernelStatus | undefined, kernelClient: KernelClient | undefined, ledger: KernelLedger | undefined
+    let kernelWrites = 0
     let forwardStats: ForwardStats | undefined, forwarding: Promise<void> | undefined
     let forwardCheck: string | undefined
     let forwardKey = ''
@@ -394,6 +400,7 @@ export function createWorker(
     let projectStages: Record<string, string> = {}
     let projectArchived: string[] = []
     let source = emptySources()
+    let resolvedHome: string | undefined
     let state: QueueLocalState, snapshot: Snapshot
     let refreshing: Promise<Snapshot> | undefined
     const storageKey = 'queueState'
@@ -415,10 +422,35 @@ export function createWorker(
       }
     }
 
-    async function publish(force = false) {
+    // Keep host writes ordered independently of slow reads. Only the current
+    // revision can gain a warning when a delayed write fails.
+    let writes = Promise.resolve()
+    function enqueueWrite(write: () => Promise<void>) {
+      const next = writes.then(write)
+      writes = next.catch(() => {})
+      return next
+    }
+
+    function commit(next: Snapshot, force = false) {
+      next.revision = revision
+      if (!force && snapshot && JSON.stringify(next) === JSON.stringify(snapshot)) return snapshot
+      next.revision = ++revision
+      snapshot = next
+      try { postPanel('queue.updated', counts(next)) }
+      catch (error) { if (!stopped) orca.log('队列更新推送失败：' + errorText(error)) }
+      return next
+    }
+
+    const rules = new Map<string, boolean>()
+    function hasRules(path: string) {
+      if (!rules.has(path)) rules.set(path, existsSync(path))
+      return rules.get(path)!
+    }
+
+    function publish(force = false) {
       const { snapshot: next, state: cleaned } = aggregate(
         source, state, clock(),
-        simulated ? path => Array.isArray(fixture.rules) && fixture.rules.includes(path) : existsSync,
+        simulated ? path => Array.isArray(fixture.rules) && fixture.rules.includes(path) : hasRules,
         bot, itemsComplete, projectGroups, projectStages, staleDays, projectArchived,
         { botLayers, modelConfig, useBots: mode !== 'kernel',
           watchdogRunning: !simulated && mode !== 'kernel' && itemsComplete && state.doneSeeded === true,
@@ -445,6 +477,13 @@ export function createWorker(
         if (mode === 'kernel' && !kernelStatus.connected && kernelStatus.error) next.warnings.push(kernelStatus.error)
         if (truncated) next.warnings.push('内核的决策列表已达返回上限，处理当前卡片后会继续同步。')
       }
+      const current = commit(next, force)
+      return enqueueWrite(() => syncHost(current)).then(() => snapshot)
+    }
+
+    async function syncHost(current: Snapshot) {
+      if (current !== snapshot) return
+      const next = { ...current, warnings: [...current.warnings] }
       try {
         await persistState()
       } catch {
@@ -466,22 +505,17 @@ export function createWorker(
           next.warnings.push('底栏暂未更新，下次同步会重试。')
         }
       }
-      next.revision = revision
-      if (!force && snapshot && JSON.stringify(next) === JSON.stringify(snapshot)) return snapshot
-      next.revision = ++revision
-      snapshot = next
-      postPanel('queue.updated', counts(next))
-      return next
+      if (current === snapshot && next.warnings.length !== current.warnings.length) commit(next)
     }
 
     async function checkDone() {
       if (!itemsComplete) return
       const done = source.items.filter(item => item.status === 'done')
-      const reported = state.reportedDone ??= {}
+      state.reportedDone ??= {}
       const keyOf = (item: Row) => belongsTo(item, bot) + ':' + Number(item.number)
       if (state.doneSeeded !== true) {
         const now = clock()
-        for (const item of done) if (validNumber(item)) reported[keyOf(item)] = now
+        for (const item of done) if (validNumber(item)) state.reportedDone[keyOf(item)] = now
         state.doneSeeded = true
         return
       }
@@ -489,10 +523,10 @@ export function createWorker(
       const manager = separateManager()
       for (const item of done) {
         const key = keyOf(item), owner = belongsTo(item, bot), chatId = str(object(item.chat).id)
-        if (!validNumber(item) || Object.hasOwn(reported, key)) continue
+        if (!validNumber(item) || Object.hasOwn(state.reportedDone, key)) continue
         if (owner !== manager && !(owner === bot && chatId && chatId !== home)) continue
         if (/已回传|完工回传/.test(str(item.closeNote))) {
-          reported[key] = clock()
+          state.reportedDone[key] = clock()
           continue
         }
         const number = Number(item.number), title = str(item.title) || '项目待办 ' + number
@@ -503,9 +537,9 @@ export function createWorker(
           warnings.push(owner + ' #' + number + ' 完工兜底回传失败，下次同步会重试：' + errorText(error))
           continue
         }
-        reported[key] = clock()
+        state.reportedDone[key] = clock()
         state.watchdogTriggeredCount = (state.watchdogTriggeredCount ?? 0) + 1
-        try { await persistState() } catch { /* publish retries and reports storage failures. */ }
+        try { await enqueueWrite(persistState) } catch { /* publish retries and reports storage failures. */ }
       }
     }
 
@@ -536,6 +570,7 @@ export function createWorker(
       const loaded = await loadSources(run, bot, separateManager(), source)
       const cfg = readConfig(bot)
       source = loaded.data
+      resolvedHome = undefined
       projectGroups = cfg.groups
       projectStages = cfg.stages || {}
       projectArchived = cfg.archived || []
@@ -576,6 +611,7 @@ export function createWorker(
     }
 
     async function loadKernelData() {
+      const beforeRead = kernelWrites
       if (!forwardCheck) {
         forwardCheck = '进行中'
         void checkForwardChannel(args => run(args, true)).then(result => {
@@ -589,6 +625,9 @@ export function createWorker(
       try {
         client = await KernelClient.fromFile(kernelConfigPath, kernelFetch)
         const result = await client.readLedger()
+        // A response or deferral committed while this older read was in flight.
+        // The action schedules a fresh read after this one settles.
+        if (beforeRead !== kernelWrites) return
         const { activeTasks, pendingDecisions } = result.health
         kernelClient = client
         kernelStatus = { mode, connected: true, url: client.url, activeTasks, pendingDecisions }
@@ -604,6 +643,7 @@ export function createWorker(
           }
         }
       } catch (error) {
+        if (beforeRead !== kernelWrites) return
         kernelClient = undefined
         kernelStatus = { mode, connected: false, url: client?.url ?? '', activeTasks: 0, pendingDecisions: 0, error: errorText(error) }
         ledger = undefined
@@ -665,6 +705,7 @@ export function createWorker(
     async function refreshState() {
       loadLayerConfig()
       await Promise.all([loadData(), loadLaunches()])
+      rules.clear()
       void syncCatalog()
       return publish()
     }
@@ -712,6 +753,44 @@ export function createWorker(
     }
 
     const background = () => { void refresh().catch(e => { if (!stopped) orca.log(String(e)) }) }
+    function refreshAfterAction() {
+      if (simulated || stopped) return
+      clearTimeout(afterAction)
+      afterAction = setTimeout(() => {
+        // An overlapping poll may have sampled the queue before delivery.
+        if (refreshing) void refreshing.then(refreshAfterAction, refreshAfterAction)
+        else background()
+      }, 250)
+    }
+    function publishAction() {
+      // publish commits and posts synchronously. Storage and the badge can lag.
+      void publish().catch(e => { if (!stopped) orca.log(String(e)) })
+      refreshAfterAction()
+      return counts(snapshot)
+    }
+    const inFlight = new Map<string, Promise<unknown>>()
+    let switchingSource = false
+    async function interact<T>(key: string, action: () => Promise<T>) {
+      if (stopped || switchingSource) throw new Error('队列正在切换，请稍后重试')
+      if (inFlight.has(key)) throw new Error('正在处理这条请求，请勿重复提交')
+      const operation = Promise.resolve().then(action)
+      inFlight.set(key, operation)
+      try { return await operation }
+      finally { inFlight.delete(key) }
+    }
+    function changeSetting(key: string, change: () => Promise<void>) {
+      return serialize(async () => {
+        if (!['dataSourceMode', 'kernelConfigPath', 'botName', 'managerBotName'].includes(key)) return change()
+        // Finish deliveries against their original Bot and ledger before switching.
+        switchingSource = true
+        try {
+          await Promise.allSettled(inFlight.values())
+          await writes
+          resolvedHome = undefined
+          await change()
+        } finally { switchingSource = false }
+      })
+    }
     function schedule(seconds: unknown) {
       clearInterval(poll)
       clearInterval(configPoll)
@@ -727,11 +806,13 @@ export function createWorker(
         }).catch(e => { if (!stopped) orca.log(String(e)) })
       }, 15000)
     }
-    const cardFor = (number: number, botName?: string, decisionId?: string) => {
-      const matches = snapshot.activeQueue.filter(c => c.number === number && (!botName || c.botName === botName) &&
+    function onCard({ itemNumber, botName, decisionId }: PluginRequestInput<'queue.defer'>,
+      action: (card: QueueCard) => Promise<QueueUpdate>) {
+      const matches = snapshot.activeQueue.filter(c => c.number === itemNumber && (!botName || c.botName === botName) &&
         (decisionId === undefined || c.decisionId === decisionId))
       if (matches.length !== 1) throw new Error('这条待办已更新，请查看当前队列')
-      return matches[0]
+      const card = matches[0]
+      return interact(cardKey(card, bot), () => action(card))
     }
     const projectTarget = (project: Project) => ({ owner: project.primaryBotName, chatId: project.primaryChatId })
     const reportReminder = () => separateManager()
@@ -753,18 +834,31 @@ export function createWorker(
       if (!kernelClient || !ledger || !kernelStatus?.connected) throw new Error('内核暂未连接，请刷新后重试')
       return { client: kernelClient, data: ledger, status: kernelStatus }
     }
+    async function sendCard(card: QueueCard, message: string) {
+      // Only trust the worker's routing snapshot, never a panel-supplied chat ID.
+      if (card.botName !== bot || card.chatId) return send(card.botName, card.chatId, message)
+      const item = source.items.find(row => belongsTo(row, bot) === bot && Number(row.number) === card.number)
+      const target = str(object(item?.chat).id)
+      if (!target || target === snapshot.homeChatId) return send(bot, null, message)
+      // The item names a specific chat missing from the cached mapping. Never
+      // silently redirect a reply to Home if that chat no longer exists.
+      const chats = simulated ? source.chats : rows((await deliver(['bot', 'chats', '--bot', bot, '--json'])).chats)
+      if (!chats.some(chat => chat.id === target && !chat.closed && belongsTo(chat, bot) === bot))
+        throw new Error('没有找到负责人的对话，请刷新后重试')
+      return send(bot, target, message)
+    }
     async function send(owner: string, sourceChatId: string | null, message: string) {
-      const chatId = owner === bot ? sourceChatId || snapshot.homeChatId : await frontChat()
+      const chatId = owner === bot && sourceChatId ? sourceChatId : await frontChat()
       if (owner !== bot) {
         message = '来源：「' + owner + '」历史待办，请在前台接手，勿联系原 Bot。\n' + message
       }
-      if (!chatId) throw new Error('没有找到负责人的对话，请刷新后重试')
       if (simulated) return
       const args = ['agent', 'send', 'orca_session_id:' + chatId.replace(/^(?:chat:)?orca_session_id:/, ''), message, '--json']
-      try { await run(args) } catch (error) {
+      try { await deliver(args) } catch (error) {
         if (object(error).code !== 'agent_unknown') throw error
-        await run(['bot', 'chats', 'open', chatId, '--bot', bot, '--json'])
-        await run(args)
+        if (resolvedHome === chatId) resolvedHome = undefined
+        await deliver(['bot', 'chats', 'open', chatId, '--bot', bot, '--json'])
+        await deliver(args)
       }
     }
     function nonempty(value: unknown) {
@@ -775,30 +869,35 @@ export function createWorker(
 
     async function frontChat() {
       if (snapshot.homeChatId) return snapshot.homeChatId
-      const result = await run(['bot', 'chats', '--bot', bot, '--json'])
+      if (resolvedHome) return resolvedHome
+      if (simulated) throw new Error('没有找到前台 Bot 的主聊天')
+      const result = await deliver(['bot', 'chats', '--bot', bot, '--json'])
       const chat = homeChatFor(rows(result.chats), bot, bot)
       if (!chat) throw new Error('没有找到前台 Bot 的主聊天')
+      resolvedHome = chat
       return chat
     }
 
     function respond(input: Respond) {
-      return serialize(async () => {
-        const card = cardFor(input.itemNumber, input.botName, input.decisionId)
+      return onCard(input, async card => {
         if (card.eventId !== input.eventId || card.projectName !== input.projectName || card.title !== input.itemTitle)
           throw new Error('问题已更新，请先看看最新内容')
         const response = nonempty(input.responseText)
         if (card.decisionId !== undefined) {
-          const { client, data, status } = writableKernel()
+          const { client } = writableKernel()
           await client.answerDecision(card.decisionId, response)
-          data.decisions = data.decisions.filter(decision => decision.id !== card.decisionId)
-          status.pendingDecisions = Math.max(0, status.pendingDecisions - 1)
+          kernelWrites++
+          if (ledger?.decisions.some(decision => decision.id === card.decisionId) && kernelStatus) {
+            ledger.decisions = ledger.decisions.filter(decision => decision.id !== card.decisionId)
+            kernelStatus.pendingDecisions = Math.max(0, kernelStatus.pendingDecisions - 1)
+          }
           delete state.tailOrder[cardKey(card, bot)]
           for (const item of source.items.filter(item => item.decisionId === card.decisionId && validNumber(item))) {
             state.pendingHandled[itemKey(Number(item.number), belongsTo(item, bot), bot)] = {
               eventId: str(item.lastEventId), at: clock(), summary: response
             }
           }
-          return counts(await publish())
+          return publishAction()
         }
         const complete = input.isApproveComplete === true && card.kind === 'review' && card.decisionCount === 1
         const isGrillStep = card.kind === 'grill' && !input.isNotDone && !complete
@@ -814,7 +913,7 @@ export function createWorker(
                 ? '主人已确认满意，请关闭这条待办，同时把 project-groups.json 中本项目的当前大阶段更新为最新状态。'
                 : '请按这条回复处理当前问题，若还有其他问题请继续请主人选择。'
 
-        await send(card.botName, card.chatId,
+        await sendCard(card,
           '项目「' + card.projectName + '」的待办 #' + card.number + '「' + card.title + '」。问题：' + card.question +
           '\n主人的回复：' + response + '\n' + action +
           (isGrillStep ? '' : '当前任务完成后，请检查本项目排队列表，自动开始下一条明确任务。') +
@@ -832,13 +931,12 @@ export function createWorker(
           delete state.grilling[key]
           state.pendingHandled[key] = { eventId: card.eventId, at: clock(), summary: response }
         }
-        return counts(await publish())
+        return publishAction()
       })
     }
 
     function grillItem(input: GrillItem) {
-      return serialize(async () => {
-        const card = cardFor(input.itemNumber, input.botName, input.decisionId)
+      return onCard(input, async card => {
         if (card.eventId !== input.eventId || card.projectName !== input.projectName || card.title !== input.itemTitle)
           throw new Error('问题已更新，请先看看最新内容')
         if (card.decisionId !== undefined) {
@@ -846,9 +944,10 @@ export function createWorker(
             '」，项目 ID：' + card.projectId + '，决策 ID：' + card.decisionId + '。\n原问题：' + card.question +
             '\n背景：' + card.summary + '\n请结合现状在当前对话里每次问一个最关键的问题，帮助主人明确取舍。' +
             '保留原决策卡，等主人明确确认后再提交最终答复。')
+          refreshAfterAction()
           return counts(snapshot)
         }
-        await send(card.botName, card.chatId,
+        await sendCard(card,
           '【决策卡 Grill me 盘清】项目「' + card.projectName + '」的待办 #' + card.number + '「' + card.title + '」。' +
           '原问题：' + card.question + '\n' +
           '主人对这道题目前拿不准怎么选，请你**保持待办 #' + card.number + ' 开启、不要关闭**，立刻切进 grill-me 逐题引导模式：' +
@@ -861,7 +960,7 @@ export function createWorker(
           note: '正在结合仓库梳理第 1 个小问题（通常 10~30 秒）…'
         }
         delete state.tailOrder[key]
-        return counts(await publish())
+        return publishAction()
       })
     }
 
@@ -886,12 +985,13 @@ export function createWorker(
     }
 
     function grill(input: ProjectAction) {
-      return serialize(async () => {
-        const project = projectFor(input)
+      const project = projectFor(input)
+      return interact('grill/' + (project.projectId ?? project.name), async () => {
         if (project.projectId !== undefined) {
           await send(bot, await frontChat(), '【盘一盘需求 Grill】内核项目「' + project.name + '」，项目 ID：' + project.projectId +
             '，仓库：' + project.repos.map(r => r.name).join('、') +
             '。请先只读了解仓库和内核账本，在当前对话里一次问一个最关键的问题，等主人确认方案后再把任务加入内核。')
+          refreshAfterAction()
           return { message: '已发起盘点，请到前台 Bot 对话继续' }
         }
         const { owner, chatId } = projectTarget(project)
@@ -901,6 +1001,7 @@ export function createWorker(
           '主人目前对这个项目下一步想干什么还比较模糊，请你先用只读方式快速摸清仓库现状、最近提交和未完事项（不要擅自改代码），' +
           '然后像 grill-me 一样建立待办单，通过「需要你（Needs you）」卡片每次只问 1 个最关键的选择题（问题开头带「【盘一盘】」，附 2~3 个带推荐标记的选项），' +
           '花 2~3 轮帮主人盘清方向后推一张「【盘清确认】」确认卡，确认后拆成清晰排队任务并更新 project-groups.json 中本项目的当前大阶段。' + reportReminder())
+        refreshAfterAction()
         return { message: '已让负责人摸排「' + project.name + '」现状，第 1 题会直接进你的队列' }
       })
     }
@@ -972,15 +1073,16 @@ export function createWorker(
         return counts(await publish())
       })),
       handlePanel('queue.stallReport', async () => { await stallScan; return stallReport }),
-      handlePanel('queue.defer', ({ itemNumber, botName, decisionId }) => serialize(async () => {
-        const card = cardFor(itemNumber, botName, decisionId)
+      handlePanel('queue.defer', input => onCard(input, async card => {
         if (card.taskId !== undefined) {
           const { client, data } = writableKernel()
           const task = data.tasks.find(task => task.id === card.taskId)
           if (task && ['queued', 'rework_queued'].includes(task.status)) {
             try {
               const { queueOrder } = await client.deferTask(task.id)
-              task.queueOrder = queueOrder
+              kernelWrites++
+              const current = ledger?.tasks.find(t => t.id === task.id)
+              if (current) current.queueOrder = queueOrder
             } catch (error) {
               // The scheduler may claim the task after this snapshot. The card can still be skipped.
               if (!(error instanceof KernelHttpError) || error.status !== 409) throw error
@@ -988,14 +1090,13 @@ export function createWorker(
           }
         }
         deferItem(state, cardKey(card, bot), clock())
-        return counts(await publish())
+        return publishAction()
       })),
       handlePanel('queue.respond', respond),
       handlePanel('queue.grillItem', grillItem),
-      handlePanel('queue.cancelGrill', ({ itemNumber, botName, decisionId }) => serialize(async () => {
-        const card = cardFor(itemNumber, botName, decisionId)
+      handlePanel('queue.cancelGrill', input => onCard(input, async card => {
         delete state.grilling[cardKey(card, bot)]
-        return counts(await publish())
+        return publishAction()
       })),
       handlePanel('queue.addTask', addTask),
       handlePanel('queue.grill', grill),
@@ -1043,7 +1144,7 @@ export function createWorker(
           }).catch(error => { if (!stopped) orca.log(String(error)) })
           return
         }
-        void serialize(async () => {
+        void changeSetting(key, async () => {
           if (!simulated && (key === 'dataSourceMode' || key === 'kernelConfigPath')) {
             const previous = mode
             if (key === 'dataSourceMode') mode = sourceMode(await orca.settings.get(key))

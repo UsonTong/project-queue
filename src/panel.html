@@ -1171,6 +1171,10 @@ function cleanRequestInput(value) {
 
 function request(name, ...args) {
   if (args.length) args[0] = cleanRequestInput(args[0]);
+  // A sleeping session may need send, open, and a confirmed second send.
+  if (['queue.respond', 'queue.grillItem', 'queue.grill'].includes(name) && !args[1]) {
+    args[1] = { timeoutMs: 120000 };
+  }
   return window.orca.plugin.request(name, ...args);
 }
 
