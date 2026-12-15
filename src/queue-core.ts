@@ -100,13 +100,18 @@ export function defaultModelConfig(): ModelConfig {
   const frontend = { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }
   return {
     version: 1,
-    roles: { backend, frontend, council: [
+    roles: { backend, frontend, planner: { ...frontend }, council: [
       { id: 'chair', role: '主裁与架构', ...frontend },
       { id: 'coder', role: '工程实施派', ...backend },
       { id: 'redteam', role: '红队与情报', agent: 'grok', model: 'grok-4.7', effort: 'default' }
     ] },
     projectOverrides: {}
   }
+}
+
+export function effectivePlannerSpec(config: ModelConfig, projectName?: string): ModelSpec {
+  const override = projectName ? config.projectOverrides[projectName]?.planner : undefined
+  return override ?? config.roles.planner ?? config.roles.frontend
 }
 
 export function parseModelConfig(raw: unknown): ModelConfig {
@@ -131,14 +136,17 @@ export function parseModelConfig(raw: unknown): ModelConfig {
     const project: ProjectModelOverride = {}
     if (overrides.backend !== undefined) project.backend = parseSpec(overrides.backend, name + ' · 后端实施')
     if (overrides.frontend !== undefined) project.frontend = parseSpec(overrides.frontend, name + ' · 前端与调研')
-    if (!str(name) || (!project.backend && !project.frontend)) throw new Error('项目覆写需要项目名称和至少一个角色配置')
+    if (Object.hasOwn(overrides, 'planner')) project.planner = parseSpec(overrides.planner, name + ' · 规划师（Planner）')
+    if (!str(name) || (!project.backend && !project.frontend && !project.planner)) throw new Error('项目覆写需要项目名称和至少一个角色配置')
     return [name, project]
   }))
-  return {
-    version: 1,
-    roles: { backend: parseSpec(roles.backend, '后端实施'), frontend: parseSpec(roles.frontend, '前端与调研'), council },
-    projectOverrides
+  const parsedRoles: ModelConfig['roles'] = {
+    backend: parseSpec(roles.backend, '后端实施'),
+    frontend: parseSpec(roles.frontend, '前端与调研'),
+    council
   }
+  if (Object.hasOwn(roles, 'planner')) parsedRoles.planner = parseSpec(roles.planner, '规划师（Planner）')
+  return { version: 1, roles: parsedRoles, projectOverrides }
 }
 
 export type ProjectGroup = { name: string; members: string[]; terms: string[] }

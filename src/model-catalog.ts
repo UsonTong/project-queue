@@ -219,10 +219,12 @@ export function findModelIssues(config: ModelConfig, catalog: ModelCatalog): Mod
   }
   check('backend', '后端实施', config.roles.backend)
   check('frontend', '前端与调研', config.roles.frontend)
+  check('planner', '规划师（Planner）', config.roles.planner)
   config.roles.council.forEach((seat, i) => check('council-' + i, seat.role, seat))
   for (const [name, project] of Object.entries(config.projectOverrides)) {
     check('override:' + name + ':backend', name + ' · 后端实施', project.backend)
     check('override:' + name + ':frontend', name + ' · 前端与调研', project.frontend)
+    check('override:' + name + ':planner', name + ' · 规划师（Planner）', project.planner)
   }
   return issues
 }

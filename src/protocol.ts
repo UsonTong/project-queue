@@ -67,10 +67,10 @@ export type Project = {
 
 export type ModelSpec = { agent: string; model: string; effort: string }
 export type CouncilMember = ModelSpec & { id: string; role: string }
-export type ProjectModelOverride = { backend?: ModelSpec; frontend?: ModelSpec }
+export type ProjectModelOverride = { backend?: ModelSpec; frontend?: ModelSpec; planner?: ModelSpec }
 export type ModelConfig = {
   version: 1
-  roles: { backend: ModelSpec; frontend: ModelSpec; council: CouncilMember[] }
+  roles: { backend: ModelSpec; frontend: ModelSpec; planner?: ModelSpec; council: CouncilMember[] }
   projectOverrides: Record<string, ProjectModelOverride>
 }
 export type BotLayerInfo = { name: string; exists: boolean; agent: string }

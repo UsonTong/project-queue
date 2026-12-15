@@ -1085,7 +1085,7 @@ const ORCA_AGENT_ICONS = {
   "grok": "<svg viewBox=\"0 0 35 33\" fill=\"none\"><path d=\"M13.2371 21.0407L24.3186 12.8506C24.8619 12.4491 25.6384 12.6057 25.8973 13.2294C27.2597 16.5185 26.651 20.4712 23.9403 23.1851C21.2297 25.8989 17.4581 26.4941 14.0108 25.1386L10.2449 26.8843C15.6463 30.5806 22.2053 29.6665 26.304 25.5601C29.5551 22.3051 30.562 17.8683 29.6205 13.8673L29.629 13.8758C28.2637 7.99809 29.9647 5.64871 33.449 0.844576C33.5314 0.730667 33.6139 0.616757 33.6964 0.5L29.1113 5.09055V5.07631L13.2343 21.0436\" fill=\"currentColor\"/><path d=\"M10.9503 23.0313C7.07343 19.3235 7.74185 13.5853 11.0498 10.2763C13.4959 7.82722 17.5036 6.82767 21.0021 8.2971L24.7595 6.55998C24.0826 6.07017 23.215 5.54334 22.2195 5.17313C17.7198 3.31926 12.3326 4.24192 8.67479 7.90126C5.15635 11.4239 4.0499 16.8403 5.94992 21.4622C7.36924 24.9165 5.04257 27.3598 2.69884 29.826C1.86829 30.7002 1.0349 31.5745 0.36364 32.5L10.9474 23.0341\" fill=\"currentColor\"/></svg>",
   "pi": "<svg viewBox=\"0 0 800 800\"><path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"M165.29 165.29 H517.36 V400 H400 V517.36 H282.65 V634.72 H165.29 Z M282.65 282.65 V400 H400 V282.65 Z\"/><path fill=\"currentColor\" d=\"M517.36 400 H634.72 V634.72 H517.36 Z\"/></svg>"
 };
-const MODEL_ROLES = { backend: '后端实施', frontend: '前端与调研' };
+const MODEL_ROLES = { backend: '后端实施', frontend: '前端与调研', planner: '规划师（Planner）' };
 
 const ui = {
   view: null,
@@ -1683,9 +1683,14 @@ function specIssue(spec) {
 
 function slotBaseSpec(cfg, slot) {
   if (!cfg) return { agent: '', model: '', effort: 'default' };
+  if (slot === 'override') {
+    const current = cfg.projectOverrides[ui.overrideProject]?.[ui.overrideRole];
+    if (current) return current;
+    slot = ui.overrideRole;
+  }
   if (slot === 'backend') return cfg.roles.backend;
   if (slot === 'frontend') return cfg.roles.frontend;
-  if (slot === 'override') return cfg.projectOverrides[ui.overrideProject]?.[ui.overrideRole] || cfg.roles[ui.overrideRole];
+  if (slot === 'planner') return cfg.roles.planner ?? modelSpec('frontend', cfg.roles.frontend);
   if (slot.startsWith('council-')) return cfg.roles.council[Number(slot.slice(8))] || cfg.roles.backend;
   return cfg.roles.backend;
 }
@@ -1862,9 +1867,7 @@ function customDropdown(field, label, value, choices) {
 }
 
 function overrideSpec(cfg) {
-  const role = ui.overrideRole;
-  const current = cfg.projectOverrides[ui.overrideProject]?.[role];
-  return modelSpec('override', current || { ...cfg.roles[role] });
+  return modelSpec('override', slotBaseSpec(cfg, 'override'));
 }
 
 function layerEngine(s, i, layer) {
@@ -1933,6 +1936,7 @@ function renderModelsView(s) {
       ${issueHtml}
       <div class="row-list">${roleRow('backend', MODEL_ROLES.backend, cfg.roles.backend)}
         ${roleRow('frontend', MODEL_ROLES.frontend, cfg.roles.frontend)}
+        ${roleRow('planner', MODEL_ROLES.planner, slotBaseSpec(cfg, 'planner'))}
         ${cfg.roles.council.map((seat, i) => roleRow('council-' + i, seat.role, seat)).join('')}</div>
       <div class="model-actions">
         <button class="btn solid xs" data-act="save-models" ${ui.busy ? 'disabled' : ''}>保存配置</button>
@@ -1969,6 +1973,7 @@ async function updateModels(act, projectName) {
       next = { ...cfg, roles: {
         backend: modelSpec('backend', cfg.roles.backend),
         frontend: modelSpec('frontend', cfg.roles.frontend),
+        planner: modelSpec('planner', slotBaseSpec(cfg, 'planner')),
         council: cfg.roles.council.map((seat, i) => modelSpec('council-' + i, seat))
       } };
     } else {
