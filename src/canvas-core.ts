@@ -98,6 +98,112 @@ export function cleanMicroText(raw: string, maxLen = 140): string {
   return cleaned ? short(cleaned, maxLen) : ''
 }
 
+const READONLY_TOOL_RE = /^(?:(?:执行|正在调用工具|调用工具|调用|\[工具\])\s*)?(?:read_file|view_file|view_file_outline|view_code_item|grep|grep_search|ripgrep|rg|find_by_name|list_dir|ls|glob|cat|head|tail|search_files|find_files|读取文件|查看文件|检索文件|搜索代码|查找文件|查看目录|列出目录)\b/i
+const READONLY_ZH_RE = /^(?:正在)?(?:读取|查看|检索|搜索|扫描|浏览)\s*(?:文件|目录|代码|源码|配置)/
+
+export function isReadOnlyMicroAction(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  if (READONLY_TOOL_RE.test(trimmed) || READONLY_ZH_RE.test(trimmed)) return true
+  if (/\b(?:read_file|view_file|grep_search|find_by_name|list_dir)\b/i.test(trimmed) && !/(?:完成|通过|失败|修复|提交|验证)/.test(trimmed)) {
+    return true
+  }
+  return false
+}
+
+const SYSTEM_MILESTONE_PREFIXES = [
+  '加入任务队列', '内核已领取任务', '派发编码任务', '开始离线验收', '发起跨模型审查',
+  '已记录验收结论', '已交付', '任务失败', '交付失败', '已取消', '要求返工',
+  '任务暂停', '任务已恢复', '排到队尾', '执行端已停止', '等待决策', '已回复决策',
+  '已执行决定', '请求重新验收', '等待补充验证', '合并完成', '已记录执行结果', '任务已转交', '触发熔断'
+]
+
+function isSystemMilestone(text: string): boolean {
+  const trimmed = text.trim()
+  return SYSTEM_MILESTONE_PREFIXES.some(prefix => trimmed === prefix || trimmed.startsWith(prefix + ' '))
+}
+
+export function collapseMicroActions(actions: CanvasMicroAction[], maxItems = 3): CanvasMicroAction[] {
+  if (!actions.length) return []
+  const sorted = [...actions]
+    .filter(a => Boolean(a && a.text && a.text.trim()))
+    .sort((a, b) => b.at - a.at)
+  const merged: { at: number; text: string; kind: 'readonly' | 'milestone' | 'thought' }[] = []
+  let i = 0
+  while (i < sorted.length) {
+    if (isReadOnlyMicroAction(sorted[i].text)) {
+      const latestAt = sorted[i].at
+      let count = 1
+      let j = i + 1
+      while (j < sorted.length && isReadOnlyMicroAction(sorted[j].text)) {
+        count++
+        j++
+      }
+      merged.push({
+        at: latestAt,
+        text: count >= 2 ? `已检索 ${count} 个文件` : sorted[i].text,
+        kind: 'readonly'
+      })
+      i = j
+    } else {
+      merged.push({
+        at: sorted[i].at,
+        text: sorted[i].text,
+        kind: isSystemMilestone(sorted[i].text) ? 'milestone' : 'thought'
+      })
+      i++
+    }
+  }
+  // Keep at most the latest 1 thought sentence alongside collapsed read-only summaries and milestones.
+  const result: CanvasMicroAction[] = []
+  let keptThought = false
+  for (const item of merged) {
+    if (result.length >= maxItems) break
+    if (item.kind === 'thought') {
+      if (keptThought) continue
+      keptThought = true
+    }
+    if (!result.some(r => r.text === item.text)) {
+      result.push({ at: item.at, text: item.text })
+    }
+  }
+  return result
+}
+
+export function canForceCancelKernelTask(task: Pick<CanvasTask, 'source' | 'status'>): boolean {
+  return (task.source === undefined || task.source === 'kernel') && !terminal.has(task.status)
+}
+
+export function canReprioritizeKernelTask(task: Pick<CanvasTask, 'source' | 'status'>): boolean {
+  return (task.source === undefined || task.source === 'kernel') && ['queued', 'rework_queued', 'paused'].includes(task.status)
+}
+
+export function partitionCockpitTasks(tasks: CanvasTask[]): {
+  attention: CanvasTask[]
+  healthyRunning: CanvasTask[]
+  queued: CanvasTask[]
+  delivered: CanvasTask[]
+} {
+  const attention: CanvasTask[] = []
+  const healthyRunning: CanvasTask[] = []
+  const queuedList: CanvasTask[] = []
+  const delivered: CanvasTask[] = []
+  for (const t of tasks) {
+    if (t.tone === 'decision' || (t.tone === 'running' && t.stalled)) {
+      attention.push(t)
+    } else if (t.tone === 'running') {
+      healthyRunning.push(t)
+    } else if (t.tone === 'queued' || t.tone === 'paused') {
+      queuedList.push(t)
+    } else {
+      delivered.push(t)
+    }
+  }
+  attention.sort((a, b) => Number(b.tone === 'decision') - Number(a.tone === 'decision') || (b.stalledSec ?? 0) - (a.stalledSec ?? 0))
+  delivered.reverse()
+  return { attention, healthyRunning, queued: queuedList, delivered }
+}
+
 export function isBotHomeWorktree(tree: Row): boolean {
   const kind = str(tree.workspaceKind).toLowerCase()
   const repo = str(tree.repo).toLowerCase()
@@ -194,10 +300,12 @@ export class CanvasHistory {
       if (kind !== 'lease.heartbeat') {
         const noteText = cleanMicroText(richRaw || text, 130)
         if (noteText) {
-          const existingIdx = t.progressNotes.findIndex(n => n.text === noteText)
-          if (existingIdx >= 0) t.progressNotes.splice(existingIdx, 1)
+          if (!isReadOnlyMicroAction(noteText)) {
+            const existingIdx = t.progressNotes.findIndex(n => n.text === noteText)
+            if (existingIdx >= 0) t.progressNotes.splice(existingIdx, 1)
+          }
           t.progressNotes.unshift({ at, text: noteText })
-          if (t.progressNotes.length > 5) t.progressNotes.length = 5
+          if (t.progressNotes.length > 16) t.progressNotes.length = 16
         }
       }
       // Existing compact event ring (capped at 10).
@@ -795,7 +903,8 @@ export function describeTask(
 
   const microActions: CanvasMicroAction[] = []
   const pushMicro = (m: CanvasMicroAction) => {
-    if (!m.text || microActions.some(x => x.text === m.text)) return
+    if (!m.text) return
+    if (!isReadOnlyMicroAction(m.text) && microActions.some(x => x.text === m.text)) return
     microActions.push(m)
   }
   for (const m of wt?.microActions ?? []) pushMicro(m)
@@ -805,7 +914,7 @@ export function describeTask(
       pushMicro(ev)
     }
   }
-  microActions.sort((a, b) => b.at - a.at)
+  const collapsedMicro = collapseMicroActions(microActions, 3)
 
   return {
     id, title, projectId, status, step, label, tone, detail,
@@ -833,7 +942,7 @@ export function describeTask(
     ...(lastActivityAt > 0 ? { lastActivityAt, stalledSec } : {}),
     ...(stalled ? { stalled: true } : {}),
     stageTimings,
-    ...(microActions.length ? { microActions: microActions.slice(0, 3) } : {}),
+    ...(collapsedMicro.length ? { microActions: collapsedMicro } : {}),
     ...(options.reworkGuide ? { reworkGuide: options.reworkGuide } : {}),
     events,
     ...(timeline.length ? { timeline } : {}),
@@ -976,7 +1085,8 @@ function describeBotItem(
 
   const microActions: CanvasMicroAction[] = []
   const pushMicro = (m: CanvasMicroAction) => {
-    if (!m.text || microActions.some(x => x.text === m.text)) return
+    if (!m.text) return
+    if (!isReadOnlyMicroAction(m.text) && microActions.some(x => x.text === m.text)) return
     microActions.push(m)
   }
   for (const m of matchedWorktree?.microActions ?? []) pushMicro(m)
@@ -986,10 +1096,10 @@ function describeBotItem(
     if (lastSaid) pushMicro({ at: num(link.settledAt) || num(link.startedAt) || updatedAt, text: cleanMicroText(lastSaid, 130) })
   }
   for (const ev of trimmedEvents) {
-    if (microActions.length >= 3) break
+    if (microActions.length >= 6) break
     pushMicro(ev)
   }
-  microActions.sort((a, b) => b.at - a.at)
+  const collapsedBotMicro = collapseMicroActions(microActions, 3)
 
   const workspace = latestDispatch?.workspace || matchedWorktree?.worktreeId || undefined
   return {
@@ -1024,7 +1134,7 @@ function describeBotItem(
     heartbeat: matchedWorktree?.lastActivityAt || 0,
     ...(lastActivityAt > 0 ? { lastActivityAt, stalledSec } : {}),
     ...(stalled ? { stalled: true } : {}),
-    ...(microActions.length ? { microActions: microActions.slice(0, 3) } : {}),
+    ...(collapsedBotMicro.length ? { microActions: collapsedBotMicro } : {}),
     events: trimmedEvents.slice(0, 10),
     timeline: trimmedEvents,
     actions: [],
@@ -1468,7 +1578,7 @@ export function canvasState(
     projects: [...projects.values()].sort((a, b) =>
       Number(a.id === GENERAL_LANE_ID) - Number(b.id === GENERAL_LANE_ID) ||
       Number(a.id === ADHOC_LANE_ID) - Number(b.id === ADHOC_LANE_ID) ||
-      b.decisions - a.decisions || b.running - a.running || b.queued - a.queued || b.delivered - a.delivered
+      b.decisions - a.decisions || (b.stalledCount ?? 0) - (a.stalledCount ?? 0) || b.running - a.running || b.queued - a.queued || b.delivered - a.delivered
     )
   }
 }

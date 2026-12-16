@@ -5,8 +5,9 @@ import { Background, Controls, Handle, MiniMap, Position, ReactFlow, useNodesSta
 import '@xyflow/react/dist/style.css'
 import './canvas.css'
 import type {
-  CanvasAction, CanvasCheckItem, CanvasOpenQueueRequest, CanvasProject,
-  CanvasSource, CanvasStageItem, CanvasState, CanvasTask, CanvasTaskLogsResult, VerifyProfile
+  CanvasAction, CanvasCancelTaskResult, CanvasCheckItem, CanvasOpenQueueRequest, CanvasPolicy, CanvasPolicyPatch,
+  CanvasPolicyResponse, CanvasProject, CanvasSource, CanvasStageItem, CanvasState, CanvasTask, CanvasTaskLogsResult,
+  CanvasTaskSignal, CanvasTaskSignalsResult, CanvasTrustMode, VerifyProfile
 } from './protocol'
 import { partitionProject, swimlaneConnections } from './canvas-edges'
 import { arrange, computeSafeViewport, type DeliveredNode, type FlowNode, type GroupNode,
@@ -41,8 +42,84 @@ function compactStageSummary(t: CanvasTask): string {
   return parts.join(' → ')
 }
 
+const TRUST_MODES: { value: CanvasTrustMode; label: string; desc: string }[] = [
+  { value: 'trusted-fast', label: '极速信任', desc: '日常冲刺 · 常规改动与本地预览直接放行' },
+  { value: 'balanced', label: '平衡默认', desc: '推荐默认 · 低风险自动推进，命中风险路径自动严审' },
+  { value: 'strict-unattended', label: '严格通宵', desc: '无人值守 · 夜间严控边界，高风险均停等确认' }
+]
+const TRUST_LABEL: Record<CanvasTrustMode, string> = {
+  'trusted-fast': '极速信任',
+  balanced: '平衡默认',
+  'strict-unattended': '严格通宵'
+}
+const HARD_DENY_ZH: [RegExp, string][] = [
+  [/git.*push.*force|force[-_\s]?push/i, '禁止强推主分支与覆盖公共提交历史'],
+  [/prod.*deploy|deploy.*prod|production/i, '禁止未经人工确认直接发布生产环境'],
+  [/rm[-_\s]+rf|destructive|wipe|format|drop[-_\s]?table/i, '禁止破坏性批量删库、删目录或清盘命令'],
+  [/secret|credential|token|env|key|exfil/i, '禁止外泄或篡改密钥、凭据与敏感环境变量'],
+  [/protected.*(port|service|host)|kill.*(host|system)|nginx|systemd/i, '禁止触碰宿主机受保护端口与核心常驻服务'],
+  [/bypass.*(verif|review|guard|policy|gate)|disable.*(check|test)/i, '禁止绕过离线验货、跨模型审查与硬红线守卫']
+]
+function describeHardDeny(rule: string): string {
+  if (/[\u4e00-\u9fff]/.test(rule)) return rule
+  for (const [pattern, zh] of HARD_DENY_ZH) {
+    if (pattern.test(rule)) return zh
+  }
+  return rule
+}
+function formatPolicyPill(state?: CanvasPolicyResponse, loading?: boolean): { text: string; muted: boolean } {
+  if (loading && !state) return { text: '策略：读取中…', muted: true }
+  if (!state) return { text: '策略：平衡默认', muted: true }
+  if (!state.supported || !state.policy) {
+    return { text: '策略：需切流至编排器 V2 启用', muted: true }
+  }
+  const p = state.policy
+  const modeText = TRUST_LABEL[p.trustMode] || p.trustMode
+  const preview = p.targets.preview
+  const has43 = preview.allowedHosts.some(h => /(?:^|\D)43(?:\D|$)/.test(h))
+  const previewText = preview.allowDeploy
+    ? (has43 ? '43机预览已放行' : '预览发布已放行')
+    : '预览发布已暂停'
+  return { text: `策略：${modeText} · ${previewText}`, muted: false }
+}
+const SIGNAL_KIND_ZH: Record<string, string> = {
+  steer: '立刻打断纠偏',
+  follow_up: '温和插话',
+  interrupt_verify: '停验重改',
+  stop_verify: '停验重改',
+  cancel: '强制停止',
+  reprioritize: '队列置顶',
+  pause: '暂停任务',
+  resume: '恢复任务'
+}
+const SIGNAL_STATUS_ZH: Record<string, string> = {
+  pending: '待投递',
+  queued: '已排队',
+  delivered: '已投递',
+  applied: '已执行',
+  completed: '已完成',
+  failed: '失败',
+  cancelled: '已取消'
+}
+function signalPayloadText(sig: CanvasTaskSignal): string {
+  const p = sig.payload && typeof sig.payload === 'object' ? sig.payload as Record<string, unknown> : null
+  if (p) {
+    if (typeof p.message === 'string' && p.message.trim()) return p.message.trim()
+    if (typeof p.reason === 'string' && p.reason.trim()) return p.reason.trim()
+    if (typeof p.text === 'string' && p.text.trim()) return p.text.trim()
+    if (p.pinToTop === true) return '原子置顶至队列第 1 位'
+    if (typeof p.priority === 'number') return `调整优先级为 ${p.priority}`
+  }
+  if (typeof sig.payload === 'string' && sig.payload.trim()) return sig.payload.trim()
+  return '已记录控制信号'
+}
+const TERMINAL_STATUSES = new Set(['done', 'cancelled', 'failed'])
+const canForceCancelTask = (t: CanvasTask) => (!t.source || t.source === 'kernel') && !TERMINAL_STATUSES.has(t.status)
+const canPinTask = (t: CanvasTask) => (!t.source || t.source === 'kernel') && ['queued', 'rework_queued', 'paused'].includes(t.status)
+const isVerifyOrReview = (t: CanvasTask) => (!t.source || t.source === 'kernel') && (t.status === 'verifying' || t.status === 'reviewing')
+
 function canSteerTask(t: CanvasTask): boolean {
-  if (t.source === 'kernel' && t.status === 'verifying') return true
+  if ((!t.source || t.source === 'kernel') && ['claimed', 'running', 'verifying', 'reviewing', 'merging'].includes(t.status)) return true
   if (t.dispatchId) return true
   if (t.terminalHandle) return true
   if (t.sessionAddress && t.sessionAddress.startsWith('orca_session_id:')) return true
@@ -81,7 +158,11 @@ const icons = {
   plus: 'M12 5v14 M5 12h14',
   terminal: 'M4 17l6-5-6-5 M12 19h8',
   back: 'M19 12H5 M12 19l-7-7 7-7',
-  bolt: 'M13 2L3 14h9l-1 8 10-12h-9l1-8z'
+  bolt: 'M13 2L3 14h9l-1 8 10-12h-9l1-8z',
+  shield: 'M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z',
+  stop: 'M6 6h12v12H6z',
+  pin: 'M12 19V5 M6 11l6-6 6 6',
+  lock: 'M7 11V8a5 5 0 0 1 10 0v3 M5 11h14v10H5z'
 }
 function Icon({ name, size = 14 }: { name: keyof typeof icons; size?: number }) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -363,23 +444,62 @@ const aria = {
 
 type Operation = CanvasAction | 'chat' | 'queue' | 'workspace'
 
-function Drawer({ task: t, project, close, act, disabled, offline }: {
+function Drawer({
+  task: t,
+  project,
+  close,
+  act,
+  onForceCancel,
+  onPinToTop,
+  canceling,
+  cancelReceipt,
+  pinning,
+  disabled,
+  offline
+}: {
   task: CanvasTask
   project: CanvasProject
   close: () => void
   act: (action: Operation, opts?: { decisionReq?: CanvasOpenQueueRequest; reason?: string; targetTask?: CanvasTask }) => void
+  onForceCancel: (task: CanvasTask, reason?: string) => Promise<void>
+  onPinToTop: (task: CanvasTask) => Promise<void>
+  canceling: boolean
+  cancelReceipt?: string
+  pinning: boolean
   disabled: boolean
   offline: boolean
 }) {
   const [confirmCancel, setConfirmCancel] = useState(false)
+  const [signalsState, setSignalsState] = useState<{ loading: boolean; data?: CanvasTaskSignalsResult }>({ loading: false })
+
   useEffect(() => { setConfirmCancel(false) }, [t.id])
+
+  const loadSignals = useCallback(async (taskId: string, isKernel: boolean) => {
+    if (!isKernel) {
+      setSignalsState({ loading: false, data: undefined })
+      return
+    }
+    setSignalsState(prev => ({ loading: true, data: prev.data }))
+    try {
+      const data = await rpc.request('canvas.taskSignals', { taskId })
+      setSignalsState({ loading: false, data })
+    } catch {
+      setSignalsState({ loading: false, data: { supported: false, signals: [], message: '暂无法读取信号记录' } })
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadSignals(t.id, !t.source || t.source === 'kernel')
+  }, [t.id, t.source, t.status, loadSignals])
 
   const member = project.members.find(m => m.id === t.projectId) ?? project.members[0]
   const isDecision = t.tone === 'decision'
   const isBot = Boolean(t.source && t.source !== 'kernel')
+  const isKernel = !t.source || t.source === 'kernel'
   const showDecideBtn = isDecision || (!isBot && project.decisions > 0)
   const canOpenWorkspace = Boolean(t.dispatchId || t.branch || t.workspace)
-  const canCancel = t.actions.includes('cancel')
+  const canStop = canForceCancelTask(t)
+  const canPin = canPinTask(t)
   const nonCancelActions = t.actions.filter(a => a !== 'cancel')
   const timeline = t.timeline?.length ? t.timeline : t.events
   const hasSpecSection = Boolean(
@@ -421,6 +541,13 @@ function Drawer({ task: t, project, close, act, disabled, offline }: {
       </div>
     </div>
 
+    {cancelReceipt && (
+      <div className="receiptBanner" role="status">
+        <Icon name="check" size={14}/>
+        <span>{cancelReceipt}</span>
+      </div>
+    )}
+
     {t.reworkGuide && (
       <div className="reworkBanner">
         <strong>已挂下轮返工指引：</strong>
@@ -444,26 +571,31 @@ function Drawer({ task: t, project, close, act, disabled, offline }: {
           {t.source === 'ut' ? '打开 UT 对话 ↗' : '打开项目对话 ↗'}
         </button>
       )}
+      {canPin && (
+        <button disabled={disabled || offline || pinning} onClick={() => void onPinToTop(t)}>
+          <Icon name="pin" size={13}/>{pinning ? '置顶中…' : '置顶'}
+        </button>
+      )}
       {nonCancelActions.map(a => (
         <button key={a} disabled={disabled || offline} onClick={() => act(a, { targetTask: t })}>{actionLabel[a]}</button>
       ))}
-      {canCancel && !confirmCancel && (
-        <button className="dangerBtn" disabled={disabled || offline} onClick={() => setConfirmCancel(true)}>
-          取消任务
+      {canStop && !confirmCancel && (
+        <button className="dangerBtn" disabled={disabled || offline || canceling} onClick={() => setConfirmCancel(true)}>
+          <Icon name="stop" size={12}/>{canceling ? '正在清理进程组（≤6.5s）…' : '停止任务'}
         </button>
       )}
     </div>
 
     {confirmCancel && (
-      <div className="confirmCancelBox" role="alertdialog" aria-label="确认取消任务">
-        <span>确认取消该任务？取消后将立即停止调度。</span>
+      <div className="confirmCancelBox" role="alertdialog" aria-label="确认停止任务">
+        <span>确认强停该任务？系统将在 6.5 秒内清理进程组、释放租锁并保留工作区现场。</span>
         <div className="confirmCancelActs">
           <button
             className="dangerSolid"
-            disabled={disabled || offline}
-            onClick={() => { setConfirmCancel(false); act('cancel', { reason: '用户在任务画布手动取消', targetTask: t }) }}
-          >确认取消</button>
-          <button disabled={disabled} onClick={() => setConfirmCancel(false)}>再想想</button>
+            disabled={disabled || offline || canceling}
+            onClick={() => { setConfirmCancel(false); void onForceCancel(t, '用户在详情抽屉手动强停') }}
+          >确认停止</button>
+          <button disabled={disabled || canceling} onClick={() => setConfirmCancel(false)}>再想想</button>
         </div>
       </div>
     )}
@@ -609,6 +741,42 @@ function Drawer({ task: t, project, close, act, disabled, offline }: {
         {t.review.summary
           ? <p className="reviewText">{t.review.summary}</p>
           : <p className="drawerSub">审查员未附带文字意见</p>}
+      </section>
+    )}
+
+    {isKernel && (
+      <section className="drawerCardBox">
+        <div className="reviewHead">
+          <h4>控制与 Steer 记录{signalsState.data?.signals.length ? `（${signalsState.data.signals.length}）` : ''}</h4>
+          <button
+            type="button"
+            className="btnXs"
+            disabled={signalsState.loading}
+            onClick={() => void loadSignals(t.id, true)}
+          >{signalsState.loading ? '刷新中…' : '刷新'}</button>
+        </div>
+        {signalsState.loading && !signalsState.data ? (
+          <p className="drawerSub">正在读取控制与纠偏记录…</p>
+        ) : signalsState.data && !signalsState.data.supported ? (
+          <p className="drawerSub">{signalsState.data.message || '需切流至编排器 V2 启用'}</p>
+        ) : signalsState.data?.signals.length ? (
+          <ul className="signalList">
+            {signalsState.data.signals.map(sig => (
+              <li key={sig.id} className="signalItem">
+                <div className="signalHead">
+                  <div className="signalTags">
+                    <span className="signalKind">{SIGNAL_KIND_ZH[sig.kind] || sig.kind}</span>
+                    <span className={'signalStatus st-' + sig.status}>{SIGNAL_STATUS_ZH[sig.status] || sig.status}</span>
+                  </div>
+                  <time title={new Date(sig.createdAt).toLocaleString('zh-CN')}>{clock(sig.createdAt)}</time>
+                </div>
+                <p className="signalBody">{signalPayloadText(sig)}</p>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="drawerSub">暂无 Steer 或手动控制记录</p>
+        )}
       </section>
     )}
 
@@ -845,6 +1013,242 @@ function DispatchModal({
   </div>
 }
 
+function PolicyModal({
+  policyState,
+  loading,
+  onClose,
+  onSaved
+}: {
+  policyState?: CanvasPolicyResponse
+  loading: boolean
+  onClose: () => void
+  onSaved: (policy: CanvasPolicy, message: string) => void
+}) {
+  const initial = policyState?.policy
+  const [trustMode, setTrustMode] = useState<CanvasTrustMode>(initial?.trustMode ?? 'balanced')
+  const [defaultConc, setDefaultConc] = useState<number>(initial?.defaultProjectConcurrency ?? 2)
+  const [allowPreview, setAllowPreview] = useState<boolean>(initial?.targets.preview.allowDeploy ?? true)
+  const [riskPaths, setRiskPaths] = useState<string[]>(initial?.riskPaths ?? [])
+  const [newPath, setNewPath] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!initial) return
+    setTrustMode(initial.trustMode)
+    setDefaultConc(initial.defaultProjectConcurrency)
+    setAllowPreview(initial.targets.preview.allowDeploy)
+    setRiskPaths(initial.riskPaths)
+  }, [initial])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose, saving])
+
+  const addRiskPath = () => {
+    const trimmed = newPath.trim()
+    if (!trimmed) return
+    if (!riskPaths.includes(trimmed)) setRiskPaths(prev => [...prev, trimmed])
+    setNewPath('')
+  }
+
+  const removeRiskPath = (path: string) => {
+    setRiskPaths(prev => prev.filter(item => item !== path))
+  }
+
+  const save = async () => {
+    if (!initial || saving) return
+    setSaving(true)
+    setError('')
+    try {
+      const patch: CanvasPolicyPatch = {
+        trustMode,
+        defaultProjectConcurrency: defaultConc,
+        targets: {
+          preview: {
+            ...initial.targets.preview,
+            allowDeploy: allowPreview
+          }
+        },
+        riskPaths,
+        reason: '指挥舱权限策略更新'
+      }
+      const res = await rpc.request('canvas.updatePolicy', patch)
+      if (!res.supported || !res.policy) {
+        setError(res.message || '需切流至编排器 V2 启用')
+        return
+      }
+      onSaved(res.policy, res.message)
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存策略失败，请重试')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const concChoices = defaultConc > 3 ? [1, 2, 3, defaultConc] : [1, 2, 3]
+  const hardDenies = initial?.hardDeny ?? []
+  const previewTargets = initial?.targets.preview
+
+  return (
+    <div className="modalBackdrop" onClick={() => { if (!saving) onClose() }}>
+      <div className="modalCard policyModalCard" role="dialog" aria-modal="true" aria-label="权限策略配置" onClick={e => e.stopPropagation()}>
+        <div className="modalHead">
+          <div className="policyModalTitle">
+            <Icon name="shield" size={16}/>
+            <h3>权限策略</h3>
+            <span className="ctTag">大白话边界 · 即时生效</span>
+          </div>
+          <button type="button" disabled={saving} onClick={onClose} aria-label="关闭权限策略"><Icon name="close"/></button>
+        </div>
+
+        <div className="modalBody">
+          {loading && !policyState ? (
+            <p className="drawerSub">正在读取编排器权限策略…</p>
+          ) : !policyState?.supported || !initial ? (
+            <div className="policyDegradedBox" role="status">
+              <strong>当前连接的是旧版 V1 内核</strong>
+              <p>{policyState?.message || '权限策略配置需切流至编排器 V2 启用。当前任务观测与队列功能不受影响。'}</p>
+            </div>
+          ) : (
+            <>
+              <div className="policySection">
+                <span className="fieldLabel">一、信任档位（决定日常放行力度）</span>
+                <div className="trustGrid" role="radiogroup" aria-label="信任档位">
+                  {TRUST_MODES.map(item => (
+                    <button
+                      key={item.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={trustMode === item.value}
+                      className={'trustCard' + (trustMode === item.value ? ' isActive' : '')}
+                      disabled={saving}
+                      onClick={() => setTrustMode(item.value)}
+                    >
+                      <div className="trustCardHead">
+                        <strong>{item.label}</strong>
+                        {item.value === 'balanced' && <span className="pill pillLive">推荐</span>}
+                      </div>
+                      <span>{item.desc}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="policyRowSplit">
+                <div className="policySection">
+                  <span className="fieldLabel">二、默认项目并发数</span>
+                  <div className="pillSwitch" role="group" aria-label="默认项目并发数">
+                    {concChoices.map(n => (
+                      <button
+                        key={n}
+                        type="button"
+                        aria-pressed={defaultConc === n}
+                        disabled={saving}
+                        onClick={() => setDefaultConc(n)}
+                      >{n} 路并行</button>
+                    ))}
+                  </div>
+                </div>
+                <div className="policySection">
+                  <span className="fieldLabel">预览发布放行</span>
+                  <label className="modeToggle policyToggle">
+                    <input
+                      type="checkbox"
+                      checked={allowPreview}
+                      disabled={saving}
+                      onChange={e => setAllowPreview(e.target.checked)}
+                    />
+                    <span>
+                      {previewTargets?.allowedHosts.some(h => /(?:^|\D)43(?:\D|$)/.test(h))
+                        ? '允许自动发布至 43 机预览环境'
+                        : '允许自动发布至预览环境'}
+                    </span>
+                  </label>
+                  <span className="policyMiniHint">
+                    生产环境始终要求人工审批，不可跳过
+                    {previewTargets?.protectedPorts.length ? ` · 受保护端口 ${previewTargets.protectedPorts.join('/')}` : ''}
+                  </span>
+                </div>
+              </div>
+
+              <div className="policySection">
+                <div className="policySectionHead">
+                  <span className="fieldLabel">三、执行器硬红线（{hardDenies.length || 6} 条代码锁死，不可关闭）</span>
+                  <span className="lockTag"><Icon name="lock" size={11}/>只读锁定</span>
+                </div>
+                <ul className="hardDenyList">
+                  {hardDenies.map((rule, idx) => (
+                    <li key={idx} className="hardDenyItem" title={rule}>
+                      <Icon name="lock" size={12}/>
+                      <span>{describeHardDeny(rule)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="policySection">
+                <span className="fieldLabel">四、风险升档路径（不拦编辑，命中自动严格审查）</span>
+                <div className="riskPathList">
+                  {riskPaths.length === 0 ? (
+                    <span className="policyMiniHint">暂未配置额外风险路径</span>
+                  ) : riskPaths.map(path => (
+                    <span key={path} className="riskChip">
+                      <code>{path}</code>
+                      <button
+                        type="button"
+                        className="riskRemoveBtn"
+                        disabled={saving}
+                        aria-label={`移除 ${path}`}
+                        onClick={() => removeRiskPath(path)}
+                      >×</button>
+                    </span>
+                  ))}
+                </div>
+                <div className="riskAddRow">
+                  <input
+                    type="text"
+                    className="steerInput"
+                    value={newPath}
+                    disabled={saving}
+                    onChange={e => setNewPath(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); addRiskPath() } }}
+                    placeholder="添加路径规则（例：src/auth/**、migrations/**、docker-compose*.yml）"
+                  />
+                  <button type="button" className="btnGhost" disabled={saving || !newPath.trim()} onClick={addRiskPath}>
+                    + 添加路径
+                  </button>
+                </div>
+              </div>
+
+              {error && <p className="modalError" role="alert">{error}</p>}
+            </>
+          )}
+        </div>
+
+        <div className="modalFoot">
+          <span className="modalHint">
+            {policyState?.supported ? '修改立即同步至编排器 V2 内核策略表' : '切流至编排器 V2 后即可启用策略热配'}
+          </span>
+          <div className="modalBtns">
+            <button type="button" disabled={saving} onClick={onClose}>{policyState?.supported ? '取消' : '我知道了'}</button>
+            {policyState?.supported && initial && (
+              <button type="button" className="modalPrimary" disabled={saving} onClick={() => void save()}>
+                {saving ? '保存中…' : '保存并生效'}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function StageStripCompact({ timings }: { timings: CanvasStageItem[] }) {
   return (
     <div className="pipeStageStrip">
@@ -863,11 +1267,18 @@ function SingleProjectCockpit({
   online,
   busy,
   concurrencyBusy,
+  cancelingMap,
+  cancelReceipts,
+  latestReceipt,
+  onDismissReceipt,
+  pinBusyMap,
   onBack,
   onSelectTask,
   onSetConcurrency,
   onOpenDispatch,
   onAct,
+  onForceCancel,
+  onPinToTop,
   onQuickAdd,
   onSteer,
   onFetchLogs,
@@ -877,13 +1288,20 @@ function SingleProjectCockpit({
   online: boolean
   busy: boolean
   concurrencyBusy: Record<string, boolean>
+  cancelingMap: Record<string, boolean>
+  cancelReceipts: Record<string, string>
+  latestReceipt: { taskTitle: string; message: string } | null
+  onDismissReceipt: () => void
+  pinBusyMap: Record<string, boolean>
   onBack: () => void
   onSelectTask: (id: string) => void
   onSetConcurrency: (projectId: string, maxConcurrency: number) => void
   onOpenDispatch: () => void
   onAct: (action: Operation, opts?: { decisionReq?: CanvasOpenQueueRequest; reason?: string; targetTask?: CanvasTask }) => void
+  onForceCancel: (task: CanvasTask, reason?: string) => Promise<void>
+  onPinToTop: (task: CanvasTask) => Promise<void>
   onQuickAdd: (projectId: string, title: string, verifyProfile: VerifyProfile) => Promise<void>
-  onSteer: (taskId: string, text: string, opts: { interrupt?: boolean; mode?: 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' }) => Promise<void>
+  onSteer: (taskId: string, text: string, opts: { interrupt?: boolean; interruptVerify?: boolean; mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' }) => Promise<void>
   onFetchLogs: (task: CanvasTask) => Promise<CanvasTaskLogsResult>
   notify: (msg: string) => void
 }) {
@@ -894,6 +1312,7 @@ function SingleProjectCockpit({
 
   const [steerInputs, setSteerInputs] = useState<Record<string, string>>({})
   const [interruptMap, setInterruptMap] = useState<Record<string, boolean>>({})
+  const [interruptVerifyMap, setInterruptVerifyMap] = useState<Record<string, boolean>>({})
   const [steerBusy, setSteerBusy] = useState<Record<string, boolean>>({})
   const [logsState, setLogsState] = useState<Record<string, { open: boolean; loading: boolean; data?: CanvasTaskLogsResult }>>({})
   const [cancelConfirmId, setCancelConfirmId] = useState<string>('')
@@ -904,10 +1323,10 @@ function SingleProjectCockpit({
   }, [project.id])
 
   const buckets = useMemo(() => partitionProject(project, true), [project])
-  const runningTasks = useMemo(() => project.tasks.filter(t => t.tone === 'running'), [project.tasks])
-  const queueTasks = useMemo(() => project.tasks.filter(t =>
-    t.tone === 'decision' || t.tone === 'queued' || t.tone === 'paused'
-  ), [project.tasks])
+  const attentionDecisions = useMemo(() => project.tasks.filter(t => t.tone === 'decision'), [project.tasks])
+  const attentionStalled = useMemo(() => project.tasks.filter(t => t.tone === 'running' && t.stalled), [project.tasks])
+  const healthyRunningTasks = useMemo(() => project.tasks.filter(t => t.tone === 'running' && !t.stalled), [project.tasks])
+  const queueTasks = useMemo(() => project.tasks.filter(t => t.tone === 'queued' || t.tone === 'paused'), [project.tasks])
   const doneTasks = useMemo(() => [...project.tasks.filter(t => t.tone === 'done' || t.tone === 'failed')].reverse(), [project.tasks])
 
   const kernelId = project.kernelProjectId
@@ -945,18 +1364,29 @@ function SingleProjectCockpit({
     }
   }
 
-  const submitSteer = async (t: CanvasTask, mode: 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' = 'steer') => {
+  const submitSteer = async (
+    t: CanvasTask,
+    mode: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' = 'follow_up',
+    interruptVerify = false
+  ) => {
     if (steerBusy[t.id]) return
     const text = (steerInputs[t.id] || '').trim()
-    if ((mode === 'steer' || mode === 'rework_guide') && !text) {
+    if (!interruptVerify && mode !== 'clear_rework_guide' && mode !== 'stop_verify' && !text) {
       notify('请先输入纠偏或指引内容')
       return
     }
     setSteerBusy(prev => ({ ...prev, [t.id]: true }))
     try {
-      await onSteer(t.id, text, { interrupt: Boolean(interruptMap[t.id]), mode })
-      if (mode === 'steer' || mode === 'rework_guide') {
+      await onSteer(t.id, text, {
+        interrupt: mode === 'steer' || Boolean(interruptMap[t.id]),
+        interruptVerify,
+        mode
+      })
+      if (mode !== 'clear_rework_guide') {
         setSteerInputs(prev => ({ ...prev, [t.id]: '' }))
+      }
+      if (interruptVerify) {
+        setInterruptVerifyMap(prev => ({ ...prev, [t.id]: false }))
       }
     } finally {
       setSteerBusy(prev => {
@@ -967,6 +1397,228 @@ function SingleProjectCockpit({
     }
   }
 
+  const renderRunningCard = (t: CanvasTask) => {
+    const logSt = logsState[t.id]
+    const inVerifyStage = isVerifyOrReview(t)
+    const reachable = canSteerTask(t)
+    const isSteerBusy = Boolean(steerBusy[t.id])
+    const interrupt = Boolean(interruptMap[t.id])
+    const stopVerifyChecked = Boolean(interruptVerifyMap[t.id])
+    const canStop = canForceCancelTask(t)
+    const isCanceling = Boolean(cancelingMap[t.id])
+    const receipt = cancelReceipts[t.id]
+
+    return (
+      <article key={t.id} className={'activeTaskCard ' + (t.stalled ? 'isStalled' : 'isHealthy')}>
+        <div className="tcHead">
+          <div className="tcTags">
+            <SourceChip source={t.source}/>
+            {t.source === 'kernel' && (
+              <span className={'profileTag ' + (t.verifyProfile === 'fast' ? 'fast' : 'std')}>
+                {t.verifyProfile === 'fast' ? '轻量快速' : '标准重甲'}
+              </span>
+            )}
+            <Badge label={t.label} tone={t.tone}/>
+            {(t.provider || t.model) && (
+              <code className="modelChip">{[t.provider, t.model].filter(Boolean).join(' · ')}</code>
+            )}
+            <HeartbeatPill task={t}/>
+          </div>
+          <div className="tcBtns">
+            {canStop && cancelConfirmId !== t.id && (
+              <button
+                type="button"
+                className="btnDangerSm"
+                disabled={busy || !online || isCanceling}
+                onClick={() => setCancelConfirmId(t.id)}
+              >
+                <Icon name="stop" size={11}/>
+                {isCanceling ? '正在清理进程组（≤6.5s）…' : '停止任务'}
+              </button>
+            )}
+            {canStop && cancelConfirmId === t.id && (
+              <span className="inlineConfirm">
+                <button
+                  type="button"
+                  className="dangerSolidSm"
+                  disabled={busy || !online || isCanceling}
+                  onClick={() => { setCancelConfirmId(''); void onForceCancel(t, '用户在指挥舱强停运行中任务') }}
+                >确认强停</button>
+                <button type="button" className="btnSm" onClick={() => setCancelConfirmId('')}>再想想</button>
+              </span>
+            )}
+            <button type="button" className="btnSm" onClick={() => void toggleLogs(t)}>
+              {logSt?.open ? '收起实时尾日志' : '展开最近 30 行日志'}
+            </button>
+            {(t.workspace || t.branch || t.dispatchId) && (
+              <button type="button" className="btnSm" disabled={busy} onClick={() => onAct('workspace', { targetTask: t })}>
+                跳工作区 ↗
+              </button>
+            )}
+            <button type="button" className="btnSm" onClick={() => onSelectTask(t.id)}>详情</button>
+          </div>
+        </div>
+
+        <h3 className="tcTitle" onClick={() => onSelectTask(t.id)}>{taskTitle(t)}</h3>
+        {receipt && (
+          <div className="receiptBanner" role="status">
+            <Icon name="check" size={13}/>
+            <span>{receipt}</span>
+          </div>
+        )}
+        {t.subWorkerTitle && (
+          <div className="subWorkerLine">
+            <span className="pill pillPurple">活跃子工作区</span>
+            <span>{t.subWorkerTitle}</span>
+          </div>
+        )}
+
+        {/* Stage timings (Kernel: real 5-step breakdown; Non-kernel: factual runtime only) */}
+        {t.stageTimings ? (
+          <div className="stageChips">
+            {t.stageTimings.map((st, idx) => (
+              <span key={st.key} className={'stChip st-' + st.state}>
+                {idx + 1}. {st.label} {st.durationText || '—'}
+              </span>
+            ))}
+          </div>
+        ) : (
+          <div className="stageChips">
+            <span className="stChip st-active">已运行 {t.elapsed}</span>
+            {t.branch && <span className="stChip">分支 {t.branch}</span>}
+            {t.environment && <span className="stChip">{t.environment}</span>}
+          </div>
+        )}
+
+        {/* Collapsed Micro-Actions (consecutive read-only tool actions merged + latest 1 thought sentence) */}
+        {t.microActions && t.microActions.length > 0 && (
+          <div className="microBox">
+            {t.microActions.map((m, i) => (
+              <div key={i} className="microItem">
+                <time className="microTs">{m.at ? clock(m.at) : '--:--:--'}</time>
+                <span>{m.text}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* On-demand 30-line tail logs */}
+        {logSt?.open && (
+          <div className="tailLogBox">
+            <div className="tailLogHead">
+              <span>
+                {logSt.loading ? '正在按需读取最近 30 行尾日志…'
+                  : logSt.data?.source === 'worker' ? '实时 Worker 尾日志（最近 30 行）'
+                  : logSt.data?.source === 'terminal' ? '实时终端尾日志（最近 30 行）'
+                  : logSt.data?.message || '日志摘要'}
+              </span>
+              <button type="button" className="btnXs" disabled={logSt.loading} onClick={() => void toggleLogs(t, true)}>
+                刷新日志
+              </button>
+            </div>
+            {!logSt.loading && (
+              logSt.data?.lines.length
+                ? <pre className="tailLogPre">{logSt.data.lines.join('\n')}</pre>
+                : <p className="tailLogEmpty">{logSt.data?.message || '暂未采集到输出'}</p>
+            )}
+          </div>
+        )}
+
+        {/* Stage-Adaptive Steer Bar */}
+        {inVerifyStage ? (
+          <div className="verifySteerBox">
+            <div className="verifySteerHead">
+              <strong>当前处于{t.status === 'reviewing' ? '跨模型审查' : '自动验货'}阶段：</strong>
+              <span>默认挂入下轮返工；勾选「⚡ 立刻停验重改」可立即中止本轮验货并置顶返工。</span>
+            </div>
+            {t.reworkGuide && (
+              <div className="reworkBanner">
+                <span><strong>已挂指引：</strong>{t.reworkGuide.text}</span>
+                <button
+                  type="button"
+                  className="btnXs"
+                  disabled={isSteerBusy}
+                  onClick={() => void submitSteer(t, 'clear_rework_guide')}
+                >清除</button>
+              </div>
+            )}
+            <div className="steerRow">
+              <input
+                type="text"
+                className="steerInput"
+                value={steerInputs[t.id] || ''}
+                disabled={isSteerBusy}
+                onChange={e => setSteerInputs(prev => ({ ...prev, [t.id]: e.target.value }))}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    void submitSteer(t, stopVerifyChecked ? 'steer' : 'rework_guide', stopVerifyChecked)
+                  }
+                }}
+                placeholder={stopVerifyChecked
+                  ? '填写停验返工指令（可留空直接停验并置顶进返工队列）…'
+                  : '输入下轮返工指引（例：若单测失败，优先修空态校验不要改接口签名）…'}
+              />
+              <label className="modeToggle">
+                <input
+                  type="checkbox"
+                  checked={stopVerifyChecked}
+                  disabled={isSteerBusy || !online}
+                  onChange={e => setInterruptVerifyMap(prev => ({ ...prev, [t.id]: e.target.checked }))}
+                />
+                <span>⚡ 立刻停验重改</span>
+              </label>
+              <button
+                type="button"
+                className={stopVerifyChecked ? 'dangerSolidSm btnVerifyStop' : 'btnPrimary'}
+                disabled={isSteerBusy || (!stopVerifyChecked && !(steerInputs[t.id] || '').trim()) || (stopVerifyChecked && !online)}
+                onClick={() => void submitSteer(t, stopVerifyChecked ? 'steer' : 'rework_guide', stopVerifyChecked)}
+              >
+                {isSteerBusy
+                  ? (stopVerifyChecked ? '正在停验…' : '保存中…')
+                  : stopVerifyChecked ? '⚡ 立刻停验并返工' : '挂为下轮返工指引'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="steerRow">
+            <input
+              type="text"
+              className="steerInput"
+              value={steerInputs[t.id] || ''}
+              disabled={!reachable || isSteerBusy}
+              onChange={e => setSteerInputs(prev => ({ ...prev, [t.id]: e.target.value }))}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && reachable) {
+                  void submitSteer(t, interrupt ? 'steer' : 'follow_up', false)
+                }
+              }}
+              placeholder={reachable
+                ? '给当前执行端发一条纠偏指令（默认温和插话，不打断当前步骤）…'
+                : '当前任务无活跃派发/终端句柄，暂不可直接 Steer'}
+            />
+            <label className={'modeToggle' + (!reachable ? ' disabled' : '')}>
+              <input
+                type="checkbox"
+                checked={interrupt}
+                disabled={!reachable || isSteerBusy}
+                onChange={e => setInterruptMap(prev => ({ ...prev, [t.id]: e.target.checked }))}
+              />
+              <span>⚡ 立刻打断改向</span>
+            </label>
+            <button
+              type="button"
+              className="btnPrimary"
+              disabled={!reachable || isSteerBusy || !(steerInputs[t.id] || '').trim()}
+              onClick={() => void submitSteer(t, interrupt ? 'steer' : 'follow_up', false)}
+            >{isSteerBusy ? '发送中…' : interrupt ? '打断并 Steer' : '温和插话 Steer'}</button>
+          </div>
+        )}
+      </article>
+    )
+  }
+
+  const attentionCount = attentionDecisions.length + attentionStalled.length
+
   return (
     <div className="singleCockpit">
       {/* Cockpit Topbar */}
@@ -976,8 +1628,8 @@ function SingleProjectCockpit({
           <h2>{project.name}</h2>
           <span className="ctTag">单项目指挥舱</span>
           {project.running > 0 && <span className="pill pillLive">{project.running} 个运行中</span>}
-          {(project.stalledCount ?? 0) > 0 && <span className="pill pillWarn">⚠ {project.stalledCount} 个疑似卡住</span>}
-          {project.decisions > 0 && <span className="pill pillWarn">{project.decisions} 条待拍板</span>}
+          {(project.stalledCount ?? 0) > 0 && <span className="pill pillWarn">⚠ {project.stalledCount} 个异常卡顿</span>}
+          {project.decisions > 0 && <span className="pill pillWarn">{project.decisions} 条等你拍板</span>}
           {project.queued > 0 && <span className="pill">排队 {project.queued}</span>}
           {kernelId && (
             <div className="ctConc" title="热调项目最大并发执行数（即时生效）">
@@ -1019,6 +1671,18 @@ function SingleProjectCockpit({
           </button>
         </div>
       </div>
+
+      {/* Deterministic green cancel receipt banner */}
+      {latestReceipt && (
+        <div className="receiptBanner receiptBannerTop" role="status">
+          <div className="receiptContent">
+            <Icon name="check" size={14}/>
+            <strong>{latestReceipt.taskTitle}</strong>
+            <span>{latestReceipt.message}</span>
+          </div>
+          <button type="button" className="btnXs" onClick={onDismissReceipt}>知道了</button>
+        </div>
+      )}
 
       {/* Inline Quick-Add Adhoc Task Bar */}
       {quickOpen && kernelId && (
@@ -1119,217 +1783,30 @@ function SingleProjectCockpit({
         </section>
       )}
 
-      {/* Lower Full-Source Queue Stream (3 Sections) */}
+      {/* Lower Mission Control Stream (Strict Visual Layering) */}
       <section className="cockpitStream">
-        {/* Section 1: Running Tasks */}
-        <div className="secBar">
-          <span>一、正在执行（含临时插队任务 · {runningTasks.length}）· 实时心跳 / 分段耗时 / Steer 纠偏</span>
-          <span>每 4.5 秒静默同步，不耗 AI 额度</span>
-        </div>
-
-        {runningTasks.length === 0 ? (
-          <div className="streamEmpty">当前没有正在执行的任务</div>
-        ) : (
-          runningTasks.map(t => {
-            const logSt = logsState[t.id]
-            const isVerifying = t.source === 'kernel' && t.status === 'verifying'
-            const reachable = canSteerTask(t)
-            const isSteerBusy = Boolean(steerBusy[t.id])
-            const interrupt = Boolean(interruptMap[t.id])
-            return (
-              <article key={t.id} className={'activeTaskCard ' + (t.stalled ? 'isStalled' : 'isRunning')}>
-                <div className="tcHead">
-                  <div className="tcTags">
-                    <SourceChip source={t.source}/>
-                    {t.source === 'kernel' && (
-                      <span className={'profileTag ' + (t.verifyProfile === 'fast' ? 'fast' : 'std')}>
-                        {t.verifyProfile === 'fast' ? '轻量快速' : '标准重甲'}
-                      </span>
-                    )}
-                    <Badge label={t.label} tone={t.tone}/>
-                    {(t.provider || t.model) && (
-                      <code className="modelChip">{[t.provider, t.model].filter(Boolean).join(' · ')}</code>
-                    )}
-                    <HeartbeatPill task={t}/>
-                  </div>
-                  <div className="tcBtns">
-                    <button type="button" className="btnSm" onClick={() => void toggleLogs(t)}>
-                      {logSt?.open ? '收起实时尾日志' : '展开最近 30 行日志'}
-                    </button>
-                    {(t.workspace || t.branch || t.dispatchId) && (
-                      <button type="button" className="btnSm" disabled={busy} onClick={() => onAct('workspace', { targetTask: t })}>
-                        跳工作区 ↗
-                      </button>
-                    )}
-                    <button type="button" className="btnSm" onClick={() => onSelectTask(t.id)}>详情</button>
-                  </div>
-                </div>
-
-                <h3 className="tcTitle" onClick={() => onSelectTask(t.id)}>{taskTitle(t)}</h3>
-                {t.subWorkerTitle && (
-                  <div className="subWorkerLine">
-                    <span className="pill pillPurple">活跃子工作区</span>
-                    <span>{t.subWorkerTitle}</span>
-                  </div>
-                )}
-
-                {/* Stage timings (Kernel: real 5-step breakdown; Non-kernel: factual runtime only) */}
-                {t.stageTimings ? (
-                  <div className="stageChips">
-                    {t.stageTimings.map((st, idx) => (
-                      <span key={st.key} className={'stChip st-' + st.state}>
-                        {idx + 1}. {st.label} {st.durationText || '—'}
-                      </span>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="stageChips">
-                    <span className="stChip st-active">已运行 {t.elapsed}</span>
-                    {t.branch && <span className="stChip">分支 {t.branch}</span>}
-                    {t.environment && <span className="stChip">{t.environment}</span>}
-                  </div>
-                )}
-
-                {/* Recent 1~3 Micro-Actions */}
-                {t.microActions && t.microActions.length > 0 && (
-                  <div className="microBox">
-                    {t.microActions.map((m, i) => (
-                      <div key={i} className="microItem">
-                        <time className="microTs">{m.at ? clock(m.at) : '--:--:--'}</time>
-                        <span>{m.text}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* On-demand 30-line tail logs */}
-                {logSt?.open && (
-                  <div className="tailLogBox">
-                    <div className="tailLogHead">
-                      <span>
-                        {logSt.loading ? '正在按需读取最近 30 行尾日志…'
-                          : logSt.data?.source === 'worker' ? '实时 Worker 尾日志（最近 30 行）'
-                          : logSt.data?.source === 'terminal' ? '实时终端尾日志（最近 30 行）'
-                          : logSt.data?.message || '日志摘要'}
-                      </span>
-                      <button type="button" className="btnXs" disabled={logSt.loading} onClick={() => void toggleLogs(t, true)}>
-                        刷新日志
-                      </button>
-                    </div>
-                    {!logSt.loading && (
-                      logSt.data?.lines.length
-                        ? <pre className="tailLogPre">{logSt.data.lines.join('\n')}</pre>
-                        : <p className="tailLogEmpty">{logSt.data?.message || '暂未采集到输出'}</p>
-                    )}
-                  </div>
-                )}
-
-                {/* Stage-Adaptive Steer Bar */}
-                {isVerifying ? (
-                  <div className="verifySteerBox">
-                    <div className="verifySteerHead">
-                      <strong>当前已在自动验货阶段：</strong>
-                      <span>内核验货持租锁，外部暂不支持强停；可先挂为下轮返工指引，验货未过拍板时一键带入。</span>
-                    </div>
-                    {t.reworkGuide && (
-                      <div className="reworkBanner">
-                        <span><strong>已挂指引：</strong>{t.reworkGuide.text}</span>
-                        <button
-                          type="button"
-                          className="btnXs"
-                          disabled={isSteerBusy}
-                          onClick={() => void submitSteer(t, 'clear_rework_guide')}
-                        >清除</button>
-                      </div>
-                    )}
-                    <div className="steerRow">
-                      <input
-                        type="text"
-                        className="steerInput"
-                        value={steerInputs[t.id] || ''}
-                        disabled={isSteerBusy}
-                        onChange={e => setSteerInputs(prev => ({ ...prev, [t.id]: e.target.value }))}
-                        onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submitSteer(t, 'rework_guide') }}
-                        placeholder="输入下轮返工指引（例：如果单测失败，优先修空态校验不要改接口签名）…"
-                      />
-                      <button
-                        type="button"
-                        className="btnPrimary"
-                        disabled={isSteerBusy || !(steerInputs[t.id] || '').trim()}
-                        onClick={() => void submitSteer(t, 'rework_guide')}
-                      >{isSteerBusy ? '保存中…' : '挂为下轮返工指引'}</button>
-                      <button
-                        type="button"
-                        className="btnDangerSm"
-                        disabled
-                        title="内核验货持租锁，外部 HTTP 接口暂不支持安全强停；请挂为下轮返工指引"
-                      >立刻停验重改（内核暂不支持）</button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="steerRow">
-                    <input
-                      type="text"
-                      className="steerInput"
-                      value={steerInputs[t.id] || ''}
-                      disabled={!reachable || isSteerBusy}
-                      onChange={e => setSteerInputs(prev => ({ ...prev, [t.id]: e.target.value }))}
-                      onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && reachable) void submitSteer(t, 'steer') }}
-                      placeholder={reachable
-                        ? '给当前执行端发一条 Steer 纠偏指令（默认温和插话，不打断当前步骤）…'
-                        : '当前任务无活跃派发/终端句柄，暂不可直接 Steer'}
-                    />
-                    <label className={'modeToggle' + (!reachable ? ' disabled' : '')}>
-                      <input
-                        type="checkbox"
-                        checked={interrupt}
-                        disabled={!reachable || isSteerBusy}
-                        onChange={e => setInterruptMap(prev => ({ ...prev, [t.id]: e.target.checked }))}
-                      />
-                      <span>⚡ 立刻打断改向</span>
-                    </label>
-                    <button
-                      type="button"
-                      className="btnPrimary"
-                      disabled={!reachable || isSteerBusy || !(steerInputs[t.id] || '').trim()}
-                      onClick={() => void submitSteer(t, 'steer')}
-                    >{isSteerBusy ? '发送中…' : interrupt ? '打断并 Steer' : '温和插话 Steer'}</button>
-                  </div>
-                )}
-              </article>
-            )
-          })
-        )}
-
-        {/* Section 2: Needs Decision / Queued / Paused / Idle Sessions */}
-        <div className="secBar">
-          <span>二、等你拍板 / 后续排队 / 已暂停（{queueTasks.length} 条）</span>
-          <span>仅展示内核真实支持的调度操控</span>
-        </div>
-
-        {queueTasks.length === 0 ? (
-          <div className="streamEmpty">暂无待拍板、排队或已暂停任务</div>
-        ) : (
-          <div className="queueRows">
-            {queueTasks.map(t => {
-              const isDecision = t.tone === 'decision'
+        {/* Layer 1: Attention Top (Needs Decision + Stalled) */}
+        {attentionCount > 0 && (
+          <div className="layerBlock layerAttention">
+            <div className="secBar secBarWarn">
+              <span>优先处理 · 等你拍板 / 异常卡顿（{attentionCount}）</span>
+              <span>高优置顶 · 可直接拍板、纠偏或一键强停</span>
+            </div>
+            {attentionDecisions.map(t => {
               const isBot = Boolean(t.source && t.source !== 'kernel')
-              const isIdleSession = t.source === 'session' && t.tone === 'paused'
-              const canCancel = t.actions.includes('cancel')
-              const otherActs = t.actions.filter(a => a !== 'cancel')
+              const canStop = canForceCancelTask(t)
+              const isCanceling = Boolean(cancelingMap[t.id])
               const decideReq: CanvasOpenQueueRequest = isBot
                 ? { itemNumber: t.itemNumber, botName: t.botName }
                 : t.decision?.id ? { decisionId: t.decision.id } : undefined
-              const reachableSession = isIdleSession && canSteerTask(t)
               return (
-                <div key={t.id} className={'qRow' + (isDecision ? ' qDecision' : '')}>
+                <div key={t.id} className="qRow qDecision">
                   <div className="qRowMain">
                     <div className="qLeft">
                       <div className="qTitleLine">
                         <SourceChip source={t.source}/>
                         <Badge label={t.label} tone={t.tone}/>
                         {t.source === 'kernel' && t.verifyProfile === 'fast' && <span className="profileTag fast">轻量</span>}
-                        {typeof t.priority === 'number' && t.priority > 0 && <span className="pill pillPurple">高优 {t.priority}</span>}
                         <button type="button" className="qTitleBtn" onClick={() => onSelectTask(t.id)}>{taskTitle(t)}</button>
                       </div>
                       <div className="qMetaLine">
@@ -1338,89 +1815,175 @@ function SingleProjectCockpit({
                       </div>
                     </div>
                     <div className="qActs">
-                      {isDecision && (
-                        <button type="button" className="decideBtn" disabled={busy} onClick={() => onAct('queue', { decisionReq: decideReq, targetTask: t })}>
-                          去拍板 ↗
+                      <button type="button" className="decideBtn" disabled={busy} onClick={() => onAct('queue', { decisionReq: decideReq, targetTask: t })}>
+                        去拍板 ↗
+                      </button>
+                      {canStop && cancelConfirmId !== t.id && (
+                        <button type="button" className="btnDangerSm" disabled={busy || !online || isCanceling} onClick={() => setCancelConfirmId(t.id)}>
+                          {isCanceling ? '清理中…' : '停止任务'}
                         </button>
                       )}
-                      {isIdleSession && (t.workspace || t.sessionAddress) && (
-                        <button type="button" className="btnSm" disabled={busy} onClick={() => onAct('workspace', { targetTask: t })}>
-                          跳对话 ↗
-                        </button>
-                      )}
-                      {otherActs.map(a => (
-                        <button key={a} type="button" className="btnSm" disabled={busy || !online} onClick={() => onAct(a, { targetTask: t })}>
-                          {actionLabel[a]}
-                        </button>
-                      ))}
-                      {canCancel && cancelConfirmId !== t.id && (
-                        <button type="button" className="btnDangerSm" disabled={busy || !online} onClick={() => setCancelConfirmId(t.id)}>
-                          取消
-                        </button>
-                      )}
-                      {cancelConfirmId === t.id && (
+                      {canStop && cancelConfirmId === t.id && (
                         <span className="inlineConfirm">
                           <button
                             type="button"
                             className="dangerSolidSm"
-                            disabled={busy || !online}
-                            onClick={() => { setCancelConfirmId(''); onAct('cancel', { reason: '用户在单项目指挥舱手动取消', targetTask: t }) }}
-                          >确认取消</button>
+                            disabled={busy || !online || isCanceling}
+                            onClick={() => { setCancelConfirmId(''); void onForceCancel(t, '用户在指挥舱强停待决策任务') }}
+                          >确认强停</button>
                           <button type="button" className="btnSm" onClick={() => setCancelConfirmId('')}>再想想</button>
                         </span>
                       )}
                     </div>
                   </div>
-                  {reachableSession && (
-                    <div className="steerRow">
-                      <input
-                        type="text"
-                        className="steerInput"
-                        value={steerInputs[t.id] || ''}
-                        disabled={Boolean(steerBusy[t.id])}
-                        onChange={e => setSteerInputs(prev => ({ ...prev, [t.id]: e.target.value }))}
-                        onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submitSteer(t, 'steer') }}
-                        placeholder="直接给这个空闲临时会话追发一条指令…"
-                      />
-                      <button
-                        type="button"
-                        className="btnPrimary"
-                        disabled={Boolean(steerBusy[t.id]) || !(steerInputs[t.id] || '').trim()}
-                        onClick={() => void submitSteer(t, 'steer')}
-                      >{steerBusy[t.id] ? '发送中…' : '发送消息'}</button>
-                    </div>
-                  )}
                 </div>
               )
             })}
+            {attentionStalled.map(renderRunningCard)}
           </div>
         )}
 
-        {/* Section 3: Delivered / Recently Completed */}
-        <div className="secBar">
-          <span>三、今日 / 最近已完成（{doneTasks.length} 条 · 今日累计交付 {project.delivered} 单）</span>
-          <span>点击任意条目查看完整验货证据</span>
+        {/* Layer 2: Healthy Running (Calm, Low-Noise) */}
+        <div className="layerBlock layerHealthy">
+          <div className="secBar">
+            <span>健康运行中（{healthyRunningTasks.length}）· 实时心跳 / 分段耗时 / Steer 纠偏 / 一键强停</span>
+            <span>每 4.5 秒静默同步 · 连续只读检索自动折叠</span>
+          </div>
+          {healthyRunningTasks.length === 0 ? (
+            <div className="streamEmpty">
+              {attentionStalled.length > 0 ? '当前无健康运行中任务（异常卡顿任务已置顶至上方）' : '当前没有正在执行的任务'}
+            </div>
+          ) : healthyRunningTasks.map(renderRunningCard)}
         </div>
 
-        {doneTasks.length === 0 ? (
-          <div className="streamEmpty">暂无近期完成记录</div>
-        ) : (
-          <div className="doneRows">
-            {doneTasks.map(t => (
-              <button key={t.id} type="button" className="doneRowBtn" onClick={() => onSelectTask(t.id)}>
-                <div className="doneRowLeft">
-                  <Badge label={t.label} tone={t.tone}/>
-                  <SourceChip source={t.source}/>
-                  <span className="doneRowTitle">{taskTitle(t)}</span>
-                </div>
-                <div className="doneRowMeta">
-                  {t.branch && <code>{t.branch}</code>}
-                  <time>{t.deliveredAt || t.elapsed}</time>
-                </div>
-              </button>
-            ))}
+        {/* Layer 3: Queued / Paused / Idle Sessions */}
+        <div className="layerBlock">
+          <div className="secBar">
+            <span>后续排队 / 已暂停（{queueTasks.length} 条）</span>
+            <span>支持一键置顶、暂停恢复与强停清理</span>
           </div>
-        )}
+
+          {queueTasks.length === 0 ? (
+            <div className="streamEmpty">暂无排队或已暂停任务</div>
+          ) : (
+            <div className="queueRows">
+              {queueTasks.map((t, idx) => {
+                const isIdleSession = t.source === 'session' && t.tone === 'paused'
+                const canStop = canForceCancelTask(t)
+                const canPin = canPinTask(t)
+                const isPinning = Boolean(pinBusyMap[t.id])
+                const isCanceling = Boolean(cancelingMap[t.id])
+                const otherActs = t.actions.filter(a => a !== 'cancel')
+                const reachableSession = isIdleSession && canSteerTask(t)
+                return (
+                  <div key={t.id} className="qRow">
+                    <div className="qRowMain">
+                      <div className="qLeft">
+                        <div className="qTitleLine">
+                          <SourceChip source={t.source}/>
+                          <Badge label={t.label} tone={t.tone}/>
+                          {t.source === 'kernel' && t.verifyProfile === 'fast' && <span className="profileTag fast">轻量</span>}
+                          {typeof t.priority === 'number' && t.priority > 0 && <span className="pill pillPurple">高优 {t.priority}</span>}
+                          <button type="button" className="qTitleBtn" onClick={() => onSelectTask(t.id)}>{taskTitle(t)}</button>
+                        </div>
+                        <div className="qMetaLine">
+                          <span>{t.detail}</span>
+                          {t.reworkGuide && <span className="pill pillWarn">已挂返工指引：{t.reworkGuide.text}</span>}
+                        </div>
+                      </div>
+                      <div className="qActs">
+                        {isIdleSession && (t.workspace || t.sessionAddress) && (
+                          <button type="button" className="btnSm" disabled={busy} onClick={() => onAct('workspace', { targetTask: t })}>
+                            跳对话 ↗
+                          </button>
+                        )}
+                        {canPin && (
+                          <button
+                            type="button"
+                            className="btnPinSm"
+                            disabled={busy || !online || isPinning}
+                            title={idx === 0 ? '已在当前列表首位，仍可原子刷新置顶优先级' : '立即原子置顶至队列第 1 位'}
+                            onClick={() => void onPinToTop(t)}
+                          >
+                            <Icon name="pin" size={11}/>{isPinning ? '置顶中…' : '置顶'}
+                          </button>
+                        )}
+                        {otherActs.map(a => (
+                          <button key={a} type="button" className="btnSm" disabled={busy || !online} onClick={() => onAct(a, { targetTask: t })}>
+                            {actionLabel[a]}
+                          </button>
+                        ))}
+                        {canStop && cancelConfirmId !== t.id && (
+                          <button type="button" className="btnDangerSm" disabled={busy || !online || isCanceling} onClick={() => setCancelConfirmId(t.id)}>
+                            {isCanceling ? '清理中…' : '停止任务'}
+                          </button>
+                        )}
+                        {canStop && cancelConfirmId === t.id && (
+                          <span className="inlineConfirm">
+                            <button
+                              type="button"
+                              className="dangerSolidSm"
+                              disabled={busy || !online || isCanceling}
+                              onClick={() => { setCancelConfirmId(''); void onForceCancel(t, '用户在指挥舱强停排队任务') }}
+                            >确认取消</button>
+                            <button type="button" className="btnSm" onClick={() => setCancelConfirmId('')}>再想想</button>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {reachableSession && (
+                      <div className="steerRow">
+                        <input
+                          type="text"
+                          className="steerInput"
+                          value={steerInputs[t.id] || ''}
+                          disabled={Boolean(steerBusy[t.id])}
+                          onChange={e => setSteerInputs(prev => ({ ...prev, [t.id]: e.target.value }))}
+                          onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submitSteer(t, 'steer', false) }}
+                          placeholder="直接给这个空闲临时会话追发一条指令…"
+                        />
+                        <button
+                          type="button"
+                          className="btnPrimary"
+                          disabled={Boolean(steerBusy[t.id]) || !(steerInputs[t.id] || '').trim()}
+                          onClick={() => void submitSteer(t, 'steer', false)}
+                        >{steerBusy[t.id] ? '发送中…' : '发送消息'}</button>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Layer 4: Verified Delivered (Bottom Archive) */}
+        <div className="layerBlock layerArchive">
+          <div className="secBar">
+            <span>今日已验证交付 · 归档（{doneTasks.length} 条 · 今日累计交付 {project.delivered} 单）</span>
+            <span>点击任意条目查看完整验货证据</span>
+          </div>
+
+          {doneTasks.length === 0 ? (
+            <div className="streamEmpty">暂无近期完成记录</div>
+          ) : (
+            <div className="doneRows">
+              {doneTasks.map(t => (
+                <button key={t.id} type="button" className="doneRowBtn" onClick={() => onSelectTask(t.id)}>
+                  <div className="doneRowLeft">
+                    <Badge label={t.label} tone={t.tone}/>
+                    <SourceChip source={t.source}/>
+                    <span className="doneRowTitle">{taskTitle(t)}</span>
+                  </div>
+                  <div className="doneRowMeta">
+                    {t.branch && <code>{t.branch}</code>}
+                    <time>{t.deliveredAt || t.elapsed}</time>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </section>
     </div>
   )
@@ -1437,6 +2000,13 @@ function App() {
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState(false)
   const [dispatchOpen, setDispatchOpen] = useState(false)
+  const [policyOpen, setPolicyOpen] = useState(false)
+  const [policyState, setPolicyState] = useState<CanvasPolicyResponse>()
+  const [policyLoading, setPolicyLoading] = useState(false)
+  const [cancelingMap, setCancelingMap] = useState<Record<string, boolean>>({})
+  const [cancelReceipts, setCancelReceipts] = useState<Record<string, string>>({})
+  const [latestReceipt, setLatestReceipt] = useState<{ taskTitle: string; message: string } | null>(null)
+  const [pinBusyMap, setPinBusyMap] = useState<Record<string, boolean>>({})
   const [concurrencyBusy, setConcurrencyBusy] = useState<Record<string, boolean>>({})
   const [nodes, setNodes, rawOnNodesChange] = useNodesState<FlowNode>([])
   const [flow, setFlow] = useState<ReactFlowInstance<FlowNode>>()
@@ -1454,6 +2024,22 @@ function App() {
     const safe = changes.filter(c => c.type !== 'position' && c.type !== 'select' && c.type !== 'remove')
     if (safe.length) rawOnNodesChange(safe)
   }, [rawOnNodesChange])
+
+  const loadPolicy = useCallback(async () => {
+    setPolicyLoading(true)
+    try {
+      const res = await rpc.request('canvas.getPolicy', undefined)
+      setPolicyState(res)
+    } catch {
+      setPolicyState({ supported: false, message: '需切流至编排器 V2 启用' })
+    } finally {
+      setPolicyLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadPolicy()
+  }, [loadPolicy])
 
   const load = useCallback(async (force = false, probesOverride?: boolean) => {
     const probes = probesOverride ?? includeProbesRef.current
@@ -1688,23 +2274,66 @@ function App() {
   const handleSteer = useCallback(async (
     taskId: string,
     text: string,
-    opts: { interrupt?: boolean; mode?: 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' }
+    opts: { interrupt?: boolean; interruptVerify?: boolean; mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' }
   ) => {
     try {
       const res = await rpc.request('canvas.steerTask', {
         taskId,
         text,
         interrupt: opts.interrupt,
+        interruptVerify: opts.interruptVerify,
         mode: opts.mode
       })
       notify(res.message)
-      if (opts.mode === 'rework_guide' || opts.mode === 'clear_rework_guide') {
+      if (opts.mode === 'rework_guide' || opts.mode === 'clear_rework_guide' || opts.interruptVerify || opts.mode === 'stop_verify') {
         await load(true)
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Steer 发送失败，请核对执行通道')
     }
   }, [load])
+
+  const handleForceCancel = useCallback(async (t: CanvasTask, reason?: string) => {
+    if (cancelingMap[t.id]) return
+    setCancelingMap(prev => ({ ...prev, [t.id]: true }))
+    notify('正在清理进程组（≤6.5s）…')
+    try {
+      const res: CanvasCancelTaskResult = await rpc.request('canvas.cancelTask', {
+        taskId: t.id,
+        reason: reason || '用户在指挥舱手动强停'
+      })
+      setCancelReceipts(prev => ({ ...prev, [t.id]: res.message }))
+      setLatestReceipt({ taskTitle: taskTitle(t), message: res.message })
+      notify(res.message)
+      await load(true)
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '强停未完成，请核对内核连接')
+    } finally {
+      setCancelingMap(prev => {
+        const next = { ...prev }
+        delete next[t.id]
+        return next
+      })
+    }
+  }, [cancelingMap, load])
+
+  const handlePinToTop = useCallback(async (t: CanvasTask) => {
+    if (pinBusyMap[t.id]) return
+    setPinBusyMap(prev => ({ ...prev, [t.id]: true }))
+    try {
+      const res = await rpc.request('canvas.reprioritizeTask', { taskId: t.id, pinToTop: true })
+      notify(res.message)
+      await load(true)
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '队列置顶失败，请核对内核版本')
+    } finally {
+      setPinBusyMap(prev => {
+        const next = { ...prev }
+        delete next[t.id]
+        return next
+      })
+    }
+  }, [pinBusyMap, load])
 
   const handleFetchLogs = useCallback(async (t: CanvasTask): Promise<CanvasTaskLogsResult> => {
     return rpc.request('canvas.taskLogs', {
@@ -1749,6 +2378,15 @@ function App() {
         <span className="done"><i/>今日已交付 <b>{totals?.delivered ?? '–'}</b></span>
       </div>
       <div className="tools">
+        <button
+          type="button"
+          className={'policyPill' + (formatPolicyPill(policyState, policyLoading).muted ? ' isMuted' : '')}
+          onClick={() => { setPolicyOpen(true); void loadPolicy() }}
+          title="查看或切换编排器信任档位、默认并发、硬红线与风险升档路径"
+        >
+          <Icon name="shield" size={13}/>
+          <span>{formatPolicyPill(policyState, policyLoading).text}</span>
+        </button>
         <div className="switch">{['活跃项目', '全部项目'].map((name, i) =>
           <button key={name} aria-pressed={all === !!i} onClick={() => {
             const nextAll = !!i
@@ -1783,7 +2421,7 @@ function App() {
       <nav className="projectRail" aria-label="项目导航">
         <div className="railHead">
           <span>项目导航</span>
-          <span className="railVer">v0.10</span>
+          <span className="railVer">v1.0</span>
         </div>
         <button
           type="button"
@@ -1845,18 +2483,25 @@ function App() {
       </nav>
 
       {/* Right Main Area: Overview Canvas OR Single-Project Cockpit */}
-      <main ref={mainRef}>
+      <main ref={mainRef} className={task && focusedProject ? 'withDrawer' : ''}>
         {focusedProject ? (
           <SingleProjectCockpit
             project={focusedProject}
             online={online}
             busy={busy}
             concurrencyBusy={concurrencyBusy}
+            cancelingMap={cancelingMap}
+            cancelReceipts={cancelReceipts}
+            latestReceipt={latestReceipt}
+            onDismissReceipt={() => setLatestReceipt(null)}
+            pinBusyMap={pinBusyMap}
             onBack={() => { setActiveProjId(null); userMovedRef.current = false }}
             onSelectTask={select}
             onSetConcurrency={(pid, n) => void setConcurrency(pid, n)}
             onOpenDispatch={() => setDispatchOpen(true)}
             onAct={(action, opts) => void act(action, opts)}
+            onForceCancel={handleForceCancel}
+            onPinToTop={handlePinToTop}
             onQuickAdd={handleQuickAdd}
             onSteer={handleSteer}
             onFetchLogs={handleFetchLogs}
@@ -1912,7 +2557,21 @@ function App() {
         )}
 
         {(message || failure || (state?.error && projects.length > 0)) && <output>{message || (failure ? '同步失败，保留上次数据' : state?.error)}</output>}
-        {task && selectedProject && <Drawer task={task} project={selectedProject} close={() => select('')} act={act} disabled={busy} offline={!online}/>}
+        {task && selectedProject && (
+          <Drawer
+            task={task}
+            project={selectedProject}
+            close={() => select('')}
+            act={act}
+            onForceCancel={handleForceCancel}
+            onPinToTop={handlePinToTop}
+            canceling={Boolean(cancelingMap[task.id])}
+            cancelReceipt={cancelReceipts[task.id]}
+            pinning={Boolean(pinBusyMap[task.id])}
+            disabled={busy}
+            offline={!online}
+          />
+        )}
         {dispatchOpen && kernelOptions.length > 0 && (
           <DispatchModal
             options={kernelOptions}
@@ -1921,6 +2580,17 @@ function App() {
             onSetConcurrency={(pid, n) => void setConcurrency(pid, n)}
             concurrencyBusy={concurrencyBusy}
             onDispatched={msg => { notify(msg); void load(true) }}
+          />
+        )}
+        {policyOpen && (
+          <PolicyModal
+            policyState={policyState}
+            loading={policyLoading}
+            onClose={() => setPolicyOpen(false)}
+            onSaved={(policy, msg) => {
+              setPolicyState({ supported: true, policy })
+              notify(msg)
+            }}
           />
         )}
       </main>

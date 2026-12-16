@@ -1852,3 +1852,232 @@ test('v0.10.0 阶段自适应 Steer 路由与验货态返工指引持久化联�
     kernel.cleanup()
   }
 })
+
+function fakeKernelV2() {
+  const base = fakeKernel()
+  let policy = {
+    version: 1,
+    trustMode: 'balanced' as 'trusted-fast' | 'balanced' | 'strict-unattended',
+    defaultProjectConcurrency: 2,
+    targets: {
+      preview: {
+        allowDeploy: true,
+        allowedHosts: ['43.139.88.10'],
+        protectedPorts: [22, 80, 443],
+        protectedServices: ['nginx', 'postgresql']
+      },
+      production: {
+        allowDeploy: false,
+        requireHumanApproval: true
+      }
+    },
+    hardDeny: [
+      'git_force_push_main',
+      'production_deploy_without_approval',
+      'destructive_rm_rf',
+      'secret_exfiltration',
+      'protected_host_service_kill',
+      'bypass_verification_gates'
+    ],
+    riskPaths: ['src/auth/**', 'migrations/**'],
+    projectRiskPaths: { 'k-alpha': ['prisma/schema.prisma'] },
+    sessionGrants: [] as unknown[]
+  }
+  const signalsByTask = new Map<string, { id: string; taskId: string; kind: string; payload: unknown; status: string; createdAt: number; deliveredAt: number | null; result: unknown }[]>()
+  const v2Seen: { route: string; body: Record<string, unknown> }[] = []
+
+  const fetcher: typeof fetch = async (input, init) => {
+    const address = new URL(String(input))
+    const method = init?.method ?? 'GET'
+    const route = method + ' ' + address.pathname
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+    v2Seen.push({ route, body })
+
+    if (route === 'GET /api/policy') {
+      return Response.json(policy)
+    }
+    if (route === 'PUT /api/policy') {
+      if (typeof body.trustMode === 'string') policy.trustMode = body.trustMode as typeof policy.trustMode
+      if (typeof body.defaultProjectConcurrency === 'number') policy.defaultProjectConcurrency = body.defaultProjectConcurrency
+      if (body.targets && typeof body.targets === 'object') {
+        const t = body.targets as Record<string, Record<string, unknown>>
+        if (t.preview) policy.targets.preview = { ...policy.targets.preview, ...t.preview } as typeof policy.targets.preview
+        if (t.production) policy.targets.production = { ...policy.targets.production, ...t.production } as typeof policy.targets.production
+      }
+      if (Array.isArray(body.riskPaths)) policy.riskPaths = body.riskPaths.map(String)
+      return Response.json(policy)
+    }
+    const parts = address.pathname.split('/')
+    const id = decodeURIComponent(parts[3] ?? '')
+    if (parts[2] === 'tasks' && parts[4] === 'signals' && method === 'GET') {
+      return Response.json(signalsByTask.get(id) ?? [])
+    }
+    if (parts[2] === 'tasks' && parts[4] === 'cancel' && method === 'POST') {
+      const row = base.tasks.find(t => t.id === id)
+      if (!row) return Response.json({ error: 'not found' }, { status: 404 })
+      row.status = 'cancelled'
+      const sig = {
+        id: 'sig-cancel-' + Date.now(), taskId: id, kind: 'cancel',
+        payload: { reason: body.reason ?? 'manual' }, status: 'applied',
+        createdAt: Date.now(), deliveredAt: Date.now(), result: { terminatedPids: [4102, 4103] }
+      }
+      signalsByTask.set(id, [sig, ...(signalsByTask.get(id) ?? [])])
+      return Response.json({
+        id, status: 'cancelled', terminatedPids: [4102, 4103],
+        lockReleased: true, indexLockCleaned: true, worktreePreserved: true, elapsedMs: 1420
+      })
+    }
+    if (parts[2] === 'tasks' && parts[4] === 'steer' && method === 'POST') {
+      const row = base.tasks.find(t => t.id === id)
+      if (!row) return Response.json({ error: 'not found' }, { status: 404 })
+      const mode = typeof body.mode === 'string' ? body.mode : 'follow_up'
+      const interruptVerify = body.interruptVerify === true
+      if (interruptVerify) {
+        row.status = 'rework_queued'
+        row.priority = 100
+        row.queueOrder = 0
+      }
+      const sig = {
+        id: 'sig-steer-' + (signalsByTask.get(id)?.length ?? 0 + 1),
+        taskId: id,
+        kind: interruptVerify ? 'interrupt_verify' : mode,
+        payload: { message: body.message, mode, interruptVerify },
+        status: 'delivered',
+        createdAt: Date.now(),
+        deliveredAt: Date.now(),
+        result: { ok: true }
+      }
+      signalsByTask.set(id, [sig, ...(signalsByTask.get(id) ?? [])])
+      return Response.json({ signalId: sig.id, taskId: id, mode, interruptVerify, status: 'delivered' })
+    }
+    if (parts[2] === 'tasks' && parts[4] === 'reprioritize' && method === 'POST') {
+      const row = base.tasks.find(t => t.id === id)
+      if (!row) return Response.json({ error: 'not found' }, { status: 404 })
+      row.priority = typeof body.priority === 'number' ? body.priority : 99
+      row.queueOrder = 0
+      return Response.json({ taskId: id, position: 1, priority: row.priority, queueOrder: 0 })
+    }
+    return base.fetcher(input, init)
+  }
+  return { ...base, fetcher, v2Seen, signalsByTask, getPolicyData: () => policy }
+}
+
+test('v1.0.0 V2 内核真掌控全链路：运行/验货强停回执、Steer 与停验重改、信号时间线、排队置顶与策略读写', async () => {
+  const kernel = fakeKernelV2()
+  const now = Date.now()
+  kernel.tasks.push({
+    id: '正在验货', projectId: 'k-alpha', title: '验货中的内核任务',
+    status: 'verifying', priority: 1, queueOrder: 10, createdAt: now - 300_000, updatedAt: now - 20_000
+  })
+  const w = await mountWorker(createTestWorker(async args => {
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    return emptySources()
+  }, { kernelFetch: kernel.fetcher }), { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    await w.request('canvas.getState')
+
+    // 1. Policy read & update (trustMode, defaultProjectConcurrency, riskPaths)
+    const pol = await w.request('canvas.getPolicy', undefined)
+    assert.equal(pol.supported, true)
+    assert.equal(pol.policy?.trustMode, 'balanced')
+    assert.equal(pol.policy?.hardDeny.length, 6)
+    const updatedPol = await w.request('canvas.updatePolicy', {
+      trustMode: 'strict-unattended',
+      defaultProjectConcurrency: 3,
+      riskPaths: ['src/auth/**', 'src/payment/**'],
+      reason: '夜间开启严格通宵'
+    })
+    assert.equal(updatedPol.supported, true)
+    assert.equal(updatedPol.policy?.trustMode, 'strict-unattended')
+    assert.equal(updatedPol.policy?.defaultProjectConcurrency, 3)
+    assert.deepEqual(updatedPol.policy?.riskPaths, ['src/auth/**', 'src/payment/**'])
+    await assert.rejects(w.request('canvas.updatePolicy', { defaultProjectConcurrency: 7 }), /1 到 6/)
+
+    // 2. Steer on running task: follow_up vs steer (direct V2 endpoint)
+    const gentle = await w.request('canvas.steerTask', {
+      taskId: '正在施工', text: '把按钮边框统一改成 1px', mode: 'follow_up', interrupt: false
+    })
+    assert.equal(gentle.mode, 'follow_up')
+    assert.ok(gentle.signalId)
+    const steerNow = await w.request('canvas.steerTask', {
+      taskId: '正在施工', text: '先暂停当前重构，优先修登录崩溃', mode: 'steer', interrupt: true
+    })
+    assert.equal(steerNow.mode, 'steer')
+    const steerCalls = kernel.v2Seen.filter(c => c.route === 'POST /api/tasks/' + encodeURIComponent('正在施工') + '/steer')
+    assert.equal(steerCalls.length, 2)
+    assert.equal(steerCalls[0].body.mode, 'follow_up')
+    assert.equal(steerCalls[1].body.mode, 'steer')
+
+    // 3. Interrupt verify & pin to rework_queued
+    const stopVerify = await w.request('canvas.steerTask', {
+      taskId: '正在验货', text: '发现字段命名不对，直接返工', mode: 'steer', interruptVerify: true
+    })
+    assert.equal(stopVerify.mode, 'stop_verify')
+    assert.equal(stopVerify.interruptVerify, true)
+    assert.match(stopVerify.message, /立刻停验并置顶进入返工队列/)
+    assert.equal(kernel.tasks.find(t => t.id === '正在验货')?.status, 'rework_queued')
+
+    // 4. Signal timeline read
+    const sigs = await w.request('canvas.taskSignals', { taskId: '正在施工' })
+    assert.equal(sigs.supported, true)
+    assert.equal(sigs.signals.length, 2)
+    assert.equal(sigs.signals[0].kind, 'steer')
+
+    // 5. Reprioritize (atomic pinToTop -> position 1)
+    const pin = await w.request('canvas.reprioritizeTask', { taskId: '另一条排队', pinToTop: true })
+    assert.equal(pin.taskId, '另一条排队')
+    assert.equal(pin.position, 1)
+    assert.match(pin.message, /已置顶至队列第 1 位/)
+
+    // 6. Real force cancel on running task -> deterministic green receipt
+    const cancelled = await w.request('canvas.cancelTask', { taskId: '正在施工', reason: '主人一键强停' })
+    assert.equal(cancelled.status, 'cancelled')
+    assert.deepEqual(cancelled.terminatedPids, [4102, 4103])
+    assert.equal(cancelled.lockReleased, true)
+    assert.equal(cancelled.indexLockCleaned, true)
+    assert.equal(cancelled.worktreePreserved, true)
+    assert.equal(cancelled.message, '已强停 · 进程组已清 · 锁已释放 · 现场已保留 · 1.4s')
+    assert.equal(kernel.tasks.find(t => t.id === '正在施工')?.status, 'cancelled')
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
+test('v1.0.0 旧版 V1 内核 404/409 优雅降级，绝不崩溃并提示需切流至编排器 V2 启用', async () => {
+  const kernel = fakeKernel() // V1 kernel: /api/policy, /signals, /reprioritize, /steer all return 404
+  const v1Fetcher: typeof fetch = async (input, init) => {
+    const address = new URL(String(input))
+    if (init?.method === 'POST' && address.pathname === '/api/tasks/' + encodeURIComponent('正在施工') + '/cancel') {
+      return Response.json({ error: 'leased task conflict' }, { status: 409 })
+    }
+    return kernel.fetcher(input, init)
+  }
+  const w = await mountWorker(createTestWorker(async args => {
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    return emptySources()
+  }, { kernelFetch: v1Fetcher }), { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    await w.request('canvas.getState')
+
+    const pol = await w.request('canvas.getPolicy', undefined)
+    assert.equal(pol.supported, false)
+    assert.match(pol.message || '', /需切流至编排器 V2 启用/)
+
+    const upd = await w.request('canvas.updatePolicy', { trustMode: 'balanced' })
+    assert.equal(upd.supported, false)
+    assert.match(upd.message, /需切流至编排器 V2 启用/)
+
+    const sigs = await w.request('canvas.taskSignals', { taskId: '正在施工' })
+    assert.equal(sigs.supported, false)
+    assert.deepEqual(sigs.signals, [])
+    assert.match(sigs.message || '', /需切流至编排器 V2 启用/)
+
+    await assert.rejects(w.request('canvas.reprioritizeTask', { taskId: '普通排队', pinToTop: true }), /需切流至编排器 V2 启用/)
+    await assert.rejects(w.request('canvas.cancelTask', { taskId: '正在施工' }), /需切流至编排器 V2 启用/)
+    await assert.rejects(w.request('canvas.steerTask', { taskId: '正在施工', text: '停验', interruptVerify: true }), /需切流至编排器 V2 启用/)
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})

@@ -85,6 +85,82 @@ export type KernelRequestInput = {
   prompt: string
   mode?: 'auto' | 'grill'
 }
+export type KernelTrustMode = 'trusted-fast' | 'balanced' | 'strict-unattended'
+export type KernelPolicyPreviewTarget = {
+  allowDeploy: boolean
+  allowedHosts: string[]
+  protectedPorts: number[]
+  protectedServices: string[]
+}
+export type KernelPolicyProductionTarget = {
+  allowDeploy: boolean
+  requireHumanApproval: boolean
+}
+export type KernelPolicy = {
+  version: number
+  trustMode: KernelTrustMode
+  defaultProjectConcurrency: number
+  targets: {
+    preview: KernelPolicyPreviewTarget
+    production: KernelPolicyProductionTarget
+  }
+  hardDeny: string[]
+  riskPaths: string[]
+  projectRiskPaths: Record<string, string[]>
+  sessionGrants: unknown[]
+}
+export type KernelPolicyPatch = {
+  trustMode?: KernelTrustMode
+  defaultProjectConcurrency?: number
+  targets?: {
+    preview?: Partial<KernelPolicyPreviewTarget>
+    production?: Partial<KernelPolicyProductionTarget>
+  }
+  riskPaths?: string[]
+  reason?: string
+}
+export type KernelTaskSignal = {
+  id: string
+  taskId: string
+  kind: string
+  payload: unknown
+  status: string
+  createdAt: number
+  deliveredAt: number | null
+  result: unknown
+}
+export type KernelCancelResult = {
+  id: string
+  status: 'cancelled'
+  terminatedPids: number[]
+  lockReleased: boolean
+  indexLockCleaned: boolean
+  worktreePreserved: boolean
+  elapsedMs: number
+}
+export type KernelSteerPayload = {
+  message: string
+  mode?: 'follow_up' | 'steer'
+  interruptVerify?: boolean
+}
+export type KernelSteerResult = {
+  signalId?: string
+  taskId?: string
+  mode?: string
+  interruptVerify?: boolean
+  status?: string
+  result?: unknown
+}
+export type KernelReprioritizePayload = {
+  priority?: number
+  pinToTop?: boolean
+}
+export type KernelReprioritizeResult = {
+  taskId: string
+  position: number
+  priority: number
+  queueOrder: number
+}
 
 export class KernelHttpError extends Error {
   constructor(readonly status: number) {
@@ -112,10 +188,79 @@ function list<T>(value: unknown, key: string, parse: (row: unknown) => T): T[] {
 const parseTask = (row: unknown) => record<KernelTask>(row, ['id', 'projectId', 'title', 'status'],
   ['priority', 'queueOrder', 'createdAt', 'updatedAt'])
 
+const TRUST_MODES = new Set<KernelTrustMode>(['trusted-fast', 'balanced', 'strict-unattended'])
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+}
+
+function numberList(value: unknown): number[] {
+  return Array.isArray(value) ? value.filter((item): item is number => typeof item === 'number' && Number.isFinite(item)) : []
+}
+
+function parsePolicy(value: unknown): KernelPolicy {
+  const raw = fields(value)
+  const trustMode = raw.trustMode
+  const defaultProjectConcurrency = raw.defaultProjectConcurrency
+  if (typeof trustMode !== 'string' || !TRUST_MODES.has(trustMode as KernelTrustMode) ||
+    typeof defaultProjectConcurrency !== 'number' || !Number.isFinite(defaultProjectConcurrency)) {
+    throw new Error('内核返回的策略格式异常')
+  }
+  const targets = fields(raw.targets)
+  const preview = fields(targets.preview)
+  const production = fields(targets.production)
+  const rawProjectRisk = fields(raw.projectRiskPaths)
+  const projectRiskPaths: Record<string, string[]> = {}
+  for (const [k, v] of Object.entries(rawProjectRisk)) {
+    projectRiskPaths[k] = stringList(v)
+  }
+  return {
+    version: typeof raw.version === 'number' && Number.isFinite(raw.version) ? raw.version : 1,
+    trustMode: trustMode as KernelTrustMode,
+    defaultProjectConcurrency: Math.floor(defaultProjectConcurrency),
+    targets: {
+      preview: {
+        allowDeploy: preview.allowDeploy === true,
+        allowedHosts: stringList(preview.allowedHosts),
+        protectedPorts: numberList(preview.protectedPorts),
+        protectedServices: stringList(preview.protectedServices)
+      },
+      production: {
+        allowDeploy: production.allowDeploy === true,
+        requireHumanApproval: production.requireHumanApproval !== false
+      }
+    },
+    hardDeny: stringList(raw.hardDeny),
+    riskPaths: stringList(raw.riskPaths),
+    projectRiskPaths,
+    sessionGrants: Array.isArray(raw.sessionGrants) ? raw.sessionGrants : []
+  }
+}
+
+function parseSignal(row: unknown): KernelTaskSignal {
+  const raw = record<Record<string, unknown>>(row, ['id', 'taskId', 'kind', 'status'], ['createdAt'])
+  return {
+    id: raw.id as string,
+    taskId: raw.taskId as string,
+    kind: raw.kind as string,
+    payload: raw.payload ?? null,
+    status: raw.status as string,
+    createdAt: raw.createdAt as number,
+    deliveredAt: typeof raw.deliveredAt === 'number' && Number.isFinite(raw.deliveredAt) ? raw.deliveredAt : null,
+    result: raw.result ?? null
+  }
+}
+
+type RequestOptions = {
+  method?: 'GET' | 'POST' | 'PUT'
+  body?: object
+  timeoutMs?: number
+}
+
 const DECISION_LIMIT = 1000
 
 export class KernelClient {
-  private constructor(readonly url: string, private readonly request: (path: string, body?: object) => Promise<unknown>) {}
+  private constructor(readonly url: string, private readonly request: (path: string, body?: object, opts?: RequestOptions) => Promise<unknown>) {}
 
   static async fromFile(configPath = DEFAULT_KERNEL_CONFIG, fetcher: typeof fetch = fetch): Promise<KernelClient> {
     let raw: string
@@ -140,15 +285,18 @@ export class KernelClient {
       throw new Error('内核客户端配置格式无效')
     }
 
-    return new KernelClient(origin.toLowerCase().includes(token.toLowerCase()) ? '' : origin, async (path, body) => {
+    return new KernelClient(origin.toLowerCase().includes(token.toLowerCase()) ? '' : origin, async (path, body, opts) => {
+      const payload = opts?.body !== undefined ? opts.body : body
+      const method = opts?.method ?? (payload !== undefined ? 'POST' : 'GET')
+      const timeoutMs = opts?.timeoutMs ?? 2500
       let response: Response
       try {
         response = await fetcher(origin + path, {
-          method: body ? 'POST' : 'GET',
-          headers: { Authorization: 'Bearer ' + token, ...(body ? { 'Content-Type': 'application/json' } : {}) },
-          body: body ? JSON.stringify(body) : undefined,
+          method,
+          headers: { Authorization: 'Bearer ' + token, ...(payload !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+          body: payload !== undefined ? JSON.stringify(payload) : undefined,
           redirect: 'error',
-          signal: AbortSignal.timeout(2500)
+          signal: AbortSignal.timeout(timeoutMs)
         })
       } catch {
         throw new Error('暂时连不上编排内核')
@@ -251,10 +399,60 @@ export class KernelClient {
     await this.request('/api/tasks/' + encodeURIComponent(id) + (paused ? '/pause' : '/resume'), {})
   }
 
-  async cancelTask(id: string, reason: string) {
-    const trimmed = reason.trim()
-    if (!trimmed) throw new Error('取消任务需要填写原因')
-    await this.request('/api/tasks/' + encodeURIComponent(id) + '/cancel', { reason: trimmed })
+  async getPolicy(): Promise<KernelPolicy> {
+    return parsePolicy(await this.request('/api/policy'))
+  }
+
+  async updatePolicy(patch: KernelPolicyPatch): Promise<KernelPolicy> {
+    return parsePolicy(await this.request('/api/policy', undefined, { method: 'PUT', body: patch }))
+  }
+
+  async listTaskSignals(taskId: string): Promise<KernelTaskSignal[]> {
+    return list(await this.request('/api/tasks/' + encodeURIComponent(taskId) + '/signals'), 'signals', parseSignal)
+  }
+
+  async cancelTask(id: string, reason?: string): Promise<KernelCancelResult> {
+    const trimmed = typeof reason === 'string' ? reason.trim() : ''
+    const body = trimmed ? { reason: trimmed } : {}
+    const raw = fields(await this.request('/api/tasks/' + encodeURIComponent(id) + '/cancel', body, { timeoutMs: 12000 }))
+    return {
+      id: typeof raw.id === 'string' ? raw.id : id,
+      status: 'cancelled',
+      terminatedPids: numberList(raw.terminatedPids),
+      lockReleased: raw.lockReleased !== false,
+      indexLockCleaned: raw.indexLockCleaned !== false,
+      worktreePreserved: raw.worktreePreserved !== false,
+      elapsedMs: typeof raw.elapsedMs === 'number' && Number.isFinite(raw.elapsedMs) ? Math.max(0, raw.elapsedMs) : 0
+    }
+  }
+
+  async steerTask(taskId: string, payload: KernelSteerPayload): Promise<KernelSteerResult> {
+    const message = payload.message.trim()
+    if (!message) throw new Error('请先填写纠偏内容')
+    const body: Record<string, unknown> = { message }
+    if (payload.mode) body.mode = payload.mode
+    if (payload.interruptVerify !== undefined) body.interruptVerify = payload.interruptVerify
+    const raw = fields(await this.request('/api/tasks/' + encodeURIComponent(taskId) + '/steer', body, { timeoutMs: 10000 }))
+    return {
+      signalId: typeof raw.signalId === 'string' ? raw.signalId : typeof raw.id === 'string' ? raw.id : undefined,
+      taskId: typeof raw.taskId === 'string' ? raw.taskId : taskId,
+      mode: typeof raw.mode === 'string' ? raw.mode : payload.mode,
+      interruptVerify: typeof raw.interruptVerify === 'boolean' ? raw.interruptVerify : payload.interruptVerify,
+      status: typeof raw.status === 'string' ? raw.status : undefined,
+      result: raw.result
+    }
+  }
+
+  async reprioritizeTask(taskId: string, payload: KernelReprioritizePayload): Promise<KernelReprioritizeResult> {
+    const body: Record<string, unknown> = {}
+    if (payload.priority !== undefined) body.priority = payload.priority
+    if (payload.pinToTop !== undefined) body.pinToTop = payload.pinToTop
+    const raw = record<KernelReprioritizeResult>(
+      await this.request('/api/tasks/' + encodeURIComponent(taskId) + '/reprioritize', body),
+      ['taskId'],
+      ['position', 'priority', 'queueOrder']
+    )
+    return raw
   }
 
   async deferTask(id: string) {

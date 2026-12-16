@@ -1110,6 +1110,15 @@ dd { margin: 0; font-family: var(--mono); color: var(--ink-soft) }
   display: flex;
   flex-direction: column;
   gap: 12px;
+  transition: padding-right .18s ease-out;
+}
+main.withDrawer .singleCockpit {
+  padding-right: 466px;
+}
+@media (max-width: 1180px) {
+  main.withDrawer .singleCockpit {
+    padding-right: 18px;
+  }
 }
 .cockpitTopbar {
   background: var(--surface);
@@ -1578,6 +1587,311 @@ dd { margin: 0; font-family: var(--mono); color: var(--ink-soft) }
 }
 .doneRowTitle { font-size: 12.5px; font-weight: 550; color: var(--ink-strong) }
 
+/* ── V1.0 Policy Capsule & Modal (Uniform 1px Borders, Zero Thick Left Bars) ── */
+.policyPill {
+  border: 1px solid color-mix(in srgb, var(--green) 38%, var(--line));
+  background: color-mix(in srgb, var(--green) 10%, var(--surface));
+  color: color-mix(in srgb, var(--green) 65%, var(--ink-strong));
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+.policyPill:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--green) 18%, var(--surface));
+  border-color: var(--green);
+  color: var(--ink-strong);
+}
+.policyPill.isMuted {
+  border-color: var(--line);
+  background: var(--soft);
+  color: var(--sub);
+  font-weight: 500;
+}
+.policyModalCard {
+  width: min(640px, 100%);
+  max-height: min(720px, 92%);
+}
+.policyModalTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.policyDegradedBox {
+  padding: 12px 14px;
+  border-radius: var(--round);
+  border: 1px solid color-mix(in srgb, var(--gold) 45%, var(--line));
+  background: color-mix(in srgb, var(--gold) 9%, var(--base));
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.policyDegradedBox strong { font-size: 13px; color: var(--gold) }
+.policyDegradedBox p { font-size: 12px; color: var(--ink-soft); line-height: 1.5 }
+.policySection {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.policySectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.trustGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.trustCard {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  text-align: left;
+  white-space: normal;
+  padding: 10px 11px;
+  border-radius: var(--round);
+  border: 1px solid var(--line);
+  background: var(--base);
+  color: var(--ink-soft);
+}
+.trustCard:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--soft);
+  color: var(--ink);
+}
+.trustCard.isActive {
+  border-color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 12%, var(--base));
+  color: var(--ink-strong);
+}
+.trustCardHead {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.trustCard strong { font-size: 12.5px; color: var(--ink-strong) }
+.trustCard > span { font-size: 11px; line-height: 1.4; color: var(--sub) }
+.policyRowSplit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  gap: 12px;
+  align-items: start;
+}
+.policyToggle {
+  width: fit-content;
+  background: var(--base);
+}
+.policyMiniHint {
+  font-size: 11px;
+  color: var(--sub);
+  line-height: 1.4;
+}
+.lockTag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--red) 34%, var(--line));
+  background: color-mix(in srgb, var(--red) 9%, transparent);
+  color: var(--red);
+}
+.hardDenyList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.hardDenyItem {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--base) 76%, transparent);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-soft);
+}
+.hardDenyItem svg { flex: none; margin-top: 2px; color: var(--red) }
+.riskPathList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.riskChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px 2px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--gold) 36%, var(--line));
+  background: color-mix(in srgb, var(--gold) 8%, var(--base));
+}
+.riskChip code {
+  background: transparent;
+  padding: 0;
+  color: var(--ink-soft);
+}
+.riskRemoveBtn {
+  padding: 0 4px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--sub);
+}
+.riskRemoveBtn:hover:not(:disabled) {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 14%, transparent);
+}
+.riskAddRow {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+/* ── V1.0 Mission Control Visual Layering, Receipts, Pin & Signal Timeline ── */
+.layerBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.layerAttention {
+  padding: 10px 11px;
+  border-radius: var(--round);
+  border: 1px solid color-mix(in srgb, var(--gold) 44%, var(--line));
+  background: color-mix(in srgb, var(--gold) 6%, var(--surface));
+}
+.secBarWarn {
+  color: var(--gold);
+  border-bottom-color: color-mix(in srgb, var(--gold) 32%, var(--line));
+}
+.activeTaskCard.isHealthy {
+  border: 1px solid var(--line);
+  background: var(--base);
+}
+.activeTaskCard.isHealthy:hover {
+  border-color: color-mix(in srgb, var(--blue) 42%, var(--line));
+}
+.layerArchive {
+  opacity: .92;
+  padding-top: 4px;
+}
+.layerArchive .doneRowBtn {
+  background: color-mix(in srgb, var(--surface) 60%, var(--base));
+  border-color: var(--line);
+}
+.receiptBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: var(--round);
+  border: 1px solid color-mix(in srgb, var(--green) 48%, var(--line));
+  background: color-mix(in srgb, var(--green) 11%, var(--base));
+  color: var(--green);
+  font-size: 12px;
+  font-weight: 550;
+}
+.receiptBannerTop { margin: 0 }
+.receiptContent {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.receiptContent strong { color: var(--ink-strong) }
+.btnPinSm {
+  border: 1px solid color-mix(in srgb, var(--violet) 42%, var(--line));
+  background: color-mix(in srgb, var(--violet) 11%, var(--surface));
+  color: color-mix(in srgb, var(--violet) 78%, var(--ink-strong));
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+}
+.btnPinSm:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--violet) 20%, var(--surface));
+  border-color: var(--violet);
+  color: var(--ink-strong);
+}
+.btnVerifyStop {
+  padding: 5px 11px;
+  font-size: 12px;
+}
+.signalList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.signalItem {
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.signalHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.signalTags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.signalKind {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-strong);
+}
+.signalStatus {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--sub);
+  background: var(--soft);
+}
+.signalStatus.st-delivered, .signalStatus.st-applied, .signalStatus.st-completed {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 36%, var(--line));
+  background: color-mix(in srgb, var(--green) 11%, transparent);
+}
+.signalStatus.st-pending, .signalStatus.st-queued {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 36%, var(--line));
+  background: color-mix(in srgb, var(--blue) 11%, transparent);
+}
+.signalStatus.st-failed {
+  color: var(--red);
+  border-color: color-mix(in srgb, var(--red) 36%, var(--line));
+  background: color-mix(in srgb, var(--red) 11%, transparent);
+}
+.signalBody {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-soft);
+  word-break: break-word;
+}
+
 @media (max-width: 1100px) {
   header { gap: 8px; padding: 8px 12px }
   .tools { order: 3; width: 100%; flex-wrap: wrap }
@@ -1588,6 +1902,7 @@ dd { margin: 0; font-family: var(--mono); color: var(--ink-soft) }
   .projectRail { border-right: 0; border-bottom: 1px solid var(--line); max-height: 156px }
   .railList { flex-direction: row; overflow-x: auto; overflow-y: hidden }
   .railBtn { flex: 0 0 auto; width: auto; min-width: 140px }
+  .trustGrid, .policyRowSplit, .hardDenyList { grid-template-columns: 1fr }
 }
 @media (max-width: 580px) {
   header { font-size: 11px }

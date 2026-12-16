@@ -8,7 +8,12 @@ import { assert, test } from 'orca/testing'
 import { connections, deliveredId, overflowId, swimlaneConnections, taskId } from './canvas-edges'
 import { arrange, CARD_GAP_X, CARD_H, CARD_W, COMPACT_H, computeSafeViewport, FOCUS_H, groupId, LANE_PAD_Y, ZONE_GAP, type FlowNode } from './canvas-layout'
 import { aggregate, emptySources, localState } from './queue-core'
-import { actionsFor, ADHOC_LANE_ID, ADHOC_LANE_NAME, canvasState, CanvasHistory, describeTask, isBotHomeWorktree, isProbeTask, parseVerdictEvidence, sanitizeReviewSummary, STALL_THRESHOLD_MS, stripAnsi, summarizeDecisionReason, summarizeWaitingNote } from './canvas-core'
+import {
+  actionsFor, ADHOC_LANE_ID, ADHOC_LANE_NAME, canForceCancelKernelTask, canReprioritizeKernelTask, canvasState,
+  CanvasHistory, collapseMicroActions, describeTask, isBotHomeWorktree, isProbeTask, isReadOnlyMicroAction,
+  parseVerdictEvidence, partitionCockpitTasks, sanitizeReviewSummary, STALL_THRESHOLD_MS, stripAnsi,
+  summarizeDecisionReason, summarizeWaitingNote
+} from './canvas-core'
 import type { KernelDecision, KernelProject, KernelTask } from './kernel-client'
 
 const now = new Date(2026, 11, 15, 15).getTime()
@@ -880,4 +885,77 @@ test('v0.10.0 两级指挥舱前端源码与 1px 细边框规整度静态守卫'
     assert.ok(tsx.includes(token), `canvas.tsx must include "${token}"`)
   }
   assert.ok(!/自有产品|外部甲方|私有仓/.test(tsx))
+})
+
+test('v1.0.0 连续只读工具微动作折叠合并、思考流单句保留与任务掌控分层', () => {
+  assert.equal(isReadOnlyMicroAction('执行 read_file：src/canvas.tsx'), true)
+  assert.equal(isReadOnlyMicroAction('正在调用工具 grep_search'), true)
+  assert.equal(isReadOnlyMicroAction('[工具] list_dir'), true)
+  assert.equal(isReadOnlyMicroAction('已完成登录页校验并跑通全部单测'), false)
+
+  const collapsed = collapseMicroActions([
+    { at: 1000, text: '执行 read_file：src/a.ts' },
+    { at: 2000, text: '执行 grep：src/b.ts' },
+    { at: 3000, text: '正在调用工具 list_dir' },
+    { at: 4000, text: '执行 read_file：src/c.ts' },
+    { at: 5000, text: '旧的思考：先查一下路由定义' },
+    { at: 6000, text: '最新思考：已定位到状态机锁释放问题，正在补单测' }
+  ], 3)
+  assert.equal(collapsed.length, 2)
+  assert.equal(collapsed[0].text, '最新思考：已定位到状态机锁释放问题，正在补单测')
+  assert.equal(collapsed[1].text, '已检索 4 个文件')
+  assert.equal(collapsed[1].at, 4000)
+
+  // CanvasHistory -> describeTask automatically collapses consecutive read-only progress notes
+  const history = new CanvasHistory()
+  let seq = 0
+  const push = (eventType: string, ts: number, payload = {}) => history.append([{
+    eventId: 'v1-' + (++seq), seq, eventType, payload, taskId: 't-noise', entityId: 't-noise', ts
+  }])
+  push('task.dispatched', now - 60_000, { provider: 'codex' })
+  push('execution.progress', now - 50_000, { message: '执行 read_file：src/worker.ts' })
+  push('execution.progress', now - 45_000, { message: '执行 grep：cancelTask' })
+  push('execution.progress', now - 40_000, { message: '执行 list_dir：src/' })
+  push('execution.progress', now - 30_000, { message: '早期思考：先看下架构' })
+  push('execution.progress', now - 10_000, { message: '已接入 V2 强停接口并准备跑全量测试' })
+  const described = describeTask({ ...task('t-noise', 'running', 'alpha'), updatedAt: now - 10_000 }, history.traces.get('t-noise'), now, false)
+  assert.equal(described.microActions?.[0].text, '已接入 V2 强停接口并准备跑全量测试')
+  assert.equal(described.microActions?.[1].text, '已检索 3 个文件')
+
+  // Control boundaries: all non-terminal kernel tasks can force-cancel; queued/rework_queued/paused can pin to top
+  for (const st of ['running', 'verifying', 'reviewing', 'queued', 'rework_queued', 'paused', 'needs_decision']) {
+    assert.equal(canForceCancelKernelTask({ source: 'kernel', status: st }), true)
+  }
+  assert.equal(canForceCancelKernelTask({ source: 'kernel', status: 'done' }), false)
+  assert.equal(canForceCancelKernelTask({ source: 'kernel', status: 'cancelled' }), false)
+  assert.equal(canForceCancelKernelTask({ source: 'ut', status: 'in_progress' }), false)
+
+  for (const st of ['queued', 'rework_queued', 'paused']) {
+    assert.equal(canReprioritizeKernelTask({ source: 'kernel', status: st }), true)
+  }
+  assert.equal(canReprioritizeKernelTask({ source: 'kernel', status: 'running' }), false)
+  assert.equal(canReprioritizeKernelTask({ source: 'session', status: 'paused' }), false)
+
+  // Mission Control strict visual layering: attention (decision + stalled) -> healthyRunning -> queued -> delivered
+  const decisionCard = describeTask({ ...task('t-dec', 'needs_decision', 'alpha'), updatedAt: now - 5_000 }, undefined, now, true)
+  const stalledCard = describeTask({ ...task('t-stalled', 'running', 'alpha'), updatedAt: now - 300_000 }, undefined, now, false)
+  const healthyCard = describeTask({ ...task('t-ok', 'running', 'alpha'), updatedAt: now - 5_000 }, undefined, now, false)
+  const queuedCard = describeTask({ ...task('t-q', 'queued', 'alpha'), updatedAt: now - 5_000 }, undefined, now, false)
+  const doneCard = describeTask({ ...task('t-done', 'done', 'alpha'), updatedAt: now - 5_000 }, undefined, now, false)
+  const layers = partitionCockpitTasks([doneCard, queuedCard, healthyCard, stalledCard, decisionCard])
+  assert.deepEqual(layers.attention.map(t => t.id), ['t-dec', 't-stalled'])
+  assert.deepEqual(layers.healthyRunning.map(t => t.id), ['t-ok'])
+  assert.deepEqual(layers.queued.map(t => t.id), ['t-q'])
+  assert.deepEqual(layers.delivered.map(t => t.id), ['t-done'])
+})
+
+test('v1.0.0 指挥舱源码守卫：移除灰掉禁用停验按钮、具备策略弹窗/真强停/置顶/信号时间线且无粗左彩条', () => {
+  const dir = fileURLToPath(new URL('.', import.meta.url))
+  const tsx = readFileSync(join(dir, 'canvas.tsx'), 'utf8')
+  const css = readFileSync(join(dir, 'canvas.css'), 'utf8')
+  assert.equal(tsx.includes('立刻停验重改（内核暂不支持）'), false, 'old disabled verify-stop button must be removed')
+  for (const token of ['停止任务', '正在清理进程组（≤6.5s）…', '⚡ 立刻停验重改', '置顶', '权限策略', '执行器硬红线', '风险升档路径', '控制与 Steer 记录', '极速信任', '平衡默认', '严格通宵', '需切流至编排器 V2 启用']) {
+    assert.ok(tsx.includes(token), `canvas.tsx must include "${token}"`)
+  }
+  assert.equal(/border-left\s*:\s*[3-9]px/i.test(css), false, 'canvas.css must never use thick colored left borders')
 })

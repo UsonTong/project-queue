@@ -1516,10 +1516,158 @@ export function createWorker(
       }
     }
 
+    async function resolveCanvasClient(): Promise<KernelClient | undefined> {
+      if (mode === 'bots') return undefined
+      if (canvasClient) return canvasClient
+      if (kernelClient) return kernelClient
+      try {
+        return await KernelClient.fromFile(kernelConfigPath, kernelFetch)
+      } catch {
+        return undefined
+      }
+    }
+
+    async function getPolicy() {
+      if (mode === 'bots') return { supported: false, message: '当前仅使用机器人数据，策略需在内核模式启用' }
+      const client = await resolveCanvasClient()
+      if (!client) return { supported: false, message: '编排内核暂未连接' }
+      try {
+        const policy = await client.getPolicy()
+        return { supported: true, policy }
+      } catch (error) {
+        if (error instanceof KernelHttpError && error.status === 404) {
+          return { supported: false, message: '需切流至编排器 V2 启用' }
+        }
+        throw error
+      }
+    }
+
+    function updatePolicy(input: PluginRequestInput<'canvas.updatePolicy'>) {
+      return interact('canvas/policy', async () => {
+        if (mode === 'bots') throw new Error('当前仅使用机器人数据，无法修改内核策略')
+        const client = await resolveCanvasClient()
+        if (!client) throw new Error('内核暂未连接，请刷新后重试')
+        const patch: PluginRequestInput<'canvas.updatePolicy'> = {}
+        if (input.trustMode !== undefined) {
+          if (!['trusted-fast', 'balanced', 'strict-unattended'].includes(input.trustMode)) {
+            throw new Error('不支持的信任档位')
+          }
+          patch.trustMode = input.trustMode
+        }
+        if (input.defaultProjectConcurrency !== undefined) {
+          const conc = Math.floor(Number(input.defaultProjectConcurrency))
+          if (!Number.isSafeInteger(conc) || conc < 1 || conc > 6) {
+            throw new Error('默认并发数必须为 1 到 6 之间的整数')
+          }
+          patch.defaultProjectConcurrency = conc
+        }
+        if (input.targets !== undefined) patch.targets = input.targets
+        if (input.riskPaths !== undefined) {
+          patch.riskPaths = [...new Set(input.riskPaths.map(p => str(p)).filter(Boolean))]
+        }
+        if (input.reason !== undefined && str(input.reason)) patch.reason = str(input.reason)
+        try {
+          const policy = await client.updatePolicy(patch)
+          return { supported: true, policy, message: '权限策略已更新并即时生效' }
+        } catch (error) {
+          if (error instanceof KernelHttpError && error.status === 404) {
+            return { supported: false, message: '需切流至编排器 V2 启用' }
+          }
+          throw error
+        }
+      })
+    }
+
+    async function taskSignals(input: PluginRequestInput<'canvas.taskSignals'>) {
+      const taskId = str(input.taskId)
+      if (!taskId) return { supported: false, signals: [], message: '缺少任务编号' }
+      const task = canvas?.projects.flatMap(p => p.tasks).find(t => t.id === taskId)
+      if (task && task.source && task.source !== 'kernel') {
+        return { supported: false, signals: [], message: '非内核任务暂不记录内核信号' }
+      }
+      const client = await resolveCanvasClient()
+      if (!client) return { supported: false, signals: [], message: '内核暂未连接' }
+      try {
+        const signals = await client.listTaskSignals(taskId)
+        signals.sort((a, b) => b.createdAt - a.createdAt)
+        return { supported: true, signals }
+      } catch (error) {
+        if (error instanceof KernelHttpError && error.status === 404) {
+          return { supported: false, signals: [], message: '需切流至编排器 V2 启用' }
+        }
+        throw error
+      }
+    }
+
+    function cancelTask(input: PluginRequestInput<'canvas.cancelTask'>) {
+      const taskId = str(input.taskId)
+      if (!taskId) throw new Error('缺少目标任务标识')
+      return interact('canvas/cancel/' + taskId, async () => {
+        const client = await resolveCanvasClient()
+        if (!client || mode === 'bots') throw new Error('内核暂未连接，请刷新后重试')
+        const reason = str(input.reason) || '用户在指挥舱手动强停'
+        try {
+          const res = await client.cancelTask(taskId, reason)
+          kernelWrites++
+          reading = undefined
+          canvas = undefined
+          canvasLedger = undefined
+          refreshAfterAction()
+          const sec = (res.elapsedMs / 1000).toFixed(1)
+          const parts = [
+            '已强停',
+            '进程组已清',
+            res.lockReleased ? '锁已释放' : '锁待人工复核',
+            res.worktreePreserved ? '现场已保留' : '现场已清理',
+            sec + 's'
+          ]
+          return { ...res, message: parts.join(' · ') }
+        } catch (error) {
+          if (error instanceof KernelHttpError && (error.status === 404 || error.status === 409)) {
+            throw new Error(error.status === 409
+              ? '当前运行的是旧版 V1 内核，运行态一键强停需切流至编排器 V2 启用'
+              : '未找到该任务或接口需切流至编排器 V2 启用')
+          }
+          throw error
+        }
+      })
+    }
+
+    function reprioritizeTask(input: PluginRequestInput<'canvas.reprioritizeTask'>) {
+      const taskId = str(input.taskId)
+      if (!taskId) throw new Error('缺少目标任务标识')
+      return interact('canvas/reprioritize/' + taskId, async () => {
+        const client = await resolveCanvasClient()
+        if (!client || mode === 'bots') throw new Error('内核暂未连接，请刷新后重试')
+        const payload = {
+          ...(input.priority !== undefined ? { priority: input.priority } : {}),
+          pinToTop: input.pinToTop !== false
+        }
+        try {
+          const res = await client.reprioritizeTask(taskId, payload)
+          kernelWrites++
+          reading = undefined
+          canvas = undefined
+          canvasLedger = undefined
+          refreshAfterAction()
+          return {
+            ...res,
+            message: res.position === 1 ? '已置顶至队列第 1 位' : `已调整至队列第 ${res.position} 位`
+          }
+        } catch (error) {
+          if (error instanceof KernelHttpError && error.status === 404) {
+            throw new Error('排队置顶需切流至编排器 V2 启用')
+          }
+          throw error
+        }
+      })
+    }
+
     function steerTask(input: PluginRequestInput<'canvas.steerTask'>) {
       const taskId = str(input.taskId)
       if (!taskId) throw new Error('缺少目标任务标识')
       const modeOpt = input.mode || 'steer'
+      const interruptVerify = input.interruptVerify === true || modeOpt === 'stop_verify'
       return interact('canvas/steer/' + taskId, async () => {
         if (modeOpt === 'clear_rework_guide') {
           delete reworkGuides[taskId]
@@ -1528,14 +1676,12 @@ export function createWorker(
           void publish().catch(() => {})
           return { message: '已清除下轮返工指引', mode: 'clear_rework_guide', savedGuide: null }
         }
-        if (modeOpt === 'stop_verify') {
-          // Verified in agent-kernel/src/state/state-machine.ts: verifying holds an active autopilot lease,
-          // and external HTTP /pause or /cancel always rejects with 409. Never fake success or kill processes.
-          throw new Error('当前内核验货持租锁，外部接口暂不支持安全强停；请改用「挂为下轮返工指引」')
-        }
-        const text = nonempty(input.text)
         const task = canvas?.projects.flatMap(p => p.tasks).find(t => t.id === taskId)
-        if (modeOpt === 'rework_guide' || (task?.source === 'kernel' && task.status === 'verifying')) {
+        const isKernelTask = task ? (!task.source || task.source === 'kernel') : Boolean(canvasLedger?.tasks.some(t => t.id === taskId))
+
+        // Local rework guide (explicit modeOpt === 'rework_guide' or verifying/reviewing without interruptVerify)
+        if (modeOpt === 'rework_guide') {
+          const text = nonempty(input.text)
           const savedGuide: CanvasReworkGuide = { text: short(text, 2000), updatedAt: clock() }
           reworkGuides[taskId] = savedGuide
           await enqueueWrite(persistReworkGuides)
@@ -1547,10 +1693,76 @@ export function createWorker(
             savedGuide
           }
         }
+
+        // V2 Kernel Steer & Stop-Verify path (direct POST /api/tasks/:id/steer, graceful fallback on V1 404)
+        if (isKernelTask && mode !== 'bots') {
+          const client = await resolveCanvasClient()
+          if (interruptVerify) {
+            const msgText = str(input.text) || '立即停验并置顶返工'
+            if (client) {
+              try {
+                const res = await client.steerTask(taskId, { message: msgText, mode: 'steer', interruptVerify: true })
+                kernelWrites++
+                reading = undefined
+                canvas = undefined
+                canvasLedger = undefined
+                refreshAfterAction()
+                return {
+                  message: '已立刻停验并置顶进入返工队列',
+                  mode: 'stop_verify',
+                  signalId: res.signalId,
+                  interruptVerify: true
+                }
+              } catch (error) {
+                if (error instanceof KernelHttpError && error.status === 404) {
+                  throw new Error('当前内核为旧版 V1，暂不支持安全强停验货（需切流至编排器 V2 启用）；请改用「挂为下轮返工指引」')
+                }
+                throw error
+              }
+            }
+            throw new Error('当前内核验货持租锁，外部接口暂不支持安全强停；请改用「挂为下轮返工指引」')
+          }
+
+          const text = nonempty(input.text)
+          if (task && (task.status === 'verifying' || task.status === 'reviewing') && !interruptVerify && input.mode === undefined) {
+            const savedGuide: CanvasReworkGuide = { text: short(text, 2000), updatedAt: clock() }
+            reworkGuides[taskId] = savedGuide
+            await enqueueWrite(persistReworkGuides)
+            canvas = undefined
+            void publish().catch(() => {})
+            return {
+              message: '已挂为下轮返工指引（若本次验货未过，拍板时可一键带入）',
+              mode: 'rework_guide',
+              savedGuide
+            }
+          }
+
+          const kernelMode: 'follow_up' | 'steer' = modeOpt === 'follow_up'
+            ? 'follow_up'
+            : input.interrupt === true ? 'steer' : 'follow_up'
+          if (client) {
+            try {
+              const res = await client.steerTask(taskId, { message: text, mode: kernelMode, interruptVerify: false })
+              return {
+                message: kernelMode === 'steer'
+                  ? '已发送【立刻打断改向】Steer 信号'
+                  : '已发送【温和插话（不打断）】Steer 信号',
+                mode: kernelMode,
+                signalId: res.signalId,
+                interruptVerify: false
+              }
+            } catch (error) {
+              // V1 kernel 404 -> gracefully fall back to dispatchId / terminal channel below.
+              if (!(error instanceof KernelHttpError) || error.status !== 404) throw error
+            }
+          }
+        }
+
+        const text = nonempty(input.text)
         if (!task) throw new Error('任务状态已变化，请刷新后重试')
         const interrupt = input.interrupt === true
 
-        // 1. Live dispatchId (kernel running worker or Bot Worker)
+        // 1. Live dispatchId (legacy V1 kernel fallback or Bot Worker)
         if (task.dispatchId) {
           const args = [
             'orchestration', 'send',
@@ -1563,7 +1775,8 @@ export function createWorker(
           if (!simulated) await deliver(args)
           return {
             message: interrupt ? '已发送【立刻打断改向】Steer 指令' : '已发送【温和插话（不打断）】Steer 指令',
-            mode: interrupt ? 'interrupt' : 'queue'
+            mode: interrupt ? 'interrupt' : 'queue',
+            degraded: isKernelTask || undefined
           }
         }
 
@@ -1725,6 +1938,11 @@ export function createWorker(
       handlePanel('canvas.quickAdd', quickAdd),
       handlePanel('canvas.taskLogs', taskLogs),
       handlePanel('canvas.steerTask', steerTask),
+      handlePanel('canvas.cancelTask', cancelTask),
+      handlePanel('canvas.reprioritizeTask', reprioritizeTask),
+      handlePanel('canvas.taskSignals', taskSignals),
+      handlePanel('canvas.getPolicy', () => getPolicy()),
+      handlePanel('canvas.updatePolicy', updatePolicy),
       handlePanel('canvas.openWorkspace', openWorkspace),
       handlePanel('canvas.openQueue', input => openQueue(input)),
       handlePanel('canvas.focusProject', input => {

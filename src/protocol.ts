@@ -392,15 +392,103 @@ export type CanvasTaskLogsResult = {
   message?: string
   fetchedAt: number
 }
+export type CanvasTrustMode = 'trusted-fast' | 'balanced' | 'strict-unattended'
+export type CanvasPolicy = {
+  version: number
+  trustMode: CanvasTrustMode
+  defaultProjectConcurrency: number
+  targets: {
+    preview: {
+      allowDeploy: boolean
+      allowedHosts: string[]
+      protectedPorts: number[]
+      protectedServices: string[]
+    }
+    production: {
+      allowDeploy: boolean
+      requireHumanApproval: boolean
+    }
+  }
+  hardDeny: string[]
+  riskPaths: string[]
+  projectRiskPaths: Record<string, string[]>
+  sessionGrants: unknown[]
+}
+export type CanvasPolicyPatch = {
+  trustMode?: CanvasTrustMode
+  defaultProjectConcurrency?: number
+  targets?: {
+    preview?: Partial<CanvasPolicy['targets']['preview']>
+    production?: Partial<CanvasPolicy['targets']['production']>
+  }
+  riskPaths?: string[]
+  reason?: string
+}
+export type CanvasPolicyResponse = {
+  supported: boolean
+  policy?: CanvasPolicy
+  message?: string
+}
+export type CanvasUpdatePolicyResponse = {
+  supported: boolean
+  policy?: CanvasPolicy
+  message: string
+}
+export type CanvasTaskSignal = {
+  id: string
+  taskId: string
+  kind: string
+  payload: unknown
+  status: string
+  createdAt: number
+  deliveredAt: number | null
+  result: unknown
+}
+export type CanvasTaskSignalsRequest = { taskId: string }
+export type CanvasTaskSignalsResult = {
+  supported: boolean
+  signals: CanvasTaskSignal[]
+  message?: string
+}
+export type CanvasCancelTaskRequest = {
+  taskId: string
+  reason?: string
+}
+export type CanvasCancelTaskResult = {
+  id: string
+  status: 'cancelled'
+  terminatedPids: number[]
+  lockReleased: boolean
+  indexLockCleaned: boolean
+  worktreePreserved: boolean
+  elapsedMs: number
+  message: string
+}
+export type CanvasReprioritizeTaskRequest = {
+  taskId: string
+  priority?: number
+  pinToTop?: boolean
+}
+export type CanvasReprioritizeTaskResult = {
+  taskId: string
+  position: number
+  priority: number
+  queueOrder: number
+  message: string
+}
 export type CanvasSteerTaskRequest = {
   taskId: string
   text: string
   interrupt?: boolean
-  mode?: 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify'
+  interruptVerify?: boolean
+  mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify'
 }
 export type CanvasSteerTaskResult = {
   message: string
   mode: string
+  signalId?: string
+  interruptVerify?: boolean
+  degraded?: boolean
   savedGuide?: CanvasReworkGuide | null
 }
 export type CanvasOpenWorkspaceRequest = {
@@ -422,6 +510,11 @@ declare module 'orca' {
     'canvas.quickAdd': { input: CanvasQuickAddRequest; output: CanvasQuickAddResult }
     'canvas.taskLogs': { input: CanvasTaskLogsRequest; output: CanvasTaskLogsResult }
     'canvas.steerTask': { input: CanvasSteerTaskRequest; output: CanvasSteerTaskResult }
+    'canvas.cancelTask': { input: CanvasCancelTaskRequest; output: CanvasCancelTaskResult }
+    'canvas.reprioritizeTask': { input: CanvasReprioritizeTaskRequest; output: CanvasReprioritizeTaskResult }
+    'canvas.taskSignals': { input: CanvasTaskSignalsRequest; output: CanvasTaskSignalsResult }
+    'canvas.getPolicy': { input: undefined; output: CanvasPolicyResponse }
+    'canvas.updatePolicy': { input: CanvasPolicyPatch; output: CanvasUpdatePolicyResponse }
     'canvas.openWorkspace': { input: CanvasOpenWorkspaceRequest; output: CanvasOpenWorkspaceResult }
     'canvas.openChat': { input: { projectId: string; botName?: string; chatId?: string }; output: { message: string } }
     'canvas.openQueue': { input: CanvasOpenQueueRequest; output: { message: string; opened?: boolean; focused?: boolean } }
