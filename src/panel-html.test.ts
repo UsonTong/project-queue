@@ -472,15 +472,24 @@ test('内核决策卡正面清洗机器参数并翻译英文门禁，原始分�
   assert.doesNotMatch(root.innerHTML, /<details class="techDetails" open/)
 })
 
-test('待处理队列快捷键改为 Alt+1-9 / Alt+G / Alt+S 防误触，裸单键与 Ctrl 组合键均不触发', async () => {
+test('待处理队列快捷键改为宿主零冲突的 Alt+Shift+1-9 / G / S，兼容输入框无选区焦点并防误触', async () => {
   const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
   assert.ok(script)
   const root = { innerHTML: '' }
   let keydown!: (event: Record<string, unknown>) => void
+  let keydownCapture = false
+  let click!: (event: Record<string, unknown>) => void
   const clicked: string[] = []
+  const requests: unknown[][] = []
   const panel = runInNewContext(script + '\n({ loadView, ui });', {
     document: {
-      addEventListener(name: string, fn: typeof keydown) { if (name === 'keydown') keydown = fn },
+      addEventListener(name: string, fn: (event: Record<string, unknown>) => void, options?: unknown) {
+        if (name === 'keydown') {
+          keydown = fn
+          keydownCapture = options === true
+        }
+        if (name === 'click') click = fn
+      },
       getElementById: (id: string) => id === 'app' ? root : null,
       querySelector(selector: string) {
         return { disabled: false, click() { clicked.push(selector) } }
@@ -491,19 +500,22 @@ test('待处理队列快捷键改为 Alt+1-9 / Alt+G / Alt+S 防误触，裸单�
         on() {},
         plugin: {
           on() {},
-          request: () => Promise.resolve({
-            tab: 'queue', activeCount: 2, page: 0, projects: [],
-            activeQueue: [
-              {
-                source: 'kernel', decisionId: 'd-key', number: -1, title: '方案确认',
-                question: '选哪一个？', summary: '背景', projectName: '示例项目',
-                kind: 'decide', at: 0, grillWaiting: false,
-                replies: [{ label: '方案 A', recommended: true }, { label: '方案 B', recommended: false }],
-                decisionCount: 1
-              },
-              { source: 'bot', number: 2, projectName: '下一个项目', question: '下一题' }
-            ]
-          })
+          request: (name: string, input?: unknown) => {
+            requests.push([name, input])
+            return Promise.resolve({
+              tab: 'queue', activeCount: 2, page: 0, projects: [],
+              activeQueue: [
+                {
+                  source: 'kernel', decisionId: 'd-key', number: -1, title: '方案确认',
+                  question: '选哪一个？', summary: '背景', projectName: '示例项目',
+                  kind: 'decide', at: 0, grillWaiting: false,
+                  replies: [{ label: '方案 A', recommended: true }, { label: '方案 B', recommended: false }],
+                  decisionCount: 1
+                },
+                { source: 'bot', number: 2, projectName: '下一个项目', question: '下一题' }
+              ]
+            })
+          }
         }
       }
     },
@@ -511,15 +523,17 @@ test('待处理队列快捷键改为 Alt+1-9 / Alt+G / Alt+S 防误触，裸单�
   })
   await panel.loadView()
 
-  // 底栏提示文案已切换为 Alt 组合键
-  assert.match(root.innerHTML, /<span class="kbd">Alt\+1-9<\/span>选/)
-  assert.match(root.innerHTML, /<span class="kbd">Alt\+G<\/span>盘一盘/)
-  assert.match(root.innerHTML, /<span class="kbd">Alt\+S<\/span>跳过/)
+  // 捕获阶段注册，且底栏提示文案与实际按键 100% 一致
+  assert.equal(keydownCapture, true)
+  assert.match(root.innerHTML, /<span class="kbd">Alt\+Shift\+1-9<\/span>选/)
+  assert.match(root.innerHTML, /<span class="kbd">Alt\+Shift\+G<\/span>盘一盘/)
+  assert.match(root.innerHTML, /<span class="kbd">Alt\+Shift\+S<\/span>跳过/)
 
   const fire = (init: Record<string, unknown>) => {
     let prevented = false
     keydown({
       key: '', code: '', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false,
+      repeat: false, isComposing: false,
       target: { tagName: 'BODY' },
       preventDefault() { prevented = true },
       ...init
@@ -527,31 +541,64 @@ test('待处理队列快捷键改为 Alt+1-9 / Alt+G / Alt+S 防误触，裸单�
     return prevented
   }
 
-  // 裸单键 1 / g / s 与 Ctrl 组合键均不得触发队列操作
+  // 裸单键、被宿主拦截的 Alt+1/Ctrl+1、冲突键 Ctrl+Shift+G/S、编辑键 Ctrl+C/V/A/Z 均不得触发队列操作
   for (const ev of [
     { key: '1', code: 'Digit1' },
     { key: 'g', code: 'KeyG' },
     { key: 'G', code: 'KeyG' },
     { key: 's', code: 'KeyS' },
     { key: 'S', code: 'KeyS' },
+    { key: '1', code: 'Digit1', altKey: true },
+    { key: 'g', code: 'KeyG', altKey: true },
+    { key: 's', code: 'KeyS', altKey: true },
     { key: '1', code: 'Digit1', ctrlKey: true },
     { key: 's', code: 'KeyS', ctrlKey: true },
     { key: 'g', code: 'KeyG', ctrlKey: true },
-    { key: '1', code: 'Digit1', altKey: true, ctrlKey: true }
+    { key: '!', code: 'Digit1', ctrlKey: true, shiftKey: true },
+    { key: 'G', code: 'KeyG', ctrlKey: true, shiftKey: true },
+    { key: 'S', code: 'KeyS', ctrlKey: true, shiftKey: true },
+    { key: '1', code: 'Digit1', altKey: true, ctrlKey: true },
+    { key: 'c', code: 'KeyC', ctrlKey: true, target: { tagName: 'TEXTAREA', selectionStart: 0, selectionEnd: 2 } },
+    { key: 'v', code: 'KeyV', ctrlKey: true, target: { tagName: 'TEXTAREA', selectionStart: 0, selectionEnd: 0 } },
+    { key: 'a', code: 'KeyA', ctrlKey: true, target: { tagName: 'TEXTAREA', selectionStart: 0, selectionEnd: 0 } },
+    { key: 'z', code: 'KeyZ', ctrlKey: true, target: { tagName: 'TEXTAREA', selectionStart: 0, selectionEnd: 0 } },
+    // 输入法组合态、长按连发、以及输入框已选文字时均不误触
+    { key: '!', code: 'Digit1', altKey: true, shiftKey: true, isComposing: true },
+    { key: '!', code: 'Digit1', altKey: true, shiftKey: true, repeat: true },
+    { key: '!', code: 'Digit1', altKey: true, shiftKey: true, target: { tagName: 'TEXTAREA', selectionStart: 1, selectionEnd: 4 } }
   ]) {
     assert.equal(fire(ev), false)
   }
   assert.deepEqual(clicked, [])
 
-  // Alt+1（兼容 e.key 与 e.code Digit1）、Alt+G、Alt+S 正确触发且 preventDefault
-  assert.equal(fire({ key: '1', code: 'Digit1', altKey: true }), true)
-  assert.equal(fire({ key: '¡', code: 'Digit2', altKey: true }), true)
-  assert.equal(fire({ key: 'g', code: 'KeyG', altKey: true }), true)
-  assert.equal(fire({ key: 'S', code: 'KeyS', altKey: true }), true)
+  // Alt+Shift+1（Windows Shift 符号 '!' + Digit1）、Alt+Shift+2（Numpad2）、Alt+Shift+G、Alt+Shift+S 均正确触发
+  assert.equal(fire({ key: '!', code: 'Digit1', altKey: true, shiftKey: true }), true)
+  assert.equal(fire({ key: 'ArrowDown', code: 'Numpad2', altKey: true, shiftKey: true }), true)
+  assert.equal(fire({ key: 'G', code: 'KeyG', altKey: true, shiftKey: true }), true)
+  assert.equal(fire({ key: 'S', code: 'KeyS', altKey: true, shiftKey: true }), true)
+  // 焦点停留在输入框里但未选文字时，Alt+Shift 组合键同样稳定生效
+  const idleTextarea = { tagName: 'TEXTAREA', selectionStart: 3, selectionEnd: 3 }
+  assert.equal(fire({ key: '!', code: 'Digit1', altKey: true, shiftKey: true, target: idleTextarea }), true)
+  assert.equal(fire({ key: 'G', code: 'KeyG', altKey: true, shiftKey: true, target: idleTextarea }), true)
+  assert.equal(fire({ key: 'S', code: 'KeyS', altKey: true, shiftKey: true, target: idleTextarea }), true)
   assert.deepEqual(clicked, [
     '[data-act="choose"][data-num="-1"][data-opt="0"]',
     '[data-act="choose"][data-num="-1"][data-opt="1"]',
     '[data-act="grill-item"][data-num="-1"]',
+    '[data-act="defer"][data-num="-1"]',
+    '[data-act="choose"][data-num="-1"][data-opt="0"]',
+    '[data-act="grill-item"][data-num="-1"]',
     '[data-act="defer"][data-num="-1"]'
   ])
+
+  // 核对鼠标点击选项（包括点击序号徽章本身）也能正常提交对应选项
+  click({
+    target: {
+      closest: (selector: string) => selector === '[data-act]'
+        ? { dataset: { act: 'choose', num: '-1', opt: '0' } }
+        : null
+    }
+  })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.ok(requests.some(([name, input]) => name === 'queue.respond' && (input as { responseText?: string })?.responseText === '方案 A'))
 })

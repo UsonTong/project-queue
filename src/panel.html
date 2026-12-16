@@ -1685,9 +1685,9 @@ function renderQueueView(s) {
     <div class="q-foot">
       <span>${next ? `下一条 · ${esc(next.projectName)}` : '最后一条'}</span>
       <div class="shortcuts">
-        ${!cur.grillWaiting ? '<span><span class="kbd">Alt+1-9</span>选</span>' : ''}
-        ${(cur.kind === 'decide' || cur.source === 'kernel') && !cur.grillWaiting ? '<span><span class="kbd">Alt+G</span>盘一盘</span>' : ''}
-        ${s.activeCount > 1 ? '<span><span class="kbd">Alt+S</span>跳过</span>' : ''}
+        ${!cur.grillWaiting ? '<span><span class="kbd">Alt+Shift+1-9</span>选</span>' : ''}
+        ${(cur.kind === 'decide' || cur.source === 'kernel') && !cur.grillWaiting ? '<span><span class="kbd">Alt+Shift+G</span>盘一盘</span>' : ''}
+        ${s.activeCount > 1 ? '<span><span class="kbd">Alt+Shift+S</span>跳过</span>' : ''}
       </div>
     </div>
   </div>`;
@@ -2532,6 +2532,8 @@ document.addEventListener('input', (e) => {
   }
 });
 
+const SHIFT_DIGITS = { '!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9' };
+
 document.addEventListener('keydown', (e) => {
   const t = e.target;
   const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA');
@@ -2587,19 +2589,25 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (typing || ui.busy || e.metaKey || e.ctrlKey) return;
+  if (ui.busy || e.metaKey || e.ctrlKey) return;
 
-  if (e.altKey) {
+  if (e.altKey && e.shiftKey) {
+    if (e.repeat || e.isComposing || ui.omOpen || ui.ddOpen) return;
     if (ui.tab !== 'queue' || !ui.view || !ui.view.activeQueue || !ui.view.activeQueue[0]) return;
+    const hasSelection = typing && typeof t.selectionStart === 'number' && typeof t.selectionEnd === 'number' && t.selectionStart !== t.selectionEnd;
+    if (hasSelection) return;
     const cur = ui.view.activeQueue[0];
     const keyLower = typeof e.key === 'string' ? e.key.toLowerCase() : '';
     const code = typeof e.code === 'string' ? e.code : '';
-    const digitMatch = /^[1-9]$/.test(e.key || '') ? e.key : (code.match(/^Digit([1-9])$/)?.[1] || '');
-    if ((keyLower === 's' || code === 'KeyS') && ui.view.activeCount > 1) {
+    const digitMatch = code.match(/^(?:Digit|Numpad)([1-9])$/)?.[1]
+      || (/^[1-9]$/.test(e.key || '') ? e.key : '')
+      || SHIFT_DIGITS[e.key]
+      || '';
+    if ((code === 'KeyS' || keyLower === 's') && ui.view.activeCount > 1) {
       e.preventDefault();
       const btn = document.querySelector(`[data-act="defer"][data-num="${cur.number}"]`);
       if (btn && !btn.disabled) btn.click();
-    } else if ((keyLower === 'g' || code === 'KeyG') && (cur.kind === 'decide' || cur.source === 'kernel') && !cur.grillWaiting) {
+    } else if ((code === 'KeyG' || keyLower === 'g') && (cur.kind === 'decide' || cur.source === 'kernel') && !cur.grillWaiting) {
       e.preventDefault();
       const btn = document.querySelector(`[data-act="grill-item"][data-num="${cur.number}"]`);
       if (btn && !btn.disabled) btn.click();
@@ -2618,6 +2626,8 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
+  if (typing || e.altKey || e.isComposing) return;
+
   if (e.key === '/' && ui.tab !== 'models') {
     e.preventDefault();
     if (ui.tab === 'projects') {
@@ -2632,7 +2642,7 @@ document.addEventListener('keydown', (e) => {
     const btn = document.querySelector('[data-act="refresh"]');
     if (btn && !btn.disabled) btn.click();
   }
-});
+}, true);
 
 window.orca.plugin.on('queue.updated', (upd) => { void acceptUpdate(upd); });
 window.orca.plugin.on('queue.focus', () => {
@@ -2642,6 +2652,7 @@ window.orca.plugin.on('queue.focus', () => {
   ui.selectedTab = 'queue';
   ui.returnTab = null;
   ui.error = '';
+  if (typeof window.focus === 'function') window.focus();
   void loadView().catch(err => { ui.error = String(err); render(); });
 });
 window.orca.on('theme', () => { render(); });
