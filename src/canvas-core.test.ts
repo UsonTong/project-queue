@@ -10,9 +10,9 @@ import { arrange, CARD_GAP_X, CARD_H, CARD_W, COMPACT_H, computeSafeViewport, FO
 import { aggregate, emptySources, localState } from './queue-core'
 import {
   actionsFor, ADHOC_LANE_ID, ADHOC_LANE_NAME, canForceCancelKernelTask, canReprioritizeKernelTask, canvasState,
-  CanvasHistory, collapseMicroActions, describeTask, isBotHomeWorktree, isProbeTask, isReadOnlyMicroAction,
-  parseVerdictEvidence, partitionCockpitTasks, sanitizeReviewSummary, STALL_THRESHOLD_MS, stripAnsi,
-  summarizeDecisionReason, summarizeWaitingNote
+  CanvasHistory, collapseMicroActions, describeHardDeny, describeTask, HARD_DENY_EXACT_ZH, isBotHomeWorktree,
+  isProbeTask, isReadOnlyMicroAction, parseVerdictEvidence, partitionCockpitTasks, resolveTaskWorkflowMode,
+  sanitizeReviewSummary, STALL_THRESHOLD_MS, stripAnsi, summarizeDecisionReason, summarizeWaitingNote
 } from './canvas-core'
 import type { KernelDecision, KernelProject, KernelTask } from './kernel-client'
 
@@ -958,4 +958,66 @@ test('v1.0.0 指挥舱源码守卫：移除灰掉禁用停验按钮、具备策�
     assert.ok(tsx.includes(token), `canvas.tsx must include "${token}"`)
   }
   assert.equal(/border-left\s*:\s*[3-9]px/i.test(css), false, 'canvas.css must never use thick colored left borders')
+})
+
+test('v1.0.0 第3棒：6条精准硬红线映射、三档工作流模式、DAG blockedBy 标注与跨工作区文件碰撞透传', () => {
+  assert.equal(Object.keys(HARD_DENY_EXACT_ZH).length, 6)
+  assert.equal(describeHardDeny('halo_order_accept'), '严禁 halo-sfc 真机自动接单（头号业务红线）')
+  assert.equal(describeHardDeny('infra_chassis_43'), '禁止触碰 43 机底层 18327 中转与 Caddy / Orca 反代')
+  assert.equal(describeHardDeny('external_irreversible_publish'), '禁止未经人工确认执行微信提审、发客户终稿或强推公开仓')
+  assert.equal(describeHardDeny('outside_workspace_delete'), '禁止删除任务工作区之外的宿主机目录与文件')
+  assert.equal(describeHardDeny('destructive_db_drop'), '禁止对生产数据库执行 DROP / TRUNCATE 破坏性操作')
+  assert.equal(describeHardDeny('credential_exfil'), '禁止读取或外传 SSH 密钥、凭据与敏感环境变量')
+
+  // Three-tier workflowMode resolution & blockedBy propagation
+  assert.equal(resolveTaskWorkflowMode({ projectId: 'adhoc' }), 'v0_direct')
+  assert.equal(resolveTaskWorkflowMode({ projectId: 'alpha', spec: { verifyProfile: 'fast' } }), 'v0_direct')
+  assert.equal(resolveTaskWorkflowMode({ projectId: 'alpha', spec: { workflowMode: 'v2_guarded' } }), 'v2_guarded')
+  assert.equal(resolveTaskWorkflowMode({ projectId: 'alpha' }), 'v1_standard')
+
+  const joinTask: KernelTask = {
+    ...task('t-join', 'queued', 'alpha'),
+    title: '汇总并发布 43 机预览',
+    workflowMode: 'v2_guarded',
+    blockedBy: ['t-child-1', 't-child-2']
+  }
+  const dJoin = describeTask(joinTask, undefined, now, false)
+  assert.equal(dJoin.workflowMode, 'v2_guarded')
+  assert.deepEqual(dJoin.blockedBy, ['t-child-1', 't-child-2'])
+  assert.match(dJoin.detail, /等待前置 2 单/)
+
+  // Cross-worktree collisions attach to owning project and root state
+  const state = canvasState({
+    projects: [project('alpha'), project('beta')],
+    tasks: [task('t-a1', 'running', 'alpha'), task('t-a2', 'running', 'alpha'), joinTask],
+    decisions: []
+  }, new CanvasHistory(), now, [], {
+    collisions: [
+      { projectId: 'alpha', file: 'src/api/server.ts', taskIds: ['t-a1', 't-a2'], detectedAt: now - 5_000 }
+    ]
+  })
+  assert.equal(state.collisions?.length, 1)
+  const alpha = state.projects.find(p => p.id === 'alpha')!
+  const beta = state.projects.find(p => p.id === 'beta')!
+  assert.equal(alpha.collisions?.length, 1)
+  assert.equal(alpha.collisions?.[0].file, 'src/api/server.ts')
+  assert.equal(beta.collisions, undefined)
+
+  // Static guard for Wave 3 UI tokens
+  const dir = fileURLToPath(new URL('.', import.meta.url))
+  const tsx = readFileSync(join(dir, 'canvas.tsx'), 'utf8')
+  for (const token of [
+    '严禁 halo-sfc 真机自动接单（头号业务红线）',
+    '禁止触碰 43 机底层 18327 中转与 Caddy / Orca 反代',
+    'V0 快单（免二审快跑）',
+    'V2 重装（双保盲审）',
+    '⏳ 等待前置',
+    '⚠️ 文件碰撞',
+    '同时沉淀为项目短规则',
+    '交付产物与证据',
+    '受保护端口',
+    '受保护服务'
+  ]) {
+    assert.ok(tsx.includes(token), `canvas.tsx must include "${token}"`)
+  }
 })

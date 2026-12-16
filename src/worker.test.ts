@@ -2076,6 +2076,175 @@ test('v1.0.0 旧版 V1 内核 404/409 优雅降级，绝不崩溃并提示需切
     await assert.rejects(w.request('canvas.reprioritizeTask', { taskId: '普通排队', pinToTop: true }), /需切流至编排器 V2 启用/)
     await assert.rejects(w.request('canvas.cancelTask', { taskId: '正在施工' }), /需切流至编排器 V2 启用/)
     await assert.rejects(w.request('canvas.steerTask', { taskId: '正在施工', text: '停验', interruptVerify: true }), /需切流至编排器 V2 启用/)
+
+    // Wave 3 endpoints gracefully degrade on legacy V1 404
+    const state = await w.request('canvas.refresh')
+    assert.equal(state.connected, true)
+    assert.equal(state.collisions, undefined)
+
+    const rules = await w.request('canvas.projectRules', { projectId: 'k-alpha' })
+    assert.equal(rules.supported, false)
+    assert.deepEqual(rules.rules, [])
+    assert.match(rules.message || '', /需切流至编排器 V2 启用/)
+
+    const addRule = await w.request('canvas.addProjectRule', { projectId: 'k-alpha', rule: '禁止修改生产配置' })
+    assert.equal(addRule.supported, false)
+    assert.match(addRule.message, /需切流至编排器 V2 启用/)
+
+    const arts = await w.request('canvas.taskArtifacts', { taskId: '正在施工' })
+    assert.equal(arts.supported, false)
+    assert.deepEqual(arts.artifacts, [])
+
+    // Fanout with joinTaskTitle on V1 404 gracefully degrades to addTask + dependsOn
+    const degradedFanout = await w.request('canvas.batchDispatch', {
+      projectId: 'k-alpha',
+      mode: 'list',
+      sequential: false,
+      workflowMode: 'v2_guarded',
+      tasks: [{ title: '并行子单 A' }, { title: '并行子单 B' }],
+      joinTaskTitle: '汇总并发布 43 机预览'
+    })
+    assert.equal(degradedFanout.degraded, true)
+    assert.equal(degradedFanout.count, 3)
+    assert.equal(degradedFanout.taskIds.length, 2)
+    assert.ok(degradedFanout.joinTaskId)
+    assert.match(degradedFanout.message, /兼容入队/)
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
+test('v1.0.0 第3棒 V2 全链路：DAG 扇出汇聚、adhoc 无仓草稿、文件碰撞预警、Steer 反哺短规则与结构化产物清单', async () => {
+  const kernel = fakeKernelV2()
+  const now = Date.now()
+  const rulesByProject = new Map<string, { id: string; projectId: string; rule: string; source?: string; taskId?: string; createdAt: number }[]>([
+    ['k-alpha', [{ id: 'rule-init', projectId: 'k-alpha', rule: '修改接口签名必须同步更新前端调用', source: 'steer', createdAt: now - 60_000 }]]
+  ])
+  const artifactsByTask = new Map<string, { id: string; taskId: string; kind: string; summary: string; uri: string; sizeBytes: number; createdAt: number }[]>([
+    ['正在施工', [
+      { id: 'art-1', taskId: '正在施工', kind: 'preview_url', summary: '43 机预览已就绪', uri: 'http://43.142.38.41:8088/preview', sizeBytes: 0, createdAt: now - 30_000 },
+      { id: 'art-2', taskId: '正在施工', kind: 'handoff_checkpoint', summary: 'Codex 完成后端并交接给 Antigravity 联调', uri: 'handoff://ctx-99', sizeBytes: 1840, createdAt: now - 15_000 }
+    ]]
+  ])
+  const collisions = [
+    { projectId: 'k-alpha', file: 'src/api/server.ts', taskIds: ['正在施工', '普通排队'], detectedAt: now - 5_000 }
+  ]
+  const wave3Seen: { route: string; body: Record<string, unknown> }[] = []
+
+  const wave3Fetcher: typeof fetch = async (input, init) => {
+    const address = new URL(String(input))
+    const method = init?.method ?? 'GET'
+    const route = method + ' ' + address.pathname
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+    wave3Seen.push({ route, body })
+
+    if (route === 'GET /api/collisions') {
+      return Response.json({ collisions })
+    }
+    if (route === 'POST /api/workflows/fanout') {
+      const items = (body.tasks as Record<string, unknown>[]) ?? []
+      const taskIds = items.map((_, i) => `fan-child-${i + 1}`)
+      const joinTaskId = body.joinTask ? 'fan-join-1' : null
+      return Response.json({
+        batchId: 'batch-wave3',
+        projectId: body.projectId || 'adhoc',
+        taskIds,
+        joinTaskId,
+        edges: taskIds.map(id => ({ fromTaskId: id, toTaskId: joinTaskId, kind: 'depends_on', joinPolicy: 'all' }))
+      }, { status: 201 })
+    }
+    const parts = address.pathname.split('/')
+    const id = decodeURIComponent(parts[3] ?? '')
+    if (parts[2] === 'projects' && parts[4] === 'rules' && method === 'GET') {
+      return Response.json({ rules: rulesByProject.get(id) ?? [] })
+    }
+    if (parts[2] === 'projects' && parts[4] === 'rules' && method === 'POST') {
+      const saved = {
+        id: 'rule-' + Date.now(),
+        projectId: id,
+        rule: String(body.rule ?? ''),
+        source: typeof body.source === 'string' ? body.source : 'cockpit',
+        taskId: typeof body.taskId === 'string' ? body.taskId : undefined,
+        createdAt: Date.now()
+      }
+      rulesByProject.set(id, [saved, ...(rulesByProject.get(id) ?? [])])
+      return Response.json(saved, { status: 201 })
+    }
+    if (parts[2] === 'tasks' && parts[4] === 'artifacts' && method === 'GET') {
+      return Response.json(artifactsByTask.get(id) ?? [])
+    }
+    return kernel.fetcher(input, init)
+  }
+
+  const w = await mountWorker(createTestWorker(async args => {
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    return emptySources()
+  }, { kernelFetch: wave3Fetcher }), { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    // 1. Collisions silently fetched and mounted on project
+    const state = await w.request('canvas.getState')
+    assert.equal(state.collisions?.length, 1)
+    const alpha = state.projects.find(p => p.kernelProjectId === 'k-alpha')!
+    assert.equal(alpha.collisions?.length, 1)
+    assert.equal(alpha.collisions?.[0].file, 'src/api/server.ts')
+
+    // 2. Atomic DAG fanout with joinTask + v2_guarded mode
+    const fan = await w.request('canvas.batchDispatch', {
+      projectId: 'k-alpha',
+      mode: 'list',
+      sequential: false,
+      workflowMode: 'v2_guarded',
+      tasks: [{ title: '并行后端改造' }, { title: '并行前端改造' }],
+      joinTaskTitle: '汇总并发布 43 机预览'
+    })
+    assert.equal(fan.count, 3)
+    assert.deepEqual(fan.taskIds, ['fan-child-1', 'fan-child-2'])
+    assert.equal(fan.joinTaskId, 'fan-join-1')
+    assert.equal(fan.batchId, 'batch-wave3')
+    assert.match(fan.message, /原子扇出 2 条并行任务 \+ 1 条汇聚任务/)
+    const fanCall = wave3Seen.find(c => c.route === 'POST /api/workflows/fanout')!
+    assert.equal((fanCall.body.tasks as Record<string, unknown>[])[0].workflowMode, 'v2_guarded')
+    assert.equal((fanCall.body.joinTask as Record<string, unknown>).title, '汇总并发布 43 机预览')
+
+    // 3. Adhoc scratch dispatch without business repo
+    const adhocRes = await w.request('canvas.batchDispatch', {
+      projectId: 'adhoc',
+      mode: 'list',
+      sequential: false,
+      workflowMode: 'v0_direct',
+      workspaceKind: 'scratch',
+      tasks: [{ title: '整理竞品调研草稿' }]
+    })
+    assert.equal(adhocRes.count, 1)
+    const adhocAdd = kernel.seen.filter(c => c.route === 'POST /api/tasks').at(-1)!
+    assert.equal(adhocAdd.body.projectId, 'adhoc')
+    assert.equal(adhocAdd.body.workspaceKind, 'scratch')
+    assert.equal(adhocAdd.body.workflowMode, 'v0_direct')
+
+    // 4. Steer with saveAsRule persists short rule without blocking Steer
+    const steerRes = await w.request('canvas.steerTask', {
+      taskId: '正在施工',
+      text: '所有预览端口严格避开 18327',
+      mode: 'follow_up',
+      saveAsRule: true,
+      projectId: 'k-alpha'
+    })
+    assert.equal(steerRes.mode, 'follow_up')
+    assert.equal(steerRes.ruleSaved, true)
+    assert.match(steerRes.message, /已沉淀为项目短规则/)
+
+    const rules = await w.request('canvas.projectRules', { projectId: 'k-alpha' })
+    assert.equal(rules.supported, true)
+    assert.equal(rules.rules.length, 2)
+    assert.equal(rules.rules[0].rule, '所有预览端口严格避开 18327')
+
+    // 5. Task structured artifacts (including preview_url & handoff_checkpoint)
+    const arts = await w.request('canvas.taskArtifacts', { taskId: '正在施工' })
+    assert.equal(arts.supported, true)
+    assert.equal(arts.artifacts.length, 2)
+    assert.ok(arts.artifacts.some(a => a.kind === 'handoff_checkpoint'))
+    assert.ok(arts.artifacts.some(a => a.kind === 'preview_url' && a.uri.includes('43.142.38.41')))
   } finally {
     await w.deactivate()
     kernel.cleanup()

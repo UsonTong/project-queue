@@ -1,14 +1,50 @@
 import type { KernelDecision, KernelEvent, KernelLedger, KernelTask, KernelVerdictEvidence } from './kernel-client'
 import type {
-  CanvasAction, CanvasCheckItem, CanvasCommandStats, CanvasDecisionInfo, CanvasMicroAction, CanvasProject,
-  CanvasReviewInfo, CanvasReworkGuide, CanvasSource, CanvasStageItem, CanvasState, CanvasTask, CanvasTaskSpec,
-  CanvasWorkerSummary, Project, VerifyProfile
+  CanvasAction, CanvasCheckItem, CanvasCollision, CanvasCommandStats, CanvasDecisionInfo, CanvasMicroAction,
+  CanvasProject, CanvasReviewInfo, CanvasReworkGuide, CanvasSource, CanvasStageItem, CanvasState, CanvasTask,
+  CanvasTaskSpec, CanvasWorkerSummary, Project, VerifyProfile, WorkflowMode
 } from './protocol'
 import { belongsTo, kernelReplies, object, parseQuestion, rows, short, str, type Row } from './queue-core.ts'
 
 export const STALL_THRESHOLD_MS = 180_000
 export const ADHOC_LANE_ID = 'lane/adhoc'
 export const ADHOC_LANE_NAME = '本机 / 临时任务'
+
+export const HARD_DENY_EXACT_ZH: Record<string, string> = {
+  halo_order_accept: '严禁 halo-sfc 真机自动接单（头号业务红线）',
+  infra_chassis_43: '禁止触碰 43 机底层 18327 中转与 Caddy / Orca 反代',
+  external_irreversible_publish: '禁止未经人工确认执行微信提审、发客户终稿或强推公开仓',
+  outside_workspace_delete: '禁止删除任务工作区之外的宿主机目录与文件',
+  destructive_db_drop: '禁止对生产数据库执行 DROP / TRUNCATE 破坏性操作',
+  credential_exfil: '禁止读取或外传 SSH 密钥、凭据与敏感环境变量'
+}
+const HARD_DENY_FALLBACK_ZH: [RegExp, string][] = [
+  [/git.*push.*force|force[-_\s]?push/i, '禁止强推主分支与覆盖公共提交历史'],
+  [/prod.*deploy|deploy.*prod|production/i, '禁止未经人工确认直接发布生产环境'],
+  [/rm[-_\s]+rf|destructive|wipe|format|drop[-_\s]?table/i, '禁止破坏性批量删库、删目录或清盘命令'],
+  [/secret|credential|token|env|key|exfil/i, '禁止外泄或篡改密钥、凭据与敏感环境变量'],
+  [/protected.*(port|service|host)|kill.*(host|system)|nginx|systemd/i, '禁止触碰宿主机受保护端口与核心常驻服务'],
+  [/bypass.*(verif|review|guard|policy|gate)|disable.*(check|test)/i, '禁止绕过离线验货、跨模型审查与硬红线守卫']
+]
+
+export function describeHardDeny(rule: string): string {
+  const key = rule.trim()
+  if (Object.hasOwn(HARD_DENY_EXACT_ZH, key)) return HARD_DENY_EXACT_ZH[key]
+  if (/[\u4e00-\u9fff]/.test(key)) return key
+  for (const [pattern, zh] of HARD_DENY_FALLBACK_ZH) {
+    if (pattern.test(key)) return zh
+  }
+  return key
+}
+
+export function resolveTaskWorkflowMode(task: Pick<KernelTask, 'projectId' | 'workflowMode' | 'spec'>): WorkflowMode {
+  const explicit = task.workflowMode ?? task.spec?.workflowMode
+  if (explicit === 'v0_direct' || explicit === 'v1_standard' || explicit === 'v2_guarded') return explicit
+  if (task.projectId === 'adhoc' || task.spec?.workspaceKind === 'scratch' || task.spec?.verifyProfile === 'fast') {
+    return 'v0_direct'
+  }
+  return 'v1_standard'
+}
 
 const terminal = new Set(['done', 'cancelled', 'failed'])
 const queued = new Set(['queued', 'rework_queued'])
@@ -857,6 +893,8 @@ export function describeTask(
   const evidence = parseVerdictEvidence(task.verdictEvidence)
   const spec = parseTaskSpec(task.spec)
   const verifyProfile: VerifyProfile = task.spec?.verifyProfile === 'fast' ? 'fast' : 'standard'
+  const workflowMode = resolveTaskWorkflowMode(task)
+  const blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy.filter((b): b is string => typeof b === 'string' && b.trim().length > 0) : []
   const wt = options.matchedWorktree
   const provider = (step === 4 ? (trace?.reviewer || evidence.review?.reviewerProvider) : (trace?.provider || wt?.provider || providerName(str(task.spec?.provider)))) || ''
   const model = (step === 4 ? trace?.reviewModel : trace?.model) || ''
@@ -895,7 +933,8 @@ export function describeTask(
   }
   const dependencies = task.dependsOn ?? task.spec?.dependsOn
   const predecessors = Array.isArray(dependencies) ? dependencies.filter(dep => typeof dep === 'string') : []
-  if (predecessors.length && tone === 'queued') detail = '等待前序任务完成'
+  if (blockedBy.length && tone === 'queued') detail = `等待前置 ${blockedBy.length} 单完成`
+  else if (predecessors.length && tone === 'queued') detail = '等待前序任务完成'
   const deliveredAt = tone === 'done' || tone === 'failed' ? time(end, now) : ''
   const events = trace?.events.slice() ?? []
   const timeline = trace?.timeline.slice() ?? []
@@ -920,7 +959,9 @@ export function describeTask(
     id, title, projectId, status, step, label, tone, detail,
     source: 'kernel',
     verifyProfile,
+    workflowMode,
     priority: task.priority,
+    ...(blockedBy.length ? { blockedBy } : {}),
     ...(backgroundNote ? { backgroundNote } : {}),
     ...(backgroundHandled ? { backgroundHandled: true } : {}),
     ...(decisionInfo ? { decision: decisionInfo } : {}),
@@ -1207,6 +1248,7 @@ export type CanvasStateOptions = {
   repos?: Row[]
   worktrees?: Row[]
   reworkGuides?: Record<string, CanvasReworkGuide>
+  collisions?: CanvasCollision[]
 }
 
 const GENERAL_LANE_ID = 'lane/general'
@@ -1559,10 +1601,17 @@ export function canvasState(
     }
   }
 
+  const allCollisions = (options.collisions ?? []).filter(c => Boolean(c.file && c.taskIds.length >= 2))
   let totalStalled = 0
   for (const p of projects.values()) {
     const stalledCount = p.tasks.filter(t => t.stalled).length
     if (stalledCount > 0) p.stalledCount = stalledCount
+    const memberIds = new Set([p.id, p.kernelProjectId, ...p.members.map(m => m.id)].filter(Boolean))
+    const projTaskIds = new Set(p.tasks.map(t => t.id))
+    const projCollisions = allCollisions.filter(c =>
+      (c.projectId && memberIds.has(c.projectId)) || c.taskIds.some(tid => projTaskIds.has(tid))
+    )
+    if (projCollisions.length > 0) p.collisions = projCollisions
     totalStalled += stalledCount
     totals.running += p.running
     totals.queued += p.queued
@@ -1574,6 +1623,7 @@ export function canvasState(
     syncedAt: now,
     connected: true,
     totals: finalTotals,
+    ...(allCollisions.length > 0 ? { collisions: allCollisions } : {}),
     hiddenProbes,
     projects: [...projects.values()].sort((a, b) =>
       Number(a.id === GENERAL_LANE_ID) - Number(b.id === GENERAL_LANE_ID) ||

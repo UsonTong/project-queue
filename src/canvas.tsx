@@ -6,8 +6,9 @@ import '@xyflow/react/dist/style.css'
 import './canvas.css'
 import type {
   CanvasAction, CanvasCancelTaskResult, CanvasCheckItem, CanvasOpenQueueRequest, CanvasPolicy, CanvasPolicyPatch,
-  CanvasPolicyResponse, CanvasProject, CanvasSource, CanvasStageItem, CanvasState, CanvasTask, CanvasTaskLogsResult,
-  CanvasTaskSignal, CanvasTaskSignalsResult, CanvasTrustMode, VerifyProfile
+  CanvasPolicyResponse, CanvasProject, CanvasProjectRulesResult, CanvasSource, CanvasStageItem, CanvasState,
+  CanvasTask, CanvasTaskArtifactsResult, CanvasTaskLogsResult, CanvasTaskSignal, CanvasTaskSignalsResult,
+  CanvasTrustMode, VerifyProfile, WorkflowMode
 } from './protocol'
 import { partitionProject, swimlaneConnections } from './canvas-edges'
 import { arrange, computeSafeViewport, type DeliveredNode, type FlowNode, type GroupNode,
@@ -52,6 +53,14 @@ const TRUST_LABEL: Record<CanvasTrustMode, string> = {
   balanced: '平衡默认',
   'strict-unattended': '严格通宵'
 }
+const HARD_DENY_EXACT_ZH: Record<string, string> = {
+  halo_order_accept: '严禁 halo-sfc 真机自动接单（头号业务红线）',
+  infra_chassis_43: '禁止触碰 43 机底层 18327 中转与 Caddy / Orca 反代',
+  external_irreversible_publish: '禁止未经人工确认执行微信提审、发客户终稿或强推公开仓',
+  outside_workspace_delete: '禁止删除任务工作区之外的宿主机目录与文件',
+  destructive_db_drop: '禁止对生产数据库执行 DROP / TRUNCATE 破坏性操作',
+  credential_exfil: '禁止读取或外传 SSH 密钥、凭据与敏感环境变量'
+}
 const HARD_DENY_ZH: [RegExp, string][] = [
   [/git.*push.*force|force[-_\s]?push/i, '禁止强推主分支与覆盖公共提交历史'],
   [/prod.*deploy|deploy.*prod|production/i, '禁止未经人工确认直接发布生产环境'],
@@ -61,11 +70,45 @@ const HARD_DENY_ZH: [RegExp, string][] = [
   [/bypass.*(verif|review|guard|policy|gate)|disable.*(check|test)/i, '禁止绕过离线验货、跨模型审查与硬红线守卫']
 ]
 function describeHardDeny(rule: string): string {
-  if (/[\u4e00-\u9fff]/.test(rule)) return rule
+  const key = rule.trim()
+  if (Object.hasOwn(HARD_DENY_EXACT_ZH, key)) return HARD_DENY_EXACT_ZH[key]
+  if (/[\u4e00-\u9fff]/.test(key)) return key
   for (const [pattern, zh] of HARD_DENY_ZH) {
-    if (pattern.test(rule)) return zh
+    if (pattern.test(key)) return zh
   }
-  return rule
+  return key
+}
+const WORKFLOW_MODE_META: Record<WorkflowMode, { short: string; full: string; cls: string }> = {
+  v0_direct: { short: 'V0 快单', full: 'V0 快单（免二审快跑）', cls: 'wf-v0' },
+  v1_standard: { short: 'V1 标准', full: 'V1 标准', cls: 'wf-v1' },
+  v2_guarded: { short: 'V2 重装', full: 'V2 重装（双保盲审）', cls: 'wf-v2' }
+}
+const ARTIFACT_KIND_ZH: Record<string, string> = {
+  plan: '规划方案',
+  diff: '代码差异',
+  test_report: '测试报告',
+  review_verdict: '审查结论',
+  handoff_checkpoint: '跨家接力断点',
+  preview_url: '预览链接',
+  report: '交付报告',
+  log: '运行日志'
+}
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+function WorkflowModeTag({ task }: { task: CanvasTask }) {
+  if (task.source && task.source !== 'kernel') return null
+  const mode: WorkflowMode = task.workflowMode || (task.verifyProfile === 'fast' ? 'v0_direct' : 'v1_standard')
+  const meta = WORKFLOW_MODE_META[mode]
+  return <span className={'wfTag ' + meta.cls} title={meta.full}>{meta.short}</span>
+}
+function BlockedByTag({ task }: { task: CanvasTask }) {
+  const count = task.blockedBy?.length ?? 0
+  if (!count) return null
+  return <span className="blockedTag" title={`等待前置任务：${task.blockedBy!.join(', ')}`}>⏳ 等待前置 {count} 单</span>
 }
 function formatPolicyPill(state?: CanvasPolicyResponse, loading?: boolean): { text: string; muted: boolean } {
   if (loading && !state) return { text: '策略：读取中…', muted: true }
@@ -350,7 +393,8 @@ function Task({ data: { task: t, tier, fullHeight, queueIndex, showRepo } }: Nod
         <div className="line focusFoot">
           <div className="footMeta">
             <SourceChip source={t.source}/>
-            {t.source === 'kernel' && t.verifyProfile === 'fast' && <span className="profileTag fast">轻量</span>}
+            <WorkflowModeTag task={t}/>
+            <BlockedByTag task={t}/>
             {modelChipText && <code className="modelChip">{modelChipText}</code>}
             {showRepo && <small className="repoTag">{t.projectId}</small>}
           </div>
@@ -399,7 +443,8 @@ function Task({ data: { task: t, tier, fullHeight, queueIndex, showRepo } }: Nod
     <div className="line focusFoot">
       <div className="footMeta">
         <SourceChip source={t.source}/>
-        {t.source === 'kernel' && t.verifyProfile === 'fast' && <span className="profileTag fast">轻量</span>}
+        <WorkflowModeTag task={t}/>
+        <BlockedByTag task={t}/>
         {modelText && <code className="modelChip">{modelText}</code>}
         {showRepo && <small className="repoTag">{t.projectId}</small>}
       </div>
@@ -471,6 +516,7 @@ function Drawer({
 }) {
   const [confirmCancel, setConfirmCancel] = useState(false)
   const [signalsState, setSignalsState] = useState<{ loading: boolean; data?: CanvasTaskSignalsResult }>({ loading: false })
+  const [artifactsState, setArtifactsState] = useState<{ loading: boolean; data?: CanvasTaskArtifactsResult }>({ loading: false })
 
   useEffect(() => { setConfirmCancel(false) }, [t.id])
 
@@ -488,9 +534,25 @@ function Drawer({
     }
   }, [])
 
+  const loadArtifacts = useCallback(async (taskId: string, isKernel: boolean) => {
+    if (!isKernel) {
+      setArtifactsState({ loading: false, data: undefined })
+      return
+    }
+    setArtifactsState(prev => ({ loading: true, data: prev.data }))
+    try {
+      const data = await rpc.request('canvas.taskArtifacts', { taskId })
+      setArtifactsState({ loading: false, data })
+    } catch {
+      setArtifactsState({ loading: false, data: { supported: false, artifacts: [] } })
+    }
+  }, [])
+
   useEffect(() => {
-    void loadSignals(t.id, !t.source || t.source === 'kernel')
-  }, [t.id, t.source, t.status, loadSignals])
+    const isK = !t.source || t.source === 'kernel'
+    void loadSignals(t.id, isK)
+    void loadArtifacts(t.id, isK)
+  }, [t.id, t.source, t.status, loadSignals, loadArtifacts])
 
   const member = project.members.find(m => m.id === t.projectId) ?? project.members[0]
   const isDecision = t.tone === 'decision'
@@ -517,11 +579,8 @@ function Drawer({
       <div className="drawerBadges">
         <Badge label={t.label} tone={t.tone}/>
         <SourceChip source={t.source}/>
-        {t.source === 'kernel' && (
-          <span className={'profileTag ' + (t.verifyProfile === 'fast' ? 'fast' : 'std')}>
-            {t.verifyProfile === 'fast' ? '轻量快速' : '标准重甲'}
-          </span>
-        )}
+        <WorkflowModeTag task={t}/>
+        <BlockedByTag task={t}/>
         {t.spec?.kind && <span className="kindTag">{kindLabel[t.spec.kind] || t.spec.kind}</span>}
       </div>
       <button onClick={close} aria-label="关闭详情"><Icon name="close"/></button>
@@ -744,6 +803,39 @@ function Drawer({
       </section>
     )}
 
+    {isKernel && artifactsState.data?.supported && (
+      <section className="drawerCardBox">
+        <div className="reviewHead">
+          <h4>交付产物与证据{artifactsState.data.artifacts.length ? `（${artifactsState.data.artifacts.length}）` : ''}</h4>
+          <button
+            type="button"
+            className="btnXs"
+            disabled={artifactsState.loading}
+            onClick={() => void loadArtifacts(t.id, true)}
+          >{artifactsState.loading ? '刷新中…' : '刷新'}</button>
+        </div>
+        {artifactsState.data.artifacts.length ? (
+          <ul className="artifactList">
+            {artifactsState.data.artifacts.map(art => (
+              <li key={art.id} className="artifactItem">
+                <div className="artifactHead">
+                  <span className={'artifactKind ak-' + art.kind}>{ARTIFACT_KIND_ZH[art.kind] || art.kind}</span>
+                  <div className="artifactMeta">
+                    {art.sizeBytes > 0 && <span>{formatBytes(art.sizeBytes)}</span>}
+                    <time title={new Date(art.createdAt).toLocaleString('zh-CN')}>{clock(art.createdAt)}</time>
+                  </div>
+                </div>
+                <p className="artifactSummary">{art.summary}</p>
+                {art.uri && <code className="artifactUri" title={art.uri}>{art.uri}</code>}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="drawerSub">暂未登记结构化交付产物</p>
+        )}
+      </section>
+    )}
+
     {isKernel && (
       <section className="drawerCardBox">
         <div className="reviewHead">
@@ -837,12 +929,19 @@ function DispatchModal({
   concurrencyBusy: Record<string, boolean>
   onDispatched: (message: string) => void
 }) {
-  const [projectId, setProjectId] = useState(defaultProjectId || options[0]?.id || '')
+  const allOptions = useMemo<KernelOption[]>(() => {
+    const hasAdhoc = options.some(o => o.id === 'adhoc')
+    return hasAdhoc
+      ? options
+      : [...options, { id: 'adhoc', name: '通用临时分组（无代码仓草稿）', maxConcurrency: 2 }]
+  }, [options])
+  const [projectId, setProjectId] = useState(defaultProjectId || allOptions[0]?.id || 'adhoc')
   const [mode, setMode] = useState<'list' | 'request'>('list')
   const [listText, setListText] = useState('')
   const [sequential, setSequential] = useState(false)
   const [kind, setKind] = useState<'auto' | 'backend' | 'frontend'>('auto')
-  const [verifyProfile, setVerifyProfile] = useState<VerifyProfile>('standard')
+  const [workflowMode, setWorkflowMode] = useState<WorkflowMode>('v1_standard')
+  const [joinTaskTitle, setJoinTaskTitle] = useState('')
   const [prompt, setPrompt] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
@@ -855,7 +954,8 @@ function DispatchModal({
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose, submitting])
 
-  const selected = options.find(o => o.id === projectId) ?? options[0]
+  const selected = allOptions.find(o => o.id === projectId) ?? allOptions[0]
+  const isAdhocTarget = selected?.id === 'adhoc'
   const parsedTasks = useMemo(() => parseBatchLines(listText), [listText])
   const curConc = selected?.maxConcurrency ?? 1
   const concValues = curConc > 3 ? [1, 2, 3, curConc] : [1, 2, 3]
@@ -866,8 +966,20 @@ function DispatchModal({
     setSubmitting(true)
     setError('')
     try {
+      const verifyProfile: VerifyProfile = workflowMode === 'v0_direct' ? 'fast' : 'standard'
+      const trimmedJoin = joinTaskTitle.trim()
       const res = await rpc.request('canvas.batchDispatch', mode === 'list'
-        ? { projectId: selected.id, mode: 'list', tasks: parsedTasks, sequential, kind, verifyProfile }
+        ? {
+            projectId: selected.id,
+            mode: 'list',
+            tasks: parsedTasks,
+            sequential,
+            kind,
+            verifyProfile,
+            workflowMode,
+            ...(isAdhocTarget ? { workspaceKind: 'scratch' as const } : {}),
+            ...(trimmedJoin ? { joinTaskTitle: trimmedJoin } : {})
+          }
         : { projectId: selected.id, mode: 'request', prompt: prompt.trim() }
       )
       onDispatched(res.message)
@@ -895,11 +1007,15 @@ function DispatchModal({
               className="modalSelect"
               value={selected?.id || ''}
               disabled={submitting}
-              onChange={e => setProjectId(e.target.value)}
+              onChange={e => {
+                const nextId = e.target.value
+                setProjectId(nextId)
+                if (nextId === 'adhoc') setWorkflowMode('v0_direct')
+              }}
             >
-              {options.map(opt => <option key={opt.id} value={opt.id}>{opt.name}</option>)}
+              {allOptions.map(opt => <option key={opt.id} value={opt.id}>{opt.name}</option>)}
             </select>
-            {selected && (
+            {selected && !isAdhocTarget && (
               <div className="modalConc">
                 <span>并发</span>
                 <div className="concGroup">
@@ -935,7 +1051,7 @@ function DispatchModal({
               <textarea
                 id="dispatch-lines"
                 className="modalTextarea"
-                rows={5}
+                rows={4}
                 disabled={submitting}
                 value={listText}
                 onChange={e => setListText(e.target.value)}
@@ -966,15 +1082,32 @@ function DispatchModal({
                 </div>
               </div>
               <div className="optGroup">
-                <span className="fieldLabel">验证档位</span>
+                <span className="fieldLabel">工作流档位</span>
                 <div className="pillSwitch">
-                  <button type="button" aria-pressed={verifyProfile === 'standard'} disabled={submitting} onClick={() => setVerifyProfile('standard')}>
-                    标准重甲 (standard)
+                  <button type="button" aria-pressed={workflowMode === 'v0_direct'} disabled={submitting} onClick={() => setWorkflowMode('v0_direct')}>
+                    V0 快单（免二审快跑）
                   </button>
-                  <button type="button" aria-pressed={verifyProfile === 'fast'} disabled={submitting} onClick={() => setVerifyProfile('fast')}>
-                    轻量快速 (fast)
+                  <button type="button" aria-pressed={workflowMode === 'v1_standard'} disabled={submitting} onClick={() => setWorkflowMode('v1_standard')}>
+                    V1 标准
+                  </button>
+                  <button type="button" aria-pressed={workflowMode === 'v2_guarded'} disabled={submitting} onClick={() => setWorkflowMode('v2_guarded')}>
+                    V2 重装（双保盲审）
                   </button>
                 </div>
+              </div>
+              <div className="fieldRow">
+                <label className="fieldLabel" htmlFor="dispatch-join">
+                  全部并行完成后自动追加 1 条汇聚任务（可选 · 走 DAG 原子扇出）
+                </label>
+                <input
+                  id="dispatch-join"
+                  type="text"
+                  className="steerInput"
+                  value={joinTaskTitle}
+                  disabled={submitting}
+                  onChange={e => setJoinTaskTitle(e.target.value)}
+                  placeholder="例：汇总并发布 43 机预览（留空则不追加汇聚单）"
+                />
               </div>
             </div>
           </>
@@ -999,13 +1132,15 @@ function DispatchModal({
       <div className="modalFoot">
         <span className="modalHint">
           {mode === 'list'
-            ? (parsedTasks.length > 0 ? `将入队 ${parsedTasks.length} 条${sequential ? '串行' : '并行'}任务` : '请输入至少一条任务')
+            ? (parsedTasks.length > 0
+                ? `将入队 ${parsedTasks.length} 条${sequential ? '串行' : '并行'}任务${joinTaskTitle.trim() ? ' + 1 条汇聚任务' : ''}`
+                : '请输入至少一条任务')
             : '提交后由内核规划师自动拆单并唤醒调度'}
         </span>
         <div className="modalBtns">
           <button type="button" disabled={submitting} onClick={onClose}>取消</button>
           <button type="button" className="modalPrimary" disabled={!canSubmit} onClick={() => void submit()}>
-            {submitting ? '正在提交…' : mode === 'list' ? '批量入队' : '提交拆单'}
+            {submitting ? '正在提交…' : mode === 'list' ? (joinTaskTitle.trim() && !sequential ? '扇出并汇聚入队' : '批量入队') : '提交拆单'}
           </button>
         </div>
       </div>
@@ -1016,11 +1151,15 @@ function DispatchModal({
 function PolicyModal({
   policyState,
   loading,
+  projectOptions,
+  defaultRuleProjectId,
   onClose,
   onSaved
 }: {
   policyState?: CanvasPolicyResponse
   loading: boolean
+  projectOptions: KernelOption[]
+  defaultRuleProjectId: string
   onClose: () => void
   onSaved: (policy: CanvasPolicy, message: string) => void
 }) {
@@ -1032,6 +1171,8 @@ function PolicyModal({
   const [newPath, setNewPath] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [ruleProjId, setRuleProjId] = useState(defaultRuleProjectId || projectOptions[0]?.id || '')
+  const [rulesState, setRulesState] = useState<{ loading: boolean; data?: CanvasProjectRulesResult }>({ loading: false })
 
   useEffect(() => {
     if (!initial) return
@@ -1040,6 +1181,19 @@ function PolicyModal({
     setAllowPreview(initial.targets.preview.allowDeploy)
     setRiskPaths(initial.riskPaths)
   }, [initial])
+
+  useEffect(() => {
+    if (!ruleProjId || !policyState?.supported) {
+      setRulesState({ loading: false, data: undefined })
+      return
+    }
+    let cancelled = false
+    setRulesState(prev => ({ loading: true, data: prev.data }))
+    void rpc.request('canvas.projectRules', { projectId: ruleProjId })
+      .then(data => { if (!cancelled) setRulesState({ loading: false, data }) })
+      .catch(() => { if (!cancelled) setRulesState({ loading: false, data: { supported: false, rules: [], message: '需切流至编排器 V2 启用' } }) })
+    return () => { cancelled = true }
+  }, [ruleProjId, policyState?.supported])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1094,6 +1248,8 @@ function PolicyModal({
   const concChoices = defaultConc > 3 ? [1, 2, 3, defaultConc] : [1, 2, 3]
   const hardDenies = initial?.hardDeny ?? []
   const previewTargets = initial?.targets.preview
+  const protectedPortsText = previewTargets?.protectedPorts.length ? previewTargets.protectedPorts.join(' / ') : '无'
+  const protectedServicesText = previewTargets?.protectedServices.length ? previewTargets.protectedServices.join(' / ') : '无'
 
   return (
     <div className="modalBackdrop" onClick={() => { if (!saving) onClose() }}>
@@ -1171,8 +1327,7 @@ function PolicyModal({
                     </span>
                   </label>
                   <span className="policyMiniHint">
-                    生产环境始终要求人工审批，不可跳过
-                    {previewTargets?.protectedPorts.length ? ` · 受保护端口 ${previewTargets.protectedPorts.join('/')}` : ''}
+                    生产环境始终要求人工审批 · 受保护端口 {protectedPortsText} · 受保护服务 {protectedServicesText}
                   </span>
                 </div>
               </div>
@@ -1225,6 +1380,38 @@ function PolicyModal({
                   </button>
                 </div>
               </div>
+
+              {projectOptions.length > 0 && (
+                <div className="policySection">
+                  <div className="policySectionHead">
+                    <span className="fieldLabel">五、项目已沉淀短规则（来自纠偏与退回反哺）</span>
+                    <select
+                      className="ruleProjSelect"
+                      aria-label="选择查看短规则的项目"
+                      value={ruleProjId}
+                      onChange={e => setRuleProjId(e.target.value)}
+                    >
+                      {projectOptions.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                    </select>
+                  </div>
+                  {rulesState.loading && !rulesState.data ? (
+                    <span className="policyMiniHint">正在读取项目短规则…</span>
+                  ) : rulesState.data && !rulesState.data.supported ? (
+                    <span className="policyMiniHint">{rulesState.data.message || '需切流至编排器 V2 启用'}</span>
+                  ) : rulesState.data?.rules.length ? (
+                    <ul className="projectRuleList">
+                      {rulesState.data.rules.map(r => (
+                        <li key={r.id} className="projectRuleItem">
+                          <span>{r.rule}</span>
+                          {r.createdAt > 0 && <time>{clock(r.createdAt)}</time>}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <span className="policyMiniHint">该项目暂未沉淀短规则（可在单项目指挥舱发 Steer 时一键勾选沉淀）</span>
+                  )}
+                </div>
+              )}
 
               {error && <p className="modalError" role="alert">{error}</p>}
             </>
@@ -1301,7 +1488,7 @@ function SingleProjectCockpit({
   onForceCancel: (task: CanvasTask, reason?: string) => Promise<void>
   onPinToTop: (task: CanvasTask) => Promise<void>
   onQuickAdd: (projectId: string, title: string, verifyProfile: VerifyProfile) => Promise<void>
-  onSteer: (taskId: string, text: string, opts: { interrupt?: boolean; interruptVerify?: boolean; mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' }) => Promise<void>
+  onSteer: (taskId: string, text: string, opts: { interrupt?: boolean; interruptVerify?: boolean; saveAsRule?: boolean; projectId?: string; mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' }) => Promise<void>
   onFetchLogs: (task: CanvasTask) => Promise<CanvasTaskLogsResult>
   notify: (msg: string) => void
 }) {
@@ -1313,14 +1500,21 @@ function SingleProjectCockpit({
   const [steerInputs, setSteerInputs] = useState<Record<string, string>>({})
   const [interruptMap, setInterruptMap] = useState<Record<string, boolean>>({})
   const [interruptVerifyMap, setInterruptVerifyMap] = useState<Record<string, boolean>>({})
+  const [saveRuleMap, setSaveRuleMap] = useState<Record<string, boolean>>({})
   const [steerBusy, setSteerBusy] = useState<Record<string, boolean>>({})
   const [logsState, setLogsState] = useState<Record<string, { open: boolean; loading: boolean; data?: CanvasTaskLogsResult }>>({})
   const [cancelConfirmId, setCancelConfirmId] = useState<string>('')
+  const [collisionsExpanded, setCollisionsExpanded] = useState(false)
 
   useEffect(() => {
     setQuickOpen(false)
     setCancelConfirmId('')
+    setCollisionsExpanded(false)
   }, [project.id])
+
+  const projectCollisions = project.collisions ?? []
+  const collidedTaskIds = useMemo(() => new Set(projectCollisions.flatMap(c => c.taskIds)), [projectCollisions])
+  const taskTitleById = useMemo(() => new Map(project.tasks.map(t => [t.id, taskTitle(t)])), [project.tasks])
 
   const buckets = useMemo(() => partitionProject(project, true), [project])
   const attentionDecisions = useMemo(() => project.tasks.filter(t => t.tone === 'decision'), [project.tasks])
@@ -1377,9 +1571,12 @@ function SingleProjectCockpit({
     }
     setSteerBusy(prev => ({ ...prev, [t.id]: true }))
     try {
+      const saveAsRule = (!t.source || t.source === 'kernel') && Boolean(saveRuleMap[t.id])
       await onSteer(t.id, text, {
         interrupt: mode === 'steer' || Boolean(interruptMap[t.id]),
         interruptVerify,
+        saveAsRule,
+        projectId: t.projectId,
         mode
       })
       if (mode !== 'clear_rework_guide') {
@@ -1387,6 +1584,9 @@ function SingleProjectCockpit({
       }
       if (interruptVerify) {
         setInterruptVerifyMap(prev => ({ ...prev, [t.id]: false }))
+      }
+      if (saveAsRule) {
+        setSaveRuleMap(prev => ({ ...prev, [t.id]: false }))
       }
     } finally {
       setSteerBusy(prev => {
@@ -1407,18 +1607,18 @@ function SingleProjectCockpit({
     const canStop = canForceCancelTask(t)
     const isCanceling = Boolean(cancelingMap[t.id])
     const receipt = cancelReceipts[t.id]
+    const hasCollision = collidedTaskIds.has(t.id)
+    const isKernel = !t.source || t.source === 'kernel'
+    const saveAsRule = Boolean(saveRuleMap[t.id])
 
     return (
-      <article key={t.id} className={'activeTaskCard ' + (t.stalled ? 'isStalled' : 'isHealthy')}>
+      <article key={t.id} className={'activeTaskCard ' + (t.stalled ? 'isStalled' : 'isHealthy') + (hasCollision ? ' isCollided' : '')}>
         <div className="tcHead">
           <div className="tcTags">
             <SourceChip source={t.source}/>
-            {t.source === 'kernel' && (
-              <span className={'profileTag ' + (t.verifyProfile === 'fast' ? 'fast' : 'std')}>
-                {t.verifyProfile === 'fast' ? '轻量快速' : '标准重甲'}
-              </span>
-            )}
+            <WorkflowModeTag task={t}/>
             <Badge label={t.label} tone={t.tone}/>
+            {hasCollision && <span className="collisionChip" title="该任务与其他并发任务改动了相同文件">⚠️ 文件碰撞</span>}
             {(t.provider || t.model) && (
               <code className="modelChip">{[t.provider, t.model].filter(Boolean).join(' · ')}</code>
             )}
@@ -1567,6 +1767,15 @@ function SingleProjectCockpit({
                 />
                 <span>⚡ 立刻停验重改</span>
               </label>
+              <label className="modeToggle" title="发送后同步沉淀为本项目短规则，供后续任务自动参考">
+                <input
+                  type="checkbox"
+                  checked={saveAsRule}
+                  disabled={isSteerBusy || !online}
+                  onChange={e => setSaveRuleMap(prev => ({ ...prev, [t.id]: e.target.checked }))}
+                />
+                <span>同时沉淀为项目短规则</span>
+              </label>
               <button
                 type="button"
                 className={stopVerifyChecked ? 'dangerSolidSm btnVerifyStop' : 'btnPrimary'}
@@ -1605,6 +1814,17 @@ function SingleProjectCockpit({
               />
               <span>⚡ 立刻打断改向</span>
             </label>
+            {isKernel && (
+              <label className={'modeToggle' + (!reachable ? ' disabled' : '')} title="发送后同步沉淀为本项目短规则，供后续任务自动参考">
+                <input
+                  type="checkbox"
+                  checked={saveAsRule}
+                  disabled={!reachable || isSteerBusy || !online}
+                  onChange={e => setSaveRuleMap(prev => ({ ...prev, [t.id]: e.target.checked }))}
+                />
+                <span>同时沉淀为项目短规则</span>
+              </label>
+            )}
             <button
               type="button"
               className="btnPrimary"
@@ -1671,6 +1891,37 @@ function SingleProjectCockpit({
           </button>
         </div>
       </div>
+
+      {/* Cross-Worktree File Collision Warning Banner */}
+      {projectCollisions.length > 0 && (
+        <div className="collisionBanner" role="alert">
+          <div className="collisionBannerHead">
+            <div className="collisionBannerTitle">
+              <strong>
+                ⚠️ 文件碰撞：{new Set(projectCollisions[0].taskIds).size} 个并发任务同时修改了 <code>{projectCollisions[0].file}</code>
+                {projectCollisions.length > 1 ? ` 等 ${projectCollisions.length} 个文件` : ''}
+              </strong>
+              <span className="collisionHint">建议协调改向或错峰合并，避免后续冲突</span>
+            </div>
+            <button type="button" className="btnXs" onClick={() => setCollisionsExpanded(v => !v)}>
+              {collisionsExpanded ? '收起清单 ▴' : `展开碰撞清单（${projectCollisions.length}）▾`}
+            </button>
+          </div>
+          {collisionsExpanded && (
+            <ul className="collisionList">
+              {projectCollisions.map((col, idx) => (
+                <li key={col.file + idx} className="collisionItem">
+                  <code>{col.file}</code>
+                  <span>
+                    涉及 {col.taskIds.length} 个任务：
+                    {col.taskIds.map((id, i) => col.taskTitles?.[i] || taskTitleById.get(id) || id).join('、')}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       {/* Deterministic green cancel receipt banner */}
       {latestReceipt && (
@@ -1881,8 +2132,9 @@ function SingleProjectCockpit({
                       <div className="qLeft">
                         <div className="qTitleLine">
                           <SourceChip source={t.source}/>
+                          <WorkflowModeTag task={t}/>
                           <Badge label={t.label} tone={t.tone}/>
-                          {t.source === 'kernel' && t.verifyProfile === 'fast' && <span className="profileTag fast">轻量</span>}
+                          <BlockedByTag task={t}/>
                           {typeof t.priority === 'number' && t.priority > 0 && <span className="pill pillPurple">高优 {t.priority}</span>}
                           <button type="button" className="qTitleBtn" onClick={() => onSelectTask(t.id)}>{taskTitle(t)}</button>
                         </div>
@@ -2274,7 +2526,7 @@ function App() {
   const handleSteer = useCallback(async (
     taskId: string,
     text: string,
-    opts: { interrupt?: boolean; interruptVerify?: boolean; mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' }
+    opts: { interrupt?: boolean; interruptVerify?: boolean; saveAsRule?: boolean; projectId?: string; mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' }
   ) => {
     try {
       const res = await rpc.request('canvas.steerTask', {
@@ -2282,6 +2534,8 @@ function App() {
         text,
         interrupt: opts.interrupt,
         interruptVerify: opts.interruptVerify,
+        saveAsRule: opts.saveAsRule,
+        projectId: opts.projectId,
         mode: opts.mode
       })
       notify(res.message)
@@ -2403,9 +2657,9 @@ function App() {
         )}
         <button
           className="dispatchBtn"
-          disabled={!online || !kernelOptions.length}
+          disabled={!online}
           onClick={() => setDispatchOpen(true)}
-          title="批量下发并行/串行任务或交给内核规划师自动拆单"
+          title="批量下发并行/串行/扇出汇聚任务，支持 V0/V1/V2 档位与无仓临时分组"
         ><Icon name="plus" size={13}/>批量派活</button>
         {activeProjId === null && (
           <button onClick={() => { userMovedRef.current = false; fitSafeViewport(arrange(projects, expanded)) }}><Icon name="fit"/>适配视野</button>
@@ -2572,10 +2826,10 @@ function App() {
             offline={!online}
           />
         )}
-        {dispatchOpen && kernelOptions.length > 0 && (
+        {dispatchOpen && (
           <DispatchModal
             options={kernelOptions}
-            defaultProjectId={focusedProject?.kernelProjectId || selectedProject?.kernelProjectId || projects.find(p => p.kernelProjectId)?.kernelProjectId || kernelOptions[0].id}
+            defaultProjectId={focusedProject?.kernelProjectId || selectedProject?.kernelProjectId || projects.find(p => p.kernelProjectId)?.kernelProjectId || kernelOptions[0]?.id || 'adhoc'}
             onClose={() => setDispatchOpen(false)}
             onSetConcurrency={(pid, n) => void setConcurrency(pid, n)}
             concurrencyBusy={concurrencyBusy}
@@ -2586,6 +2840,8 @@ function App() {
           <PolicyModal
             policyState={policyState}
             loading={policyLoading}
+            projectOptions={kernelOptions}
+            defaultRuleProjectId={focusedProject?.kernelProjectId || selectedProject?.kernelProjectId || kernelOptions[0]?.id || ''}
             onClose={() => setPolicyOpen(false)}
             onSaved={(policy, msg) => {
               setPolicyState({ supported: true, policy })

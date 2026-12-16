@@ -22,7 +22,7 @@ import { botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrca
 import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
 import { CanvasHistory, canvasState, isBotHomeWorktree, stripAnsi } from './canvas-core.ts'
-import type { CanvasReworkGuide, CanvasState, VerifyProfile } from './protocol'
+import type { CanvasCollision, CanvasReworkGuide, CanvasState, VerifyProfile, WorkflowMode, WorkspaceKind } from './protocol'
 import type { KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
 import { checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
@@ -1110,6 +1110,7 @@ export function createWorker(
     let canvas: CanvasState | undefined, reading: Promise<CanvasState> | undefined
     let canvasClient: KernelClient | undefined
     let canvasLedger: KernelLedger | undefined
+    let canvasCollisions: CanvasCollision[] = []
     let canvasError: string | undefined
     let canvasIncludeProbes = false
     let utItemsCache: Row[] = []
@@ -1120,6 +1121,7 @@ export function createWorker(
     let canvasWorktreesLoading: Promise<Row[]> | undefined
     function invalidateCanvas() {
       canvas = reading = canvasClient = canvasLedger = canvasError = undefined
+      canvasCollisions = []
       history = new CanvasHistory()
     }
     async function loadCanvasWorktrees(force = false): Promise<Row[]> {
@@ -1163,7 +1165,7 @@ export function createWorker(
       })().finally(() => { utItemsLoading = undefined })
       return utItemsLoading
     }
-    function buildCanvas(data: KernelLedger, at: number, includeProbes: boolean, error?: string): CanvasState {
+    function buildCanvas(data: KernelLedger, at: number, includeProbes: boolean, error?: string, collisions: CanvasCollision[] = canvasCollisions): CanvasState {
       const frontItems = source.items.filter(item => belongsTo(item, bot) === bot)
       const activeWorktrees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
       const next = canvasState(data, history, at, snapshot.projects, {
@@ -1173,7 +1175,8 @@ export function createWorker(
         utBotName: UT_BOT,
         repos: source.repos,
         worktrees: activeWorktrees,
-        reworkGuides
+        reworkGuides,
+        collisions
       })
       if (error) next.error = error
       canvasIncludeProbes = includeProbes
@@ -1200,17 +1203,19 @@ export function createWorker(
             if (page.length < 1000) break
           }
         }
-        const [data, eventError] = await Promise.all([
+        const [data, eventError, collisions] = await Promise.all([
           client.readLedger(),
           readEvents().catch(() => '事件同步延迟'),
+          client.listCollisions().catch(() => [] as CanvasCollision[]),
           loadCanvasUtItems(forceUt),
           loadCanvasWorktrees(forceUt)
         ])
         if (history !== events || version !== kernelWrites || stopped) return canvas ?? offlineCanvas('正在重新同步')
         canvasClient = client
         canvasLedger = data.ledger
+        canvasCollisions = collisions
         canvasError = data.truncated ? '决策卡列表已达上限' : eventError || undefined
-        return buildCanvas(data.ledger, clock(), includeProbes, canvasError)
+        return buildCanvas(data.ledger, clock(), includeProbes, canvasError, collisions)
       } catch (error) {
         if (events === history && version === kernelWrites) {
           canvasClient = undefined
@@ -1298,23 +1303,126 @@ export function createWorker(
         if (!items.length) throw new Error('请至少输入一条任务')
         const sequential = input.sequential === true
         const kind = str(input.kind)
-        const verifyProfile: VerifyProfile | undefined = input.verifyProfile === 'fast' ? 'fast' : input.verifyProfile === 'standard' ? 'standard' : undefined
-        const createdIds: string[] = []
-        let prevId = ''
-        for (let i = 0; i < items.length; i++) {
-          const item = items[i]
-          const title = item.title.length <= 500 ? item.title : item.title.slice(0, 499).replace(/[\uD800-\uDBFF]$/, '').trimEnd() + '…'
-          const goal = item.goal || title
-          try {
-            const saved = await client.addTask({
-              projectId,
+        const workflowMode: WorkflowMode | undefined = input.workflowMode === 'v0_direct' || input.workflowMode === 'v1_standard' || input.workflowMode === 'v2_guarded'
+          ? input.workflowMode : undefined
+        const verifyProfile: VerifyProfile | undefined = workflowMode
+          ? (workflowMode === 'v0_direct' ? 'fast' : 'standard')
+          : input.verifyProfile === 'fast' ? 'fast' : input.verifyProfile === 'standard' ? 'standard' : undefined
+        const workspaceKind: WorkspaceKind | undefined = input.workspaceKind
+          ?? (projectId === 'adhoc' ? 'scratch' : undefined)
+        const joinTaskTitle = str(input.joinTaskTitle)
+        const trimTitle = (raw: string) => raw.length <= 500 ? raw : raw.slice(0, 499).replace(/[\uD800-\uDBFF]$/, '').trimEnd() + '…'
+
+        // Use V2 atomic DAG fanout when joinTaskTitle is specified (parallel) or adhoc batch with multiple tasks.
+        if (!sequential && joinTaskTitle) {
+          const fanoutItems = items.map(item => {
+            const title = trimTitle(item.title)
+            const goal = item.goal || title
+            return {
               title,
+              ...(workflowMode ? { workflowMode } : {}),
+              ...(workspaceKind ? { workspaceKind } : {}),
               ...(verifyProfile ? { verifyProfile } : {}),
               spec: {
                 goal,
                 description: goal,
                 ...(kind && kind !== 'auto' ? { kind } : {}),
                 ...(verifyProfile ? { verifyProfile } : {}),
+                ...(workflowMode ? { workflowMode } : {}),
+                ...(workspaceKind ? { workspaceKind } : {})
+              }
+            }
+          })
+          const joinTitle = trimTitle(joinTaskTitle)
+          const joinTask = {
+            title: joinTitle,
+            ...(workflowMode ? { workflowMode } : {}),
+            ...(workspaceKind ? { workspaceKind } : {}),
+            ...(verifyProfile ? { verifyProfile } : {}),
+            spec: {
+              goal: joinTitle,
+              description: joinTitle,
+              ...(kind && kind !== 'auto' ? { kind } : {}),
+              ...(verifyProfile ? { verifyProfile } : {}),
+              ...(workflowMode ? { workflowMode } : {}),
+              ...(workspaceKind ? { workspaceKind } : {})
+            }
+          }
+          try {
+            const res = await client.fanoutWorkflow({ projectId, tasks: fanoutItems, joinTask })
+            kernelWrites++
+            reading = undefined
+            canvas = undefined
+            canvasLedger = undefined
+            refreshAfterAction()
+            const allIds = res.joinTaskId ? [...res.taskIds, res.joinTaskId] : res.taskIds
+            return {
+              count: allIds.length,
+              taskIds: res.taskIds,
+              joinTaskId: res.joinTaskId,
+              batchId: res.batchId,
+              message: `已原子扇出 ${res.taskIds.length} 条并行任务 + 1 条汇聚任务`
+            }
+          } catch (error) {
+            // Gracefully degrade on legacy V1 kernel 404 by falling back to addTask + dependsOn join task.
+            if (!(error instanceof KernelHttpError) || error.status !== 404) throw error
+            const createdIds: string[] = []
+            for (const item of fanoutItems) {
+              const saved = await client.addTask({
+                projectId,
+                title: item.title,
+                ...(verifyProfile ? { verifyProfile } : {}),
+                ...(workflowMode ? { workflowMode } : {}),
+                ...(workspaceKind ? { workspaceKind } : {}),
+                spec: item.spec
+              })
+              createdIds.push(saved.id)
+              if (ledger) ledger.tasks = [...ledger.tasks.filter(t => t.id !== saved.id), saved]
+            }
+            const joinSaved = await client.addTask({
+              projectId,
+              title: joinTitle,
+              ...(verifyProfile ? { verifyProfile } : {}),
+              ...(workflowMode ? { workflowMode } : {}),
+              ...(workspaceKind ? { workspaceKind } : {}),
+              spec: { ...joinTask.spec, dependsOn: createdIds }
+            })
+            if (ledger) ledger.tasks = [...ledger.tasks.filter(t => t.id !== joinSaved.id), joinSaved]
+            kernelWrites++
+            reading = undefined
+            canvas = undefined
+            canvasLedger = undefined
+            refreshAfterAction()
+            return {
+              count: createdIds.length + 1,
+              taskIds: createdIds,
+              joinTaskId: joinSaved.id,
+              degraded: true,
+              message: `已兼容入队 ${createdIds.length} 条并行任务 + 1 条汇聚任务（需切流至编排器 V2 启用原子扇出）`
+            }
+          }
+        }
+
+        const createdIds: string[] = []
+        let prevId = ''
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i]
+          const title = trimTitle(item.title)
+          const goal = item.goal || title
+          try {
+            const saved = await client.addTask({
+              projectId,
+              title,
+              ...(verifyProfile ? { verifyProfile } : {}),
+              ...(workflowMode ? { workflowMode } : {}),
+              ...(workspaceKind ? { workspaceKind } : {}),
+              spec: {
+                goal,
+                description: goal,
+                ...(kind && kind !== 'auto' ? { kind } : {}),
+                ...(verifyProfile ? { verifyProfile } : {}),
+                ...(workflowMode ? { workflowMode } : {}),
+                ...(workspaceKind ? { workspaceKind } : {}),
                 ...(sequential && prevId ? { dependsOn: [prevId] } : {})
               }
             })
@@ -1333,15 +1441,40 @@ export function createWorker(
             throw error
           }
         }
+        let joinTaskId: string | null = null
+        if (sequential && joinTaskTitle && prevId) {
+          const joinTitle = trimTitle(joinTaskTitle)
+          const joinSaved = await client.addTask({
+            projectId,
+            title: joinTitle,
+            ...(verifyProfile ? { verifyProfile } : {}),
+            ...(workflowMode ? { workflowMode } : {}),
+            ...(workspaceKind ? { workspaceKind } : {}),
+            spec: {
+              goal: joinTitle,
+              description: joinTitle,
+              ...(kind && kind !== 'auto' ? { kind } : {}),
+              ...(verifyProfile ? { verifyProfile } : {}),
+              ...(workflowMode ? { workflowMode } : {}),
+              ...(workspaceKind ? { workspaceKind } : {}),
+              dependsOn: [prevId]
+            }
+          })
+          joinTaskId = joinSaved.id
+          if (ledger) ledger.tasks = [...ledger.tasks.filter(t => t.id !== joinSaved.id), joinSaved]
+        }
         kernelWrites++
         reading = undefined
         canvas = undefined
         canvasLedger = undefined
         refreshAfterAction()
         return {
-          count: createdIds.length,
+          count: createdIds.length + (joinTaskId ? 1 : 0),
           taskIds: createdIds,
-          message: `已批量入队 ${createdIds.length} 条${sequential ? '串行' : '并行'}任务`
+          ...(joinTaskId ? { joinTaskId } : {}),
+          message: joinTaskId
+            ? `已批量入队 ${createdIds.length} 条串行任务 + 1 条汇聚任务`
+            : `已批量入队 ${createdIds.length} 条${sequential ? '串行' : '并行'}任务`
         }
       })
     }
@@ -1663,11 +1796,73 @@ export function createWorker(
       })
     }
 
+    async function projectRules(input: PluginRequestInput<'canvas.projectRules'>) {
+      const projectId = str(input.projectId)
+      if (!projectId) return { supported: false, rules: [], message: '缺少项目标识' }
+      const client = await resolveCanvasClient()
+      if (!client) return { supported: false, rules: [], message: '内核暂未连接' }
+      try {
+        const rules = await client.listProjectRules(projectId)
+        rules.sort((a, b) => b.createdAt - a.createdAt)
+        return { supported: true, rules }
+      } catch (error) {
+        if (error instanceof KernelHttpError && error.status === 404) {
+          return { supported: false, rules: [], message: '需切流至编排器 V2 启用' }
+        }
+        throw error
+      }
+    }
+
+    function addProjectRule(input: PluginRequestInput<'canvas.addProjectRule'>) {
+      const projectId = str(input.projectId)
+      if (!projectId) throw new Error('缺少项目标识')
+      const ruleText = nonempty(input.rule)
+      return interact('canvas/rule/' + projectId, async () => {
+        const client = await resolveCanvasClient()
+        if (!client || mode === 'bots') throw new Error('内核暂未连接，请刷新后重试')
+        try {
+          const saved = await client.addProjectRule(projectId, {
+            rule: ruleText,
+            ...(input.taskId ? { taskId: str(input.taskId) } : {}),
+            source: 'cockpit'
+          })
+          return { supported: true, rule: saved, message: '已沉淀为项目短规则' }
+        } catch (error) {
+          if (error instanceof KernelHttpError && error.status === 404) {
+            return { supported: false, message: '需切流至编排器 V2 启用' }
+          }
+          throw error
+        }
+      })
+    }
+
+    async function taskArtifacts(input: PluginRequestInput<'canvas.taskArtifacts'>) {
+      const taskId = str(input.taskId)
+      if (!taskId) return { supported: false, artifacts: [], message: '缺少任务编号' }
+      const task = canvas?.projects.flatMap(p => p.tasks).find(t => t.id === taskId)
+      if (task && task.source && task.source !== 'kernel') {
+        return { supported: false, artifacts: [], message: '非内核任务无结构化交付产物' }
+      }
+      const client = await resolveCanvasClient()
+      if (!client) return { supported: false, artifacts: [], message: '内核暂未连接' }
+      try {
+        const artifacts = await client.listTaskArtifacts(taskId)
+        artifacts.sort((a, b) => b.createdAt - a.createdAt)
+        return { supported: true, artifacts }
+      } catch (error) {
+        if (error instanceof KernelHttpError && error.status === 404) {
+          return { supported: false, artifacts: [], message: '需切流至编排器 V2 启用' }
+        }
+        throw error
+      }
+    }
+
     function steerTask(input: PluginRequestInput<'canvas.steerTask'>) {
       const taskId = str(input.taskId)
       if (!taskId) throw new Error('缺少目标任务标识')
       const modeOpt = input.mode || 'steer'
       const interruptVerify = input.interruptVerify === true || modeOpt === 'stop_verify'
+      const saveAsRule = input.saveAsRule === true
       return interact('canvas/steer/' + taskId, async () => {
         if (modeOpt === 'clear_rework_guide') {
           delete reworkGuides[taskId]
@@ -1677,7 +1872,20 @@ export function createWorker(
           return { message: '已清除下轮返工指引', mode: 'clear_rework_guide', savedGuide: null }
         }
         const task = canvas?.projects.flatMap(p => p.tasks).find(t => t.id === taskId)
-        const isKernelTask = task ? (!task.source || task.source === 'kernel') : Boolean(canvasLedger?.tasks.some(t => t.id === taskId))
+        const ledgerTask = canvasLedger?.tasks.find(t => t.id === taskId) ?? ledger?.tasks.find(t => t.id === taskId)
+        const isKernelTask = task ? (!task.source || task.source === 'kernel') : Boolean(ledgerTask)
+        const ruleProjectId = str(input.projectId) || task?.projectId || ledgerTask?.projectId || ''
+
+        const maybeSaveRule = async (client: KernelClient | undefined, ruleText: string) => {
+          if (!saveAsRule || !ruleText.trim() || !ruleProjectId || !client) return {}
+          try {
+            await client.addProjectRule(ruleProjectId, { rule: ruleText.trim(), taskId, source: 'steer' })
+            return { ruleSaved: true, ruleMessage: '已同步沉淀为项目短规则' }
+          } catch {
+            // Never fail the primary Steer action when rule persistence returns 404 or transient error.
+            return { ruleSaved: false, ruleMessage: '短规则沉淀暂未生效（需切流至编排器 V2 启用）' }
+          }
+        }
 
         // Local rework guide (explicit modeOpt === 'rework_guide' or verifying/reviewing without interruptVerify)
         if (modeOpt === 'rework_guide') {
@@ -1687,10 +1895,14 @@ export function createWorker(
           await enqueueWrite(persistReworkGuides)
           canvas = undefined
           void publish().catch(() => {})
+          const ruleRes = await maybeSaveRule(isKernelTask ? await resolveCanvasClient() : undefined, text)
           return {
-            message: '已挂为下轮返工指引（若本次验货未过，拍板时可一键带入）',
+            message: ruleRes.ruleSaved
+              ? '已挂为下轮返工指引，并已沉淀为项目短规则'
+              : '已挂为下轮返工指引（若本次验货未过，拍板时可一键带入）',
             mode: 'rework_guide',
-            savedGuide
+            savedGuide,
+            ...ruleRes
           }
         }
 
@@ -1702,16 +1914,20 @@ export function createWorker(
             if (client) {
               try {
                 const res = await client.steerTask(taskId, { message: msgText, mode: 'steer', interruptVerify: true })
+                const ruleRes = await maybeSaveRule(client, str(input.text))
                 kernelWrites++
                 reading = undefined
                 canvas = undefined
                 canvasLedger = undefined
                 refreshAfterAction()
                 return {
-                  message: '已立刻停验并置顶进入返工队列',
+                  message: ruleRes.ruleSaved
+                    ? '已立刻停验并置顶进入返工队列，并已沉淀为项目短规则'
+                    : '已立刻停验并置顶进入返工队列',
                   mode: 'stop_verify',
                   signalId: res.signalId,
-                  interruptVerify: true
+                  interruptVerify: true,
+                  ...ruleRes
                 }
               } catch (error) {
                 if (error instanceof KernelHttpError && error.status === 404) {
@@ -1730,10 +1946,14 @@ export function createWorker(
             await enqueueWrite(persistReworkGuides)
             canvas = undefined
             void publish().catch(() => {})
+            const ruleRes = await maybeSaveRule(client, text)
             return {
-              message: '已挂为下轮返工指引（若本次验货未过，拍板时可一键带入）',
+              message: ruleRes.ruleSaved
+                ? '已挂为下轮返工指引，并已沉淀为项目短规则'
+                : '已挂为下轮返工指引（若本次验货未过，拍板时可一键带入）',
               mode: 'rework_guide',
-              savedGuide
+              savedGuide,
+              ...ruleRes
             }
           }
 
@@ -1743,13 +1963,16 @@ export function createWorker(
           if (client) {
             try {
               const res = await client.steerTask(taskId, { message: text, mode: kernelMode, interruptVerify: false })
+              const ruleRes = await maybeSaveRule(client, text)
+              const baseMsg = kernelMode === 'steer'
+                ? '已发送【立刻打断改向】Steer 信号'
+                : '已发送【温和插话（不打断）】Steer 信号'
               return {
-                message: kernelMode === 'steer'
-                  ? '已发送【立刻打断改向】Steer 信号'
-                  : '已发送【温和插话（不打断）】Steer 信号',
+                message: ruleRes.ruleSaved ? `${baseMsg}，并已沉淀为项目短规则` : baseMsg,
                 mode: kernelMode,
                 signalId: res.signalId,
-                interruptVerify: false
+                interruptVerify: false,
+                ...ruleRes
               }
             } catch (error) {
               // V1 kernel 404 -> gracefully fall back to dispatchId / terminal channel below.
@@ -1943,6 +2166,9 @@ export function createWorker(
       handlePanel('canvas.taskSignals', taskSignals),
       handlePanel('canvas.getPolicy', () => getPolicy()),
       handlePanel('canvas.updatePolicy', updatePolicy),
+      handlePanel('canvas.projectRules', projectRules),
+      handlePanel('canvas.addProjectRule', addProjectRule),
+      handlePanel('canvas.taskArtifacts', taskArtifacts),
       handlePanel('canvas.openWorkspace', openWorkspace),
       handlePanel('canvas.openQueue', input => openQueue(input)),
       handlePanel('canvas.focusProject', input => {

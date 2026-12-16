@@ -36,6 +36,9 @@ export type KernelVerdictEvidence = {
   commands?: KernelVerdictCommand[]
   review?: KernelVerdictReview | null
 }
+export type KernelWorkflowMode = 'v0_direct' | 'v1_standard' | 'v2_guarded'
+export type KernelWorkspaceKind = 'git-worktree' | 'scratch' | 'host' | 'wsl-sandbox'
+
 export type KernelTaskSpec = {
   kind?: string
   goal?: string
@@ -45,12 +48,16 @@ export type KernelTaskSpec = {
   dependsOn?: string[]
   provider?: string
   verifyProfile?: 'standard' | 'fast'
+  workflowMode?: KernelWorkflowMode
+  workspaceKind?: KernelWorkspaceKind
 }
 export type KernelTask = {
   id: string; projectId: string; title: string; status: string; priority: number; queueOrder: number
   createdAt: number; updatedAt: number; verdict?: string | null
   reworkCount?: number; maxRework?: number; deferCount?: number
-  dependsOn?: string[]; spec?: KernelTaskSpec
+  dependsOn?: string[]; blockedBy?: string[]; dagStatus?: string
+  workflowMode?: KernelWorkflowMode
+  spec?: KernelTaskSpec
   verdictEvidence?: KernelVerdictEvidence | null
 }
 export type KernelDecision = {
@@ -70,8 +77,12 @@ export type TaskInput = {
     constraints?: string[]
     dependsOn?: string[]
     verifyProfile?: 'standard' | 'fast'
+    workflowMode?: KernelWorkflowMode
+    workspaceKind?: KernelWorkspaceKind
   }
   verifyProfile?: 'standard' | 'fast'
+  workflowMode?: KernelWorkflowMode
+  workspaceKind?: KernelWorkspaceKind
   priority?: number
   maxRework?: number
 }
@@ -161,6 +172,61 @@ export type KernelReprioritizeResult = {
   priority: number
   queueOrder: number
 }
+export type KernelFanoutTaskItem = {
+  title: string
+  projectId?: string
+  priority?: number
+  maxRework?: number
+  workflowMode?: KernelWorkflowMode
+  workspaceKind?: KernelWorkspaceKind
+  verifyProfile?: 'standard' | 'fast'
+  spec?: {
+    goal?: string
+    description?: string
+    kind?: string
+    dependsOn?: string[]
+    verifyProfile?: 'standard' | 'fast'
+    workflowMode?: KernelWorkflowMode
+    workspaceKind?: KernelWorkspaceKind
+  }
+}
+export type KernelFanoutInput = {
+  projectId?: string
+  batchId?: string
+  tasks: KernelFanoutTaskItem[]
+  joinTask?: KernelFanoutTaskItem | null
+}
+export type KernelFanoutResult = {
+  batchId: string
+  projectId: string
+  taskIds: string[]
+  joinTaskId: string | null
+  edges: unknown[]
+}
+export type KernelCollision = {
+  projectId: string
+  file: string
+  taskIds: string[]
+  taskTitles?: string[]
+  detectedAt?: number
+}
+export type KernelProjectRule = {
+  id: string
+  projectId: string
+  rule: string
+  source?: string
+  taskId?: string
+  createdAt: number
+}
+export type KernelTaskArtifact = {
+  id: string
+  taskId: string
+  kind: string
+  summary: string
+  uri: string
+  sizeBytes: number
+  createdAt: number
+}
 
 export class KernelHttpError extends Error {
   constructor(readonly status: number) {
@@ -248,6 +314,73 @@ function parseSignal(row: unknown): KernelTaskSignal {
     createdAt: raw.createdAt as number,
     deliveredAt: typeof raw.deliveredAt === 'number' && Number.isFinite(raw.deliveredAt) ? raw.deliveredAt : null,
     result: raw.result ?? null
+  }
+}
+
+function parseCollision(row: unknown): KernelCollision | null {
+  const raw = fields(row)
+  const file = typeof raw.file === 'string' ? raw.file
+    : typeof raw.filePath === 'string' ? raw.filePath
+    : typeof raw.path === 'string' ? raw.path : ''
+  if (!file) return null
+  const projectId = typeof raw.projectId === 'string' ? raw.projectId : ''
+  const rawTasks = Array.isArray(raw.taskIds) ? raw.taskIds : Array.isArray(raw.tasks) ? raw.tasks : []
+  const taskIds: string[] = []
+  const taskTitles: string[] = []
+  for (const item of rawTasks) {
+    if (typeof item === 'string' && item) {
+      taskIds.push(item)
+    } else if (item && typeof item === 'object') {
+      const obj = fields(item)
+      const id = typeof obj.taskId === 'string' ? obj.taskId : typeof obj.id === 'string' ? obj.id : ''
+      if (id) taskIds.push(id)
+      if (typeof obj.title === 'string' && obj.title) taskTitles.push(obj.title)
+    }
+  }
+  const explicitTitles = stringList(raw.taskTitles)
+  const titles = explicitTitles.length ? explicitTitles : taskTitles
+  const detectedAt = typeof raw.detectedAt === 'number' && Number.isFinite(raw.detectedAt) ? raw.detectedAt : undefined
+  return {
+    projectId,
+    file,
+    taskIds,
+    ...(titles.length ? { taskTitles: titles } : {}),
+    ...(detectedAt !== undefined ? { detectedAt } : {})
+  }
+}
+
+function parseProjectRule(row: unknown, fallbackProjectId: string, index: number): KernelProjectRule | null {
+  if (typeof row === 'string') {
+    const trimmed = row.trim()
+    return trimmed ? { id: `rule-${index}`, projectId: fallbackProjectId, rule: trimmed, createdAt: 0 } : null
+  }
+  const raw = fields(row)
+  const ruleText = typeof raw.rule === 'string' ? raw.rule
+    : typeof raw.text === 'string' ? raw.text
+    : typeof raw.content === 'string' ? raw.content
+    : typeof raw.summary === 'string' ? raw.summary : ''
+  const trimmed = ruleText.trim()
+  if (!trimmed) return null
+  return {
+    id: typeof raw.id === 'string' && raw.id ? raw.id : `rule-${index}`,
+    projectId: typeof raw.projectId === 'string' && raw.projectId ? raw.projectId : fallbackProjectId,
+    rule: trimmed,
+    ...(typeof raw.source === 'string' && raw.source ? { source: raw.source } : {}),
+    ...(typeof raw.taskId === 'string' && raw.taskId ? { taskId: raw.taskId } : {}),
+    createdAt: typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : 0
+  }
+}
+
+function parseArtifact(row: unknown): KernelTaskArtifact {
+  const raw = record<Record<string, unknown>>(row, ['id', 'taskId', 'kind', 'summary', 'uri'], ['createdAt'])
+  return {
+    id: raw.id as string,
+    taskId: raw.taskId as string,
+    kind: raw.kind as string,
+    summary: raw.summary as string,
+    uri: raw.uri as string,
+    sizeBytes: typeof raw.sizeBytes === 'number' && Number.isFinite(raw.sizeBytes) ? raw.sizeBytes : 0,
+    createdAt: raw.createdAt as number
   }
 }
 
@@ -458,5 +591,55 @@ export class KernelClient {
   async deferTask(id: string) {
     return record<{ queueOrder: number; deferCount: number }>(
       await this.request('/api/tasks/' + encodeURIComponent(id) + '/defer', {}), [], ['queueOrder', 'deferCount'])
+  }
+
+  async fanoutWorkflow(input: KernelFanoutInput): Promise<KernelFanoutResult> {
+    const raw = fields(await this.request('/api/workflows/fanout', input, { timeoutMs: 8000 }))
+    return {
+      batchId: typeof raw.batchId === 'string' ? raw.batchId : '',
+      projectId: typeof raw.projectId === 'string' ? raw.projectId : (input.projectId || 'adhoc'),
+      taskIds: stringList(raw.taskIds),
+      joinTaskId: typeof raw.joinTaskId === 'string' ? raw.joinTaskId : null,
+      edges: Array.isArray(raw.edges) ? raw.edges : []
+    }
+  }
+
+  async listCollisions(projectId?: string): Promise<KernelCollision[]> {
+    const query = projectId ? '?' + new URLSearchParams({ projectId }) : ''
+    const raw = await this.request('/api/collisions' + query)
+    const entries = Array.isArray(raw) ? raw
+      : Array.isArray(fields(raw).collisions) ? fields(raw).collisions as unknown[]
+      : Array.isArray(fields(raw).items) ? fields(raw).items as unknown[]
+      : []
+    return entries.map(parseCollision).filter((c): c is KernelCollision => c !== null)
+  }
+
+  async listProjectRules(projectId: string): Promise<KernelProjectRule[]> {
+    const raw = await this.request('/api/projects/' + encodeURIComponent(projectId) + '/rules')
+    const entries = Array.isArray(raw) ? raw
+      : Array.isArray(fields(raw).rules) ? fields(raw).rules as unknown[]
+      : []
+    return entries.map((row, idx) => parseProjectRule(row, projectId, idx)).filter((r): r is KernelProjectRule => r !== null)
+  }
+
+  async addProjectRule(projectId: string, input: { rule: string; taskId?: string; source?: string }): Promise<KernelProjectRule> {
+    const rule = input.rule.trim()
+    if (!rule) throw new Error('规则内容不能为空')
+    const body: Record<string, unknown> = { rule }
+    if (input.taskId) body.taskId = input.taskId
+    if (input.source) body.source = input.source
+    const raw = await this.request('/api/projects/' + encodeURIComponent(projectId) + '/rules', body)
+    return parseProjectRule(raw, projectId, 0) ?? {
+      id: 'rule-saved',
+      projectId,
+      rule,
+      ...(input.taskId ? { taskId: input.taskId } : {}),
+      ...(input.source ? { source: input.source } : {}),
+      createdAt: Date.now()
+    }
+  }
+
+  async listTaskArtifacts(taskId: string): Promise<KernelTaskArtifact[]> {
+    return list(await this.request('/api/tasks/' + encodeURIComponent(taskId) + '/artifacts'), 'artifacts', parseArtifact)
   }
 }

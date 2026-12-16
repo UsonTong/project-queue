@@ -211,6 +211,32 @@ type Change<T> = { input: T; output: QueueUpdate }
 export type CanvasAction = 'pause' | 'resume' | 'defer' | 'cancel'
 export type CanvasSource = 'kernel' | 'ut' | 'project' | 'session'
 export type VerifyProfile = 'standard' | 'fast'
+export type WorkflowMode = 'v0_direct' | 'v1_standard' | 'v2_guarded'
+export type WorkspaceKind = 'git-worktree' | 'scratch' | 'host' | 'wsl-sandbox'
+export type CanvasCollision = {
+  projectId: string
+  file: string
+  taskIds: string[]
+  taskTitles?: string[]
+  detectedAt?: number
+}
+export type CanvasProjectRule = {
+  id: string
+  projectId: string
+  rule: string
+  source?: string
+  taskId?: string
+  createdAt: number
+}
+export type CanvasTaskArtifact = {
+  id: string
+  taskId: string
+  kind: string
+  summary: string
+  uri: string
+  sizeBytes: number
+  createdAt: number
+}
 export type CanvasStageKey = 'dispatch' | 'coding' | 'verify' | 'review' | 'deliver'
 export type CanvasStageItem = {
   key: CanvasStageKey
@@ -308,7 +334,9 @@ export type CanvasTask = {
   maxRework?: number
   spec?: CanvasTaskSpec
   verifyProfile?: VerifyProfile
+  workflowMode?: WorkflowMode
   priority?: number
+  blockedBy?: string[]
   checks?: CanvasCheckItem[]
   commandStats?: CanvasCommandStats
   review?: CanvasReviewInfo
@@ -348,6 +376,7 @@ export type CanvasProject = {
   decisions: number
   stalledCount?: number
   isAdhocGroup?: boolean
+  collisions?: CanvasCollision[]
   tasks: CanvasTask[]
 }
 export type CanvasState = {
@@ -355,6 +384,7 @@ export type CanvasState = {
   syncedAt: number
   error?: string
   projects: CanvasProject[]
+  collisions?: CanvasCollision[]
   totals: { running: number; queued: number; delivered: number; decisions: number; stalled?: number }
   hiddenProbes?: number
 }
@@ -370,9 +400,19 @@ export type CanvasBatchDispatchRequest = {
   sequential?: boolean
   kind?: string
   verifyProfile?: VerifyProfile
+  workflowMode?: WorkflowMode
+  workspaceKind?: WorkspaceKind
+  joinTaskTitle?: string
   prompt?: string
 }
-export type CanvasBatchDispatchResult = { count: number; taskIds: string[]; message: string }
+export type CanvasBatchDispatchResult = {
+  count: number
+  taskIds: string[]
+  joinTaskId?: string | null
+  batchId?: string
+  degraded?: boolean
+  message: string
+}
 export type CanvasQuickAddRequest = {
   projectId: string
   title: string
@@ -481,6 +521,8 @@ export type CanvasSteerTaskRequest = {
   text: string
   interrupt?: boolean
   interruptVerify?: boolean
+  saveAsRule?: boolean
+  projectId?: string
   mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify'
 }
 export type CanvasSteerTaskResult = {
@@ -489,7 +531,31 @@ export type CanvasSteerTaskResult = {
   signalId?: string
   interruptVerify?: boolean
   degraded?: boolean
+  ruleSaved?: boolean
+  ruleMessage?: string
   savedGuide?: CanvasReworkGuide | null
+}
+export type CanvasProjectRulesRequest = { projectId: string }
+export type CanvasProjectRulesResult = {
+  supported: boolean
+  rules: CanvasProjectRule[]
+  message?: string
+}
+export type CanvasAddProjectRuleRequest = {
+  projectId: string
+  rule: string
+  taskId?: string
+}
+export type CanvasAddProjectRuleResult = {
+  supported: boolean
+  rule?: CanvasProjectRule
+  message: string
+}
+export type CanvasTaskArtifactsRequest = { taskId: string }
+export type CanvasTaskArtifactsResult = {
+  supported: boolean
+  artifacts: CanvasTaskArtifact[]
+  message?: string
 }
 export type CanvasOpenWorkspaceRequest = {
   taskId: string
@@ -515,6 +581,9 @@ declare module 'orca' {
     'canvas.taskSignals': { input: CanvasTaskSignalsRequest; output: CanvasTaskSignalsResult }
     'canvas.getPolicy': { input: undefined; output: CanvasPolicyResponse }
     'canvas.updatePolicy': { input: CanvasPolicyPatch; output: CanvasUpdatePolicyResponse }
+    'canvas.projectRules': { input: CanvasProjectRulesRequest; output: CanvasProjectRulesResult }
+    'canvas.addProjectRule': { input: CanvasAddProjectRuleRequest; output: CanvasAddProjectRuleResult }
+    'canvas.taskArtifacts': { input: CanvasTaskArtifactsRequest; output: CanvasTaskArtifactsResult }
     'canvas.openWorkspace': { input: CanvasOpenWorkspaceRequest; output: CanvasOpenWorkspaceResult }
     'canvas.openChat': { input: { projectId: string; botName?: string; chatId?: string }; output: { message: string } }
     'canvas.openQueue': { input: CanvasOpenQueueRequest; output: { message: string; opened?: boolean; focused?: boolean } }

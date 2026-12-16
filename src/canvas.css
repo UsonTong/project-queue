@@ -1892,6 +1892,210 @@ main.withDrawer .singleCockpit {
   word-break: break-word;
 }
 
+/* ── V1.0 Wave 3: Workflow Mode Tags, BlockedBy DAG Tag, Collision Banner, Rules & Artifacts ── */
+.wfTag {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  font-size: 10.5px;
+  line-height: 16px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  color: var(--sub);
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+.wfTag.wf-v0 {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 36%, var(--line));
+  background: color-mix(in srgb, var(--green) 10%, transparent);
+}
+.wfTag.wf-v1 {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 36%, var(--line));
+  background: color-mix(in srgb, var(--blue) 10%, transparent);
+}
+.wfTag.wf-v2 {
+  color: var(--violet);
+  border-color: color-mix(in srgb, var(--violet) 42%, var(--line));
+  background: color-mix(in srgb, var(--violet) 12%, transparent);
+}
+.blockedTag {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  font-size: 10.5px;
+  line-height: 16px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--gold) 44%, var(--line));
+  background: color-mix(in srgb, var(--gold) 12%, transparent);
+  color: var(--gold);
+}
+.collisionBanner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--round);
+  border: 1px solid color-mix(in srgb, var(--gold) 52%, var(--line));
+  background: color-mix(in srgb, var(--gold) 10%, var(--surface));
+}
+.collisionBannerHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.collisionBannerTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-strong);
+}
+.collisionBannerTitle strong {
+  color: var(--gold);
+  font-weight: 650;
+}
+.collisionHint {
+  font-size: 11.5px;
+  color: var(--sub);
+}
+.collisionList {
+  list-style: none;
+  margin: 0;
+  padding: 6px 0 0;
+  border-top: 1px solid color-mix(in srgb, var(--gold) 24%, var(--line));
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.collisionItem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+}
+.collisionChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--gold) 48%, var(--line));
+  background: color-mix(in srgb, var(--gold) 14%, transparent);
+  color: var(--gold);
+}
+.activeTaskCard.isCollided {
+  border-color: color-mix(in srgb, var(--gold) 54%, var(--line));
+}
+.ruleProjSelect {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--base);
+  color: var(--ink);
+  font-size: 11.5px;
+}
+.projectRuleList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 128px;
+  overflow-y: auto;
+}
+.projectRuleItem {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--base);
+  font-size: 11.5px;
+  color: var(--ink-soft);
+}
+.artifactList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.artifactItem {
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.artifactHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.artifactMeta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--sub);
+}
+.artifactKind {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--ink-strong);
+}
+.artifactKind.ak-preview_url {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 38%, var(--line));
+  background: color-mix(in srgb, var(--green) 11%, transparent);
+}
+.artifactKind.ak-handoff_checkpoint {
+  color: var(--violet);
+  border-color: color-mix(in srgb, var(--violet) 40%, var(--line));
+  background: color-mix(in srgb, var(--violet) 12%, transparent);
+}
+.artifactKind.ak-test_report, .artifactKind.ak-review_verdict {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 38%, var(--line));
+  background: color-mix(in srgb, var(--blue) 11%, transparent);
+}
+.artifactSummary {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-soft);
+}
+.artifactUri {
+  display: block;
+  max-width: 100%;
+  font-size: 11px;
+  color: var(--blue);
+}
+
 @media (max-width: 1100px) {
   header { gap: 8px; padding: 8px 12px }
   .tools { order: 3; width: 100%; flex-wrap: wrap }
