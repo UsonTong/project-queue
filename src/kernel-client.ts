@@ -354,19 +354,25 @@ function parseProjectRule(row: unknown, fallbackProjectId: string, index: number
     const trimmed = row.trim()
     return trimmed ? { id: `rule-${index}`, projectId: fallbackProjectId, rule: trimmed, createdAt: 0 } : null
   }
-  const raw = fields(row)
-  const ruleText = typeof raw.rule === 'string' ? raw.rule
+  const outer = fields(row)
+  const raw = outer.rule && typeof outer.rule === 'object' && !Array.isArray(outer.rule) ? fields(outer.rule) : outer
+  const ruleText = typeof raw.ruleText === 'string' ? raw.ruleText
+    : typeof raw.rule_text === 'string' ? raw.rule_text
+    : typeof raw.rule === 'string' ? raw.rule
     : typeof raw.text === 'string' ? raw.text
     : typeof raw.content === 'string' ? raw.content
     : typeof raw.summary === 'string' ? raw.summary : ''
   const trimmed = ruleText.trim()
   if (!trimmed) return null
+  const taskId = typeof raw.sourceTaskId === 'string' && raw.sourceTaskId ? raw.sourceTaskId
+    : typeof raw.source_task_id === 'string' && raw.source_task_id ? raw.source_task_id
+    : typeof raw.taskId === 'string' && raw.taskId ? raw.taskId : ''
   return {
     id: typeof raw.id === 'string' && raw.id ? raw.id : `rule-${index}`,
     projectId: typeof raw.projectId === 'string' && raw.projectId ? raw.projectId : fallbackProjectId,
     rule: trimmed,
     ...(typeof raw.source === 'string' && raw.source ? { source: raw.source } : {}),
-    ...(typeof raw.taskId === 'string' && raw.taskId ? { taskId: raw.taskId } : {}),
+    ...(taskId ? { taskId } : {}),
     createdAt: typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : 0
   }
 }
@@ -626,7 +632,7 @@ export class KernelClient {
     const rule = input.rule.trim()
     if (!rule) throw new Error('规则内容不能为空')
     const body: Record<string, unknown> = { rule }
-    if (input.taskId) body.taskId = input.taskId
+    if (input.taskId) body.sourceTaskId = input.taskId
     if (input.source) body.source = input.source
     const raw = await this.request('/api/projects/' + encodeURIComponent(projectId) + '/rules', body)
     return parseProjectRule(raw, projectId, 0) ?? {

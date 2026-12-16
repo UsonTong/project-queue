@@ -2250,3 +2250,63 @@ test('v1.0.0 第3棒 V2 全链路：DAG 扇出汇聚、adhoc 无仓草稿、文�
     kernel.cleanup()
   }
 })
+
+test('v1.0.0 跨仓对齐真实后端 rules 契约：解析 ruleText/rule_text 与嵌套 { created, rule } 并发送 sourceTaskId', async () => {
+  const kernel = fakeKernelV2()
+  const now = Date.now()
+  const sentBodies: Record<string, unknown>[] = []
+  const stored: { id: string; projectId: string; ruleText: string; sourceTaskId: string | null; enabled: boolean; createdAt: number }[] = [
+    { id: 'rule-real-1', projectId: 'k-alpha', ruleText: '预览部署必须避开 18327 端口', sourceTaskId: '正在施工', enabled: true, createdAt: now - 5000 }
+  ]
+  const realRulesFetcher: typeof fetch = async (input, init) => {
+    const address = new URL(String(input))
+    const method = init?.method ?? 'GET'
+    const parts = address.pathname.split('/')
+    const id = decodeURIComponent(parts[3] ?? '')
+    if (parts[2] === 'projects' && parts[4] === 'rules' && method === 'GET') {
+      return Response.json([
+        ...stored,
+        { id: 'rule-snake-2', projectId: id, rule_text: '禁止触碰 Caddy 反代配置', source_task_id: '普通排队', createdAt: now - 10000 }
+      ])
+    }
+    if (parts[2] === 'projects' && parts[4] === 'rules' && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      sentBodies.push(body)
+      const createdRow = {
+        id: 'rule-real-created',
+        projectId: id,
+        ruleText: String(body.rule ?? ''),
+        sourceTaskId: typeof body.sourceTaskId === 'string' ? body.sourceTaskId : null,
+        enabled: true,
+        createdAt: now
+      }
+      stored.unshift(createdRow)
+      return Response.json({ created: true, rule: createdRow }, { status: 201 })
+    }
+    return kernel.fetcher(input, init)
+  }
+
+  try {
+    const client = await KernelClient.fromFile(kernel.kernelConfigPath, realRulesFetcher)
+    const listed = await client.listProjectRules('k-alpha')
+    assert.equal(listed.length, 2)
+    assert.equal(listed[0].id, 'rule-real-1')
+    assert.equal(listed[0].rule, '预览部署必须避开 18327 端口')
+    assert.equal(listed[0].taskId, '正在施工')
+    assert.equal(listed[1].id, 'rule-snake-2')
+    assert.equal(listed[1].rule, '禁止触碰 Caddy 反代配置')
+    assert.equal(listed[1].taskId, '普通排队')
+
+    const added = await client.addProjectRule('k-alpha', { rule: '禁止修改生产数据库表结构', taskId: '正在施工', source: 'steer' })
+    assert.equal(sentBodies.length, 1)
+    assert.equal(sentBodies[0].rule, '禁止修改生产数据库表结构')
+    assert.equal(sentBodies[0].sourceTaskId, '正在施工')
+    assert.equal(sentBodies[0].taskId, undefined)
+    assert.equal(added.id, 'rule-real-created')
+    assert.equal(added.projectId, 'k-alpha')
+    assert.equal(added.rule, '禁止修改生产数据库表结构')
+    assert.equal(added.taskId, '正在施工')
+  } finally {
+    kernel.cleanup()
+  }
+})
