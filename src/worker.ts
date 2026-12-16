@@ -1727,6 +1727,11 @@ export function createWorker(
       handlePanel('canvas.steerTask', steerTask),
       handlePanel('canvas.openWorkspace', openWorkspace),
       handlePanel('canvas.openQueue', input => openQueue(input)),
+      handlePanel('canvas.focusProject', input => {
+        const projectId = input?.projectId ? str(input.projectId) : null
+        try { postPanel('canvas.focusProject', { projectId }) } catch { /* panel may be closed */ }
+        return { projectId }
+      }),
       handlePanel('queue.clearReworkGuide', ({ taskId }) => serialize(async () => {
         const id = str(taskId)
         if (id && reworkGuides[id]) {

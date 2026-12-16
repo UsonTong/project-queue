@@ -1507,6 +1507,16 @@ function App() {
     return () => clearTimeout(timer)
   }, [message])
 
+  useEffect(() => {
+    const sub = rpc.on('canvas.focusProject', payload => {
+      const nextId = payload?.projectId || null
+      setActiveProjId(nextId)
+      select('')
+      if (!nextId) userMovedRef.current = false
+    })
+    return () => { sub?.dispose?.() }
+  }, [])
+
   const projects = useMemo(() => state?.projects.filter(p => all || p.active) ?? [], [state, all])
   const railBusiness = useMemo(() => projects.filter(p => !p.isAdhocGroup), [projects])
   const railAdhoc = useMemo(() => state?.projects.find(p => p.isAdhocGroup), [state])

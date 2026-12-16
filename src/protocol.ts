@@ -425,6 +425,7 @@ declare module 'orca' {
     'canvas.openWorkspace': { input: CanvasOpenWorkspaceRequest; output: CanvasOpenWorkspaceResult }
     'canvas.openChat': { input: { projectId: string; botName?: string; chatId?: string }; output: { message: string } }
     'canvas.openQueue': { input: CanvasOpenQueueRequest; output: { message: string; opened?: boolean; focused?: boolean } }
+    'canvas.focusProject': { input: { projectId: string | null }; output: { projectId: string | null } }
     'queue.clearReworkGuide': { input: { taskId: string }; output: QueueUpdate }
     'queue.getState': { input: ViewRequest | undefined; output: QueueView }
     'queue.refresh': { output: QueueUpdate }
@@ -447,5 +448,6 @@ declare module 'orca' {
   interface PluginPanelEvents {
     'queue.updated': QueueUpdate
     'queue.focus': { decisionId?: string }
+    'canvas.focusProject': { projectId: string | null }
   }
 }

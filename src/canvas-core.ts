@@ -1157,6 +1157,11 @@ function buildLaneMatcher(projects: Map<string, CanvasProject>, groups: Project[
     register('halo真机', haloTarget)
     register('halo 顺风车', haloTarget)
   }
+  const aigcTarget = aliasMap.get('aigc-canvas-studio')
+  if (aigcTarget) {
+    register('云灵ai', aigcTarget)
+    register('云灵', aigcTarget)
+  }
 
   const sorted = [...aliasMap.entries()].sort(([a], [b]) => b.length - a.length || a.localeCompare(b))
   const search = (text: string): Target | undefined => {
