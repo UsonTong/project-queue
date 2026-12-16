@@ -1664,3 +1664,191 @@ test('混合模式全源画布融合 bot:UT 与 bot:项目 活跃项并严格屏
     kernel.cleanup()
   }
 })
+
+test('v0.10.0 临时插队高优与验证档位、按需 30 行尾日志（清洗 ANSI 与降级）', async () => {
+  const kernel = fakeKernel()
+  const now = Date.now()
+  kernel.events.push({
+    seq: 10, eventId: 'e-dispatch', ts: now - 30_000, entityId: '正在施工', taskId: '正在施工',
+    eventType: 'task.dispatched', payload: { provider: 'codex', model: 'gpt-6.2-sol', dispatchId: 'ctx_live_1' }
+  })
+  let failWorkerRead = false
+  const cliCalls: string[][] = []
+  const w = await mountWorker(createTestWorker(async args => {
+    cliCalls.push(args)
+    if (args[0] === 'worktree' && args[1] === 'ps') {
+      return {
+        worktrees: [
+          {
+            workspaceKind: 'git', worktreeId: 'home::C:/Users/SC990785::term-1', repo: 'home', displayName: 'term-1',
+            path: 'C:/Users/SC990785', status: 'working', lastActivityAt: now - 5_000,
+            terminals: [{ handle: 'term_abc', status: 'running' }],
+            agents: [{ agentType: 'codex', state: 'working', taskTitle: '本地调试终端', updatedAt: now - 5_000 }]
+          }
+        ]
+      }
+    }
+    if (args[0] === 'orchestration' && args[1] === 'worker-read') {
+      if (failWorkerRead) throw new Error('worker_read_unavailable')
+      const manyLines = Array.from({ length: 45 }, (_, i) => `\u001b[32mline-${i + 1}\u001b[0m`).join('\n')
+      return { terminal: { text: manyLines } }
+    }
+    if (args[0] === 'terminal' && args[1] === 'read') {
+      return { terminal: { tail: ['\u001b[33m$ npm test\u001b[0m', 'ok 1 - passed'] } }
+    }
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    return emptySources()
+  }, { kernelFetch: kernel.fetcher }), { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    // 1. quickAdd inserts high-priority task with verifyProfile='fast'
+    await w.request('canvas.getState')
+    const qa = await w.request('canvas.quickAdd', {
+      projectId: 'k-alpha', title: '把登录报错改成中文', verifyProfile: 'fast', urgent: true
+    })
+    assert.equal(qa.verifyProfile, 'fast')
+    assert.ok(qa.priority >= 10)
+    assert.match(qa.message, /轻量快速/)
+    const addCall = kernel.seen.filter(c => c.route === 'POST /api/tasks').at(-1)!
+    assert.equal(addCall.body.verifyProfile, 'fast')
+    assert.equal((addCall.body.spec as Record<string, unknown>).verifyProfile, 'fast')
+    assert.ok(Number(addCall.body.priority) >= 10)
+
+    // 2. taskLogs via dispatchId -> strips ANSI and caps to last 30 lines
+    await w.request('canvas.refresh')
+    const workerLogs = await w.request('canvas.taskLogs', { taskId: '正在施工' })
+    assert.equal(workerLogs.source, 'worker')
+    assert.equal(workerLogs.lines.length, 30)
+    assert.equal(workerLogs.lines[0], 'line-16')
+    assert.equal(workerLogs.lines[29], 'line-45')
+    assert.ok(cliCalls.some(a => a[0] === 'orchestration' && a[1] === 'worker-read' && a.includes('ctx_live_1')))
+
+    // 3. taskLogs degrades safely to kernel events when worker-read fails
+    failWorkerRead = true
+    const fallbackLogs = await w.request('canvas.taskLogs', { taskId: '正在施工' })
+    assert.equal(fallbackLogs.source, 'events')
+    assert.ok(fallbackLogs.lines.length >= 1)
+
+    // 4. taskLogs via terminalHandle on standalone local session
+    const termLogs = await w.request('canvas.taskLogs', { taskId: 'session:home::C:/Users/SC990785::term-1' })
+    assert.equal(termLogs.source, 'terminal')
+    assert.deepEqual(termLogs.lines, ['$ npm test', 'ok 1 - passed'])
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
+test('v0.10.0 阶段自适应 Steer 路由与验货态返工指引持久化联动（全 mock，零触碰真实任务）', async () => {
+  const kernel = fakeKernel()
+  const now = Date.now()
+  kernel.tasks.push({
+    id: '正在验货', projectId: 'k-alpha', title: '验货中的内核任务',
+    status: 'verifying', priority: 1, queueOrder: 10, createdAt: now - 300_000, updatedAt: now - 20_000
+  })
+  kernel.events.push({
+    seq: 20, eventId: 'e-run', ts: now - 60_000, entityId: '正在施工', taskId: '正在施工',
+    eventType: 'task.dispatched', payload: { provider: 'codex', dispatchId: 'ctx_coding_1' }
+  })
+  const cliCalls: string[][] = []
+  const host = mockHost({ settings: { ...kernel.settings, dataSourceMode: 'hybrid' } })
+  const w = await mountWorker(createTestWorker(async args => {
+    cliCalls.push(args)
+    if (args[0] === 'worktree' && args[1] === 'ps') {
+      return {
+        worktrees: [
+          {
+            workspaceKind: 'git', worktreeId: 'home::C:/Users/SC990785::term-s', repo: 'home', displayName: 'term-s',
+            path: 'C:/Users/SC990785', status: 'working', lastActivityAt: now - 5_000,
+            terminals: [{ handle: 'term_local_1', status: 'running' }],
+            agents: [{ agentType: 'codex', state: 'working', taskTitle: '本地终端会话', updatedAt: now - 5_000 }]
+          },
+          {
+            workspaceKind: 'git', worktreeId: 'home::C:/Users/SC990785::chat-s', repo: 'home', displayName: 'chat-s',
+            path: 'C:/Users/SC990785', status: 'working', lastActivityAt: now - 5_000,
+            agents: [{ agentType: 'antigravity', state: 'working', address: 'orca_session_id:sess-local-2', taskTitle: '本地结构化会话', updatedAt: now - 5_000 }]
+          }
+        ]
+      }
+    }
+    if (args[1] === 'item' && args.includes('项目')) {
+      return {
+        items: [{
+          uid: 'p-chat-only', number: 301, status: 'in_progress', title: '纯子对话跟进项',
+          chat: { id: 'chat-sub-301' }, createdAt: now - 60_000, updatedAt: now - 10_000
+        }]
+      }
+    }
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    return emptySources()
+  }, { kernelFetch: kernel.fetcher }), { host })
+  try {
+    await w.request('canvas.refresh')
+
+    // 1. Live dispatchId -> gentle queue vs interrupt
+    const gentle = await w.request('canvas.steerTask', { taskId: '正在施工', text: '优先统一按钮圆角', interrupt: false })
+    assert.equal(gentle.mode, 'queue')
+    assert.deepEqual(cliCalls.at(-1), [
+      'orchestration', 'send', '--to', 'dispatch:ctx_coding_1', '--delivery', 'queue',
+      '--subject', '主人中途 Steer 纠偏', '--body', '优先统一按钮圆角', '--json'
+    ])
+    const hard = await w.request('canvas.steerTask', { taskId: '正在施工', text: '立刻回退接口改名', interrupt: true })
+    assert.equal(hard.mode, 'interrupt')
+    assert.deepEqual(cliCalls.at(-1), [
+      'orchestration', 'send', '--to', 'dispatch:ctx_coding_1', '--interrupt',
+      '--subject', '主人中途 Steer 纠偏', '--body', '立刻回退接口改名', '--json'
+    ])
+
+    // 2. Standalone local terminal handle -> terminal send
+    const termRes = await w.request('canvas.steerTask', {
+      taskId: 'session:home::C:/Users/SC990785::term-s', text: '跑一遍单测', interrupt: true
+    })
+    assert.equal(termRes.mode, 'terminal_interrupt')
+    assert.deepEqual(cliCalls.at(-1), [
+      'terminal', 'send', '--terminal', 'term_local_1', '--text', '跑一遍单测', '--enter', '--interrupt', '--json'
+    ])
+
+    // 3. Standalone structured agent session -> agent send (--now when interrupt)
+    const agentRes = await w.request('canvas.steerTask', {
+      taskId: 'session:home::C:/Users/SC990785::chat-s', text: '顺便看下日志', interrupt: false
+    })
+    assert.equal(agentRes.mode, 'agent')
+    assert.deepEqual(cliCalls.at(-1), ['agent', 'send', 'orca_session_id:sess-local-2', '顺便看下日志', '--json'])
+
+    // 4. Bot sub-chat only -> orchestration send --to bot:项目 --chat ... --type handoff
+    const botRes = await w.request('canvas.steerTask', { taskId: 'bot:project:301', text: '确认下边界' })
+    assert.equal(botRes.mode, 'bot_chat')
+    assert.deepEqual(cliCalls.at(-1), [
+      'orchestration', 'send', '--to', 'bot:项目', '--chat', 'chat-sub-301', '--type', 'handoff',
+      '--subject', '主人中途 Steer 纠偏', '--body', '确认下边界', '--json'
+    ])
+
+    // 5. Kernel verifying stage: stop_verify truthfully refuses; rework_guide persists and surfaces in queue card!
+    await assert.rejects(
+      w.request('canvas.steerTask', { taskId: '正在验货', text: '', mode: 'stop_verify' }),
+      /暂不支持安全强停/
+    )
+    const saved = await w.request('canvas.steerTask', {
+      taskId: '正在验货', text: '如果验货不过，补齐边界校验并保留旧接口', mode: 'rework_guide'
+    })
+    assert.equal(saved.mode, 'rework_guide')
+    assert.equal(saved.savedGuide?.text, '如果验货不过，补齐边界校验并保留旧接口')
+
+    // When task enters needs_decision, queue card automatically carries reworkGuide!
+    kernel.decisions.unshift({ ...kernel.decision('dec-verify-fail', '正在验货', 1), projectId: 'k-alpha' })
+    await w.request('queue.refresh')
+    const qView = await w.request('queue.getState')
+    const card = qView.activeQueue.find(c => c.decisionId === 'dec-verify-fail')!
+    assert.equal(card.reworkGuide?.text, '如果验货不过，补齐边界校验并保留旧接口')
+
+    // Clear rework guide via queue.clearReworkGuide
+    await w.request('queue.clearReworkGuide', { taskId: '正在验货' })
+    const afterClear = await w.request('queue.getState')
+    assert.equal(afterClear.activeQueue.find(c => c.decisionId === 'dec-verify-fail')?.reworkGuide, undefined)
+
+    // Strictly zero messages ever sent to bot:项目经理
+    assert.ok(cliCalls.every(a => !a.includes('bot:项目经理')))
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})

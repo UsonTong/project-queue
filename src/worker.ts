@@ -21,8 +21,8 @@ import type { QueueCard, QueueUpdate } from './protocol'
 import { botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues, parseCachedCatalog } from './model-catalog.ts'
 import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
-import { CanvasHistory, canvasState } from './canvas-core.ts'
-import type { CanvasState } from './protocol'
+import { CanvasHistory, canvasState, isBotHomeWorktree, stripAnsi } from './canvas-core.ts'
+import type { CanvasReworkGuide, CanvasState, VerifyProfile } from './protocol'
 import type { KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
 import { checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
@@ -47,6 +47,7 @@ const CATALOG_CACHE_KEY = 'modelCatalogCache'
 const CATALOG_TTL_MS = 5 * 60 * 1000
 const STALL_JOURNAL_KEY = 'stallWatchJournal'
 const KERNEL_REPOS_KEY = 'stallWatchKernelRepos'
+const REWORK_GUIDES_KEY = 'canvasReworkGuides'
 function frontBotName(value: unknown) {
   const name = str(value)
   return !name || name === '项目经理' ? '项目' : name
@@ -381,6 +382,17 @@ export function createWorker(
     let stallReport = emptyStallReport(watchMode), stallScan: Promise<void> | undefined
     const cachedKernelRepos = await orca.storage.get(KERNEL_REPOS_KEY)
     let kernelRepos = Array.isArray(cachedKernelRepos) ? cachedKernelRepos.map(str).filter(Boolean) : []
+    const rawReworkGuides = object(await orca.storage.get(REWORK_GUIDES_KEY))
+    const reworkGuides: Record<string, CanvasReworkGuide> = {}
+    for (const [taskId, entry] of Object.entries(rawReworkGuides)) {
+      const data = object(entry)
+      const text = str(data.text)
+      const updatedAt = typeof data.updatedAt === 'number' && Number.isFinite(data.updatedAt) ? data.updatedAt : 0
+      if (taskId && text) reworkGuides[taskId] = { text, updatedAt }
+    }
+    async function persistReworkGuides() {
+      await orca.storage.set(REWORK_GUIDES_KEY, reworkGuides)
+    }
     let kernelConfigPath = str(prefs.kernelConfigPath) || DEFAULT_KERNEL_CONFIG
     let kernelStatus: KernelStatus | undefined, kernelClient: KernelClient | undefined, ledger: KernelLedger | undefined
     let kernelWrites = 0
@@ -479,6 +491,11 @@ export function createWorker(
         }
         if (mode === 'kernel' && !kernelStatus.connected && kernelStatus.error) next.warnings.push(kernelStatus.error)
         if (truncated) next.warnings.push('内核的决策列表已达返回上限，处理当前卡片后会继续同步。')
+      }
+      for (const card of next.activeQueue) {
+        if (card.taskId && reworkGuides[card.taskId]) {
+          card.reworkGuide = reworkGuides[card.taskId]
+        }
       }
       if (focusedDecisionId) {
         const focusedIndex = next.activeQueue.findIndex(c =>
@@ -585,6 +602,10 @@ export function createWorker(
       const loaded = await loadSources(run, bot, separateManager(), source)
       const cfg = readConfig(bot)
       source = loaded.data
+      if (loaded.data.worktrees.length) {
+        canvasWorktreesCache = loaded.data.worktrees
+        canvasWorktreesFetchedAt = clock()
+      }
       resolvedHome = undefined
       projectGroups = cfg.groups
       projectStages = cfg.stages || {}
@@ -907,6 +928,10 @@ export function createWorker(
             kernelStatus.pendingDecisions = Math.max(0, kernelStatus.pendingDecisions - 1)
           }
           if (card.decisionId === focusedDecisionId) focusedDecisionId = ''
+          if (card.taskId && reworkGuides[card.taskId]) {
+            delete reworkGuides[card.taskId]
+            void enqueueWrite(persistReworkGuides)
+          }
           delete state.tailOrder[cardKey(card, bot)]
           for (const item of source.items.filter(item => item.decisionId === card.decisionId && validNumber(item))) {
             state.pendingHandled[itemKey(Number(item.number), belongsTo(item, bot), bot)] = {
@@ -1080,6 +1105,7 @@ export function createWorker(
     // waits for serialize(), or consumes the notification journal's receipts.
     const UT_BOT = 'UT'
     const UT_CACHE_TTL_MS = 15000
+    const WORKTREE_CACHE_TTL_MS = 10000
     let history = new CanvasHistory()
     let canvas: CanvasState | undefined, reading: Promise<CanvasState> | undefined
     let canvasClient: KernelClient | undefined
@@ -1089,9 +1115,33 @@ export function createWorker(
     let utItemsCache: Row[] = []
     let utItemsFetchedAt = 0
     let utItemsLoading: Promise<Row[]> | undefined
+    let canvasWorktreesCache: Row[] = []
+    let canvasWorktreesFetchedAt = 0
+    let canvasWorktreesLoading: Promise<Row[]> | undefined
     function invalidateCanvas() {
       canvas = reading = canvasClient = canvasLedger = canvasError = undefined
       history = new CanvasHistory()
+    }
+    async function loadCanvasWorktrees(force = false): Promise<Row[]> {
+      if (simulated) return source.worktrees
+      const now = clock()
+      if (!force && canvasWorktreesFetchedAt && now - canvasWorktreesFetchedAt < WORKTREE_CACHE_TTL_MS) {
+        return canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
+      }
+      if (canvasWorktreesLoading) return canvasWorktreesLoading
+      canvasWorktreesLoading = (async () => {
+        try {
+          const result = await run(['worktree', 'ps', '--since', '24h', '--limit', '100', '--json'], true)
+          if (Array.isArray(result.worktrees)) {
+            canvasWorktreesCache = rows(result.worktrees)
+            canvasWorktreesFetchedAt = clock()
+          }
+        } catch {
+          // Fall back silently to previous cache or source.worktrees.
+        }
+        return canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
+      })().finally(() => { canvasWorktreesLoading = undefined })
+      return canvasWorktreesLoading
     }
     async function loadCanvasUtItems(force = false): Promise<Row[]> {
       if (simulated || mode === 'kernel') return utItemsCache
@@ -1115,12 +1165,15 @@ export function createWorker(
     }
     function buildCanvas(data: KernelLedger, at: number, includeProbes: boolean, error?: string): CanvasState {
       const frontItems = source.items.filter(item => belongsTo(item, bot) === bot)
+      const activeWorktrees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
       const next = canvasState(data, history, at, snapshot.projects, {
         includeProbes,
         botItems: [...frontItems, ...utItemsCache],
         frontBotName: bot,
         utBotName: UT_BOT,
-        repos: source.repos
+        repos: source.repos,
+        worktrees: activeWorktrees,
+        reworkGuides
       })
       if (error) next.error = error
       canvasIncludeProbes = includeProbes
@@ -1150,7 +1203,8 @@ export function createWorker(
         const [data, eventError] = await Promise.all([
           client.readLedger(),
           readEvents().catch(() => '事件同步延迟'),
-          loadCanvasUtItems(forceUt)
+          loadCanvasUtItems(forceUt),
+          loadCanvasWorktrees(forceUt)
         ])
         if (history !== events || version !== kernelWrites || stopped) return canvas ?? offlineCanvas('正在重新同步')
         canvasClient = client
@@ -1244,6 +1298,7 @@ export function createWorker(
         if (!items.length) throw new Error('请至少输入一条任务')
         const sequential = input.sequential === true
         const kind = str(input.kind)
+        const verifyProfile: VerifyProfile | undefined = input.verifyProfile === 'fast' ? 'fast' : input.verifyProfile === 'standard' ? 'standard' : undefined
         const createdIds: string[] = []
         let prevId = ''
         for (let i = 0; i < items.length; i++) {
@@ -1254,10 +1309,12 @@ export function createWorker(
             const saved = await client.addTask({
               projectId,
               title,
+              ...(verifyProfile ? { verifyProfile } : {}),
               spec: {
                 goal,
                 description: goal,
                 ...(kind && kind !== 'auto' ? { kind } : {}),
+                ...(verifyProfile ? { verifyProfile } : {}),
                 ...(sequential && prevId ? { dependsOn: [prevId] } : {})
               }
             })
@@ -1288,12 +1345,285 @@ export function createWorker(
         }
       })
     }
+    function quickAdd(input: PluginRequestInput<'canvas.quickAdd'>) {
+      const projectId = str(input.projectId)
+      if (!projectId) throw new Error('请先选择目标项目')
+      const titleRaw = nonempty(input.title)
+      const verifyProfile: VerifyProfile = input.verifyProfile === 'fast' ? 'fast' : 'standard'
+      const urgent = input.urgent !== false
+      return interact('canvas/quickAdd/' + projectId, async () => {
+        const client = canvasClient ?? (mode === 'bots' ? undefined : await KernelClient.fromFile(kernelConfigPath, kernelFetch))
+        if (!client || mode === 'bots') throw new Error('内核暂未连接，请刷新后重试')
+        const existingTasks = (canvasLedger?.tasks ?? ledger?.tasks ?? []).filter(t =>
+          t.projectId === projectId && ['queued', 'rework_queued'].includes(t.status))
+        const maxPrio = existingTasks.reduce((max, t) => Math.max(max, Number(t.priority) || 0), 0)
+        const priority = urgent ? Math.max(10, maxPrio + 1) : 0
+        const title = titleRaw.length <= 500 ? titleRaw : titleRaw.slice(0, 499).replace(/[\uD800-\uDBFF]$/, '').trimEnd() + '…'
+        const saved = await client.addTask({
+          projectId,
+          title,
+          priority,
+          verifyProfile,
+          spec: { goal: title, description: title, verifyProfile }
+        })
+        if (ledger) ledger.tasks = [...ledger.tasks.filter(t => t.id !== saved.id), saved]
+        kernelWrites++
+        reading = undefined
+        canvas = undefined
+        canvasLedger = undefined
+        refreshAfterAction()
+        const profileLabel = verifyProfile === 'fast' ? '轻量快速' : '标准重甲'
+        return {
+          taskId: saved.id,
+          priority: saved.priority,
+          verifyProfile,
+          message: `已插入队头（${profileLabel}，优先级 ${saved.priority}）`
+        }
+      })
+    }
+
+    function extractTailLines(raw: Row, maxLines = 30): string[] {
+      const collected: string[] = []
+      const pushLines = (text: string) => {
+        for (const line of stripAnsi(text).split('\n')) {
+          const trimmed = line.trimEnd()
+          if (trimmed.trim()) collected.push(trimmed)
+        }
+      }
+      const transcript = object(raw.transcript)
+      const messages = rows(transcript.messages)
+      for (const msg of messages) {
+        const role = str(msg.role)
+        if (!['assistant', 'system', 'tool'].includes(role)) continue
+        const blocks = rows(msg.blocks)
+        if (blocks.length) {
+          for (const block of blocks) {
+            if (block.type === 'text' && str(block.text)) pushLines(str(block.text))
+            else if (block.type === 'tool-result' && str(block.output)) pushLines(str(block.output))
+            else if (block.type === 'tool-use' && str(block.name)) pushLines(`[工具] ${str(block.name)}`)
+          }
+        } else if (str(msg.text) || str(msg.content)) {
+          pushLines(str(msg.text) || str(msg.content))
+        }
+      }
+      const term = object(raw.terminal)
+      if (Array.isArray(term.tail)) {
+        for (const entry of term.tail) {
+          const t = typeof entry === 'string' ? entry : str(object(entry).text) || str(object(entry).content)
+          if (t) pushLines(t)
+        }
+      }
+      if (Array.isArray(term.lines)) {
+        for (const entry of term.lines) {
+          const t = typeof entry === 'string' ? entry : str(object(entry).text) || str(object(entry).content)
+          if (t) pushLines(t)
+        }
+      }
+      for (const key of ['text', 'output', 'content'] as const) {
+        if (str(term[key])) pushLines(str(term[key]))
+      }
+      if (!collected.length && str(raw.output)) pushLines(str(raw.output))
+      return collected.slice(-maxLines)
+    }
+
+    function isProtectedBotWorkspace(workspaceId: string): boolean {
+      if (!workspaceId) return false
+      if (/^folder:/i.test(workspaceId)) return true
+      const activeWorktrees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
+      const hit = activeWorktrees.find(w => str(w.worktreeId) === workspaceId || str(w.id) === workspaceId)
+      if (hit && isBotHomeWorktree(hit)) return true
+      return /[\\/]\.orca[\\/]bots(?:[\\/]|$)/i.test(workspaceId)
+    }
+
+    async function taskLogs(input: PluginRequestInput<'canvas.taskLogs'>) {
+      const fetchedAt = clock()
+      const taskId = str(input.taskId)
+      const task = canvas?.projects.flatMap(p => p.tasks).find(t => t.id === taskId)
+      const dispatchId = task?.dispatchId || str(input.dispatchId)
+      const workspace = task?.workspace || str(input.workspace)
+      const protectedBotHome = isProtectedBotWorkspace(workspace)
+      let terminalHandle = !protectedBotHome ? (task?.terminalHandle || str(input.terminalHandle)) : ''
+
+      if (dispatchId && !simulated) {
+        try {
+          const raw = await deliver(['orchestration', 'worker-read', '--dispatch', dispatchId, '--limit', '120', '--json'])
+          const lines = extractTailLines(raw, 30)
+          if (lines.length) return { lines, source: 'worker' as const, fetchedAt }
+        } catch {
+          // Degrade safely to terminal or event summary.
+        }
+      }
+
+      if (!terminalHandle && workspace && !protectedBotHome && !simulated && task?.source === 'session') {
+        try {
+          const selector = workspace.includes('::') ? 'id:' + workspace : 'name:' + workspace
+          const listed = await deliver(['terminal', 'list', '--worktree', selector, '--limit', '5', '--json'])
+          const terms = rows(listed.terminals)
+          const live = terms.find(t => str(t.status).toLowerCase() === 'running') ?? terms[0]
+          terminalHandle = str(live?.handle)
+        } catch {
+          // Ignore if worktree has no live terminals.
+        }
+      }
+
+      if (terminalHandle && !protectedBotHome && !simulated) {
+        try {
+          const raw = await deliver(['terminal', 'read', '--terminal', terminalHandle, '--limit', '120', '--json'])
+          const lines = extractTailLines(raw, 30)
+          if (lines.length) return { lines, source: 'terminal' as const, fetchedAt }
+        } catch {
+          // Degrade safely to event summary.
+        }
+      }
+
+      // Assemble factual fallback summary from kernel verification commands, checks, and recent events.
+      const fallback: string[] = []
+      if (task?.commandStats?.items.length) {
+        for (const cmd of task.commandStats.items) {
+          const statusTxt = cmd.timedOut ? '超时' : cmd.ok ? (cmd.testsExecuted ? `通过 (${cmd.testsExecuted} 测)` : '通过') : `失败 (exit=${cmd.exitCode ?? '?'})`
+          fallback.push(`$ ${cmd.command} -> ${statusTxt}`)
+        }
+      }
+      if (task?.checks?.length) {
+        for (const chk of task.checks) {
+          fallback.push(`[关口:${chk.label}] ${chk.status}${chk.detail ? ' - ' + chk.detail : ''}`)
+        }
+      }
+      const eventSource = task?.timeline?.length ? task.timeline : task?.events ?? []
+      for (const ev of [...eventSource].reverse()) {
+        const ts = ev.at ? new Date(ev.at).toTimeString().slice(0, 8) : '--:--:--'
+        fallback.push(`[${ts}] ${ev.text}`)
+      }
+      if (!fallback.length && task?.microActions?.length) {
+        for (const m of [...task.microActions].reverse()) {
+          const ts = m.at ? new Date(m.at).toTimeString().slice(0, 8) : '--:--:--'
+          fallback.push(`[${ts}] ${m.text}`)
+        }
+      }
+      if (fallback.length) {
+        return {
+          lines: fallback.slice(-30),
+          source: 'events' as const,
+          message: '当前展示内核事件与验货输出摘要（无独立实时终端流）',
+          fetchedAt
+        }
+      }
+      return {
+        lines: [],
+        source: 'unavailable' as const,
+        message: '暂未采集到实时终端输出，可点击「跳工作区」直接查看。',
+        fetchedAt
+      }
+    }
+
+    function steerTask(input: PluginRequestInput<'canvas.steerTask'>) {
+      const taskId = str(input.taskId)
+      if (!taskId) throw new Error('缺少目标任务标识')
+      const modeOpt = input.mode || 'steer'
+      return interact('canvas/steer/' + taskId, async () => {
+        if (modeOpt === 'clear_rework_guide') {
+          delete reworkGuides[taskId]
+          await enqueueWrite(persistReworkGuides)
+          canvas = undefined
+          void publish().catch(() => {})
+          return { message: '已清除下轮返工指引', mode: 'clear_rework_guide', savedGuide: null }
+        }
+        if (modeOpt === 'stop_verify') {
+          // Verified in agent-kernel/src/state/state-machine.ts: verifying holds an active autopilot lease,
+          // and external HTTP /pause or /cancel always rejects with 409. Never fake success or kill processes.
+          throw new Error('当前内核验货持租锁，外部接口暂不支持安全强停；请改用「挂为下轮返工指引」')
+        }
+        const text = nonempty(input.text)
+        const task = canvas?.projects.flatMap(p => p.tasks).find(t => t.id === taskId)
+        if (modeOpt === 'rework_guide' || (task?.source === 'kernel' && task.status === 'verifying')) {
+          const savedGuide: CanvasReworkGuide = { text: short(text, 2000), updatedAt: clock() }
+          reworkGuides[taskId] = savedGuide
+          await enqueueWrite(persistReworkGuides)
+          canvas = undefined
+          void publish().catch(() => {})
+          return {
+            message: '已挂为下轮返工指引（若本次验货未过，拍板时可一键带入）',
+            mode: 'rework_guide',
+            savedGuide
+          }
+        }
+        if (!task) throw new Error('任务状态已变化，请刷新后重试')
+        const interrupt = input.interrupt === true
+
+        // 1. Live dispatchId (kernel running worker or Bot Worker)
+        if (task.dispatchId) {
+          const args = [
+            'orchestration', 'send',
+            '--to', 'dispatch:' + task.dispatchId,
+            ...(interrupt ? ['--interrupt'] : ['--delivery', 'queue']),
+            '--subject', '主人中途 Steer 纠偏',
+            '--body', text,
+            '--json'
+          ]
+          if (!simulated) await deliver(args)
+          return {
+            message: interrupt ? '已发送【立刻打断改向】Steer 指令' : '已发送【温和插话（不打断）】Steer 指令',
+            mode: interrupt ? 'interrupt' : 'queue'
+          }
+        }
+
+        // 2. Standalone local session with terminal handle (strictly never type into Bot home terminals)
+        const protectedBotHome = isProtectedBotWorkspace(task.workspace || '')
+        if (task.terminalHandle && !protectedBotHome) {
+          const args = [
+            'terminal', 'send',
+            '--terminal', task.terminalHandle,
+            '--text', text,
+            '--enter',
+            ...(interrupt ? ['--interrupt'] : []),
+            '--json'
+          ]
+          if (!simulated) await deliver(args)
+          return {
+            message: interrupt ? '已向终端发送【立刻打断】Steer 指令' : '已向终端发送 Steer 指令',
+            mode: interrupt ? 'terminal_interrupt' : 'terminal'
+          }
+        }
+
+        // 3. Standalone local structured agent session (orca_session_id:...)
+        if (task.sessionAddress && task.sessionAddress.startsWith('orca_session_id:') && !protectedBotHome) {
+          const args = ['agent', 'send', task.sessionAddress, text, ...(interrupt ? ['--now'] : []), '--json']
+          if (!simulated) await deliver(args)
+          return {
+            message: interrupt ? '已向会话发送【立刻打断改向】指令' : '已向活跃会话发送纠偏指令',
+            mode: interrupt ? 'agent_now' : 'agent'
+          }
+        }
+
+        // 4. Bot sub-chat (strictly never route to bot:项目经理)
+        if (task.botName && task.botName !== '项目经理' && task.chatId) {
+          const args = [
+            'orchestration', 'send',
+            '--to', 'bot:' + task.botName,
+            '--chat', task.chatId,
+            '--type', 'handoff',
+            '--subject', '主人中途 Steer 纠偏',
+            '--body', text,
+            '--json'
+          ]
+          if (!simulated) await deliver(args)
+          return {
+            message: `已向 ${task.botName} 关联对话发送 Steer 纠偏指引`,
+            mode: 'bot_chat'
+          }
+        }
+
+        throw new Error('该任务当前没有可触达的活跃通道（无 dispatchId、终端句柄或关联对话）')
+      })
+    }
+
     function openWorkspace(input: PluginRequestInput<'canvas.openWorkspace'>) {
       return interact('canvas/workspace/' + input.taskId, async () => {
         const branch = str(input.branch)
         const dispatchId = str(input.dispatchId)
         const workspace = str(input.workspace)
-        const matchedTree = source.worktrees.find(tree => {
+        const activeWorktrees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
+        const matchedTree = activeWorktrees.find(tree => {
           const id = str(tree.id) || str(tree.worktreeId)
           const treeBranch = str(tree.branch)
           const treeName = str(tree.displayName)
@@ -1392,8 +1722,20 @@ export function createWorker(
       handlePanel('canvas.taskAction', taskAction),
       handlePanel('canvas.setConcurrency', setConcurrency),
       handlePanel('canvas.batchDispatch', batchDispatch),
+      handlePanel('canvas.quickAdd', quickAdd),
+      handlePanel('canvas.taskLogs', taskLogs),
+      handlePanel('canvas.steerTask', steerTask),
       handlePanel('canvas.openWorkspace', openWorkspace),
       handlePanel('canvas.openQueue', input => openQueue(input)),
+      handlePanel('queue.clearReworkGuide', ({ taskId }) => serialize(async () => {
+        const id = str(taskId)
+        if (id && reworkGuides[id]) {
+          delete reworkGuides[id]
+          await enqueueWrite(persistReworkGuides)
+          canvas = undefined
+        }
+        return counts(await publish(true))
+      })),
       handlePanel('canvas.openChat', ({ projectId, botName: targetBot, chatId: targetChatId }) => interact('canvas/chat', async () => {
         const owner = str(targetBot) === UT_BOT ? UT_BOT : bot
         if (owner === UT_BOT) {

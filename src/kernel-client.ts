@@ -44,6 +44,7 @@ export type KernelTaskSpec = {
   constraints?: string[]
   dependsOn?: string[]
   provider?: string
+  verifyProfile?: 'standard' | 'fast'
 }
 export type KernelTask = {
   id: string; projectId: string; title: string; status: string; priority: number; queueOrder: number
@@ -68,7 +69,9 @@ export type TaskInput = {
     acceptance?: string[]
     constraints?: string[]
     dependsOn?: string[]
+    verifyProfile?: 'standard' | 'fast'
   }
+  verifyProfile?: 'standard' | 'fast'
   priority?: number
   maxRework?: number
 }

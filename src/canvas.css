@@ -50,7 +50,14 @@ html.light body, html[data-theme="light"] body {
 }
 
 #canvas { display: flex; flex-direction: column; height: 100dvh; overflow: hidden }
-main { flex: 1; min-height: 0; position: relative }
+.cockpitShell {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 204px minmax(0, 1fr);
+  overflow: hidden;
+}
+main { flex: 1; min-width: 0; min-height: 0; position: relative; overflow: hidden }
 button { color: inherit; background: transparent; border: 0; font: inherit; cursor: pointer; border-radius: 6px; padding: 5px 9px; white-space: nowrap; transition: background .12s, color .12s, border-color .12s }
 button:hover, .switch button[aria-pressed=true], .probeToggle[aria-pressed=true] { color: var(--hover-ink); background: var(--hover) }
 button:disabled { opacity: .48; cursor: not-allowed }
@@ -142,6 +149,14 @@ i { width: 7px; height: 7px; border-radius: 50%; background: var(--tone); displa
   padding: 12px 14px 12px 16px;
   border-right: 1px solid var(--line-soft);
   background: color-mix(in srgb, var(--base) 26%, transparent);
+}
+.laneHeadClickable {
+  pointer-events: auto;
+  cursor: pointer;
+  transition: background .12s;
+}
+.laneHeadClickable:hover {
+  background: color-mix(in srgb, var(--blue) 9%, var(--surface));
 }
 .laneTitle {
   align-items: flex-start;
@@ -344,6 +359,66 @@ article.card {
 .sourceChip.src-project {
   color: color-mix(in srgb, var(--violet) 72%, var(--sub));
   border-color: color-mix(in srgb, var(--violet) 28%, var(--line));
+}
+.sourceChip.src-session {
+  color: color-mix(in srgb, var(--violet) 82%, var(--ink));
+  border-color: color-mix(in srgb, var(--violet) 38%, var(--line));
+  background: color-mix(in srgb, var(--violet) 11%, transparent);
+}
+.profileTag {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  font-size: 10.5px;
+  line-height: 16px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  color: var(--sub);
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+.profileTag.fast {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 36%, var(--line));
+  background: color-mix(in srgb, var(--green) 11%, transparent);
+}
+.pulseDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+}
+.pulseDot.pLive {
+  background: var(--green);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 24%, transparent);
+}
+.pulseDot.pWarn {
+  background: var(--gold);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--gold) 26%, transparent);
+}
+.pulseDot.pIdle { background: var(--slate) }
+.hbPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: 500 11px var(--mono);
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.hbPill.hbOk {
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+}
+.hbPill.hbWarn {
+  background: color-mix(in srgb, var(--gold) 16%, transparent);
+  color: var(--gold);
+  font-weight: 600;
+}
+article.focus.isStalled {
+  border-color: color-mix(in srgb, var(--gold) 68%, var(--line));
 }
 
 /* ── A-Tier: Focus Hero Card (300 x 168 Uniform Slot, 1px Semantic Border) ── */
@@ -599,7 +674,7 @@ output {
 }
 
 /* ── Deep Detail Drawer (448px responsive) ── */
-aside {
+aside.detailDrawer {
   position: absolute;
   right: 0;
   top: 0;
@@ -625,8 +700,8 @@ aside {
 }
 h2 { font-size: 16.5px; line-height: 1.4; margin: 12px 0 6px; color: var(--ink-strong) }
 .drawerSub, dt { color: var(--sub); font-size: 12px }
-aside .steps { margin: 16px 0 14px }
-aside .steps em { font-size: 11.5px }
+aside.detailDrawer .steps { margin: 16px 0 14px }
+aside.detailDrawer .steps em { font-size: 11.5px }
 .drawerLive { margin: 14px 0; padding: 8px 10px }
 .drawerLive span, .drawerLive .liveSub { -webkit-line-clamp: unset; display: block; white-space: normal }
 .drawerActions { margin: 12px 0 4px }
@@ -921,10 +996,598 @@ dd { margin: 0; font-family: var(--mono); color: var(--ink-soft) }
   color: #ffffff;
 }
 
+/* ── Left Project Navigation Rail (v0.10.0) ── */
+.projectRail {
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  padding: 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  overflow: hidden;
+}
+.railHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 6px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--sub);
+}
+.railVer { font-family: var(--mono); font-weight: 500; opacity: .75 }
+.railList {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.railAdhocWrap {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.railBtn {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  white-space: normal;
+}
+.railBtn:hover {
+  background: var(--hover);
+  color: var(--hover-ink);
+}
+.railBtn.active {
+  background: color-mix(in srgb, var(--blue) 14%, transparent);
+  border-color: color-mix(in srgb, var(--blue) 45%, var(--line));
+}
+.railTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.railName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.railMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--sub);
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--ink-soft);
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+.pillLive {
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 36%, var(--line));
+}
+.pillWarn {
+  background: color-mix(in srgb, var(--gold) 15%, transparent);
+  color: var(--gold);
+  border-color: color-mix(in srgb, var(--gold) 40%, var(--line));
+}
+.pillPurple {
+  background: color-mix(in srgb, var(--violet) 15%, transparent);
+  color: var(--violet);
+  border-color: color-mix(in srgb, var(--violet) 40%, var(--line));
+}
+
+/* ── Single-Project Cockpit (v0.10.0) ── */
+.singleCockpit {
+  height: 100%;
+  overflow-y: auto;
+  padding: 14px 18px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.cockpitTopbar {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  padding: 10px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ctLeft, .ctActions, .ctConc {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.ctLeft h2 { margin: 0; font-size: 15px; font-weight: 700; color: var(--ink-strong) }
+.ctTag { font-size: 11.5px; color: var(--sub) }
+.ctConc {
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+}
+.btnPrimary {
+  border: 1px solid var(--blue);
+  background: color-mix(in srgb, var(--blue) 88%, #000 12%);
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 12px;
+  padding: 5px 11px;
+}
+.btnPrimary:hover:not(:disabled) {
+  background: var(--blue);
+  color: #ffffff;
+}
+.btnGhost {
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--ink);
+  font-size: 12px;
+  padding: 5px 10px;
+}
+.btnSm {
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--ink);
+  font-size: 11.5px;
+  padding: 3px 9px;
+}
+.btnXs {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink-soft);
+  font-size: 11px;
+  padding: 2px 7px;
+}
+.btnDangerSm {
+  border: 1px solid color-mix(in srgb, var(--red) 38%, var(--line));
+  background: color-mix(in srgb, var(--red) 10%, var(--surface));
+  color: var(--red);
+  font-size: 11.5px;
+  padding: 3px 9px;
+}
+.btnDangerSm:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--red) 18%, var(--surface));
+  border-color: var(--red);
+  color: var(--red);
+}
+.dangerSolidSm {
+  border: 1px solid var(--red);
+  background: var(--red);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+}
+.quickAddBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--round);
+  background: color-mix(in srgb, var(--blue) 8%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--blue) 36%, var(--line));
+}
+
+/* Upper Single-Project Pipeline Box */
+.singlePipelineBox {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  padding: 12px 14px;
+  background-image: radial-gradient(var(--dots) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+.boxHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sub);
+}
+.pipeFlow {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.pipeSlot {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  flex: 1 1 220px;
+  min-width: 210px;
+}
+.pipeCard {
+  flex: 1 1 210px;
+  min-width: 196px;
+  background: var(--base);
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+  transition: border-color .12s;
+}
+.pipeCard:hover { border-color: var(--line-strong) }
+.pipeCard.pipeLive { border-color: color-mix(in srgb, var(--blue) 52%, var(--line)) }
+.pipeCard.pipeWarn { border-color: color-mix(in srgb, var(--gold) 62%, var(--line)) }
+.pipeCard.pipeDone { border-color: color-mix(in srgb, var(--green) 42%, var(--line)); cursor: default }
+.pipeCard.pipeEmpty { cursor: default }
+.pipeCardHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pipeHeadTags { display: flex; align-items: center; gap: 5px }
+.pipeTitle {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink-strong);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.pipeNote { font-size: 11.5px; color: var(--sub) }
+.pipeArrow {
+  display: flex;
+  align-items: center;
+  color: var(--sub);
+  font-weight: 700;
+  font-size: 14px;
+  flex: none;
+}
+.pipeMiniLink {
+  width: 100%;
+  justify-content: flex-start;
+  padding: 2px 4px;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pipeMiniLink span { overflow: hidden; text-overflow: ellipsis }
+.pipeStageStrip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 3px;
+  margin-top: auto;
+}
+.pipeSt {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 2px 2px;
+  border-radius: 4px;
+  background: var(--soft);
+  color: var(--sub);
+  font: 10px/1.25 var(--mono);
+}
+.pipeSt b { font-weight: 600 }
+.pipeSt.pst-done { background: color-mix(in srgb, var(--green) 15%, transparent); color: var(--green) }
+.pipeSt.pst-active { background: color-mix(in srgb, var(--blue) 20%, transparent); color: var(--blue) }
+.pipeSt.pst-stalled { background: color-mix(in srgb, var(--gold) 22%, transparent); color: var(--gold) }
+
+/* Lower Queue Stream */
+.cockpitStream {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.secBar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--sub);
+  padding: 4px 0 6px;
+  border-bottom: 1px solid var(--line);
+}
+.streamEmpty {
+  padding: 10px 4px;
+  font-size: 12px;
+  color: var(--sub);
+}
+.activeTaskCard {
+  background: var(--base);
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.activeTaskCard.isRunning { border-color: color-mix(in srgb, var(--blue) 48%, var(--line)) }
+.activeTaskCard.isStalled { border-color: color-mix(in srgb, var(--gold) 65%, var(--line)) }
+.tcHead {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.tcTags, .tcBtns {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.tcTitle {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink-strong);
+  cursor: pointer;
+}
+.tcTitle:hover { color: var(--blue) }
+.subWorkerLine {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+.stageChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font: 11px var(--mono);
+}
+.drawerStages { margin: 6px 0 10px }
+.stChip {
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--soft);
+  color: var(--sub);
+  border: 1px solid var(--line);
+}
+.stChip.st-done {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 32%, var(--line));
+  background: color-mix(in srgb, var(--green) 10%, transparent);
+}
+.stChip.st-active {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 45%, var(--line));
+  background: color-mix(in srgb, var(--blue) 12%, transparent);
+  font-weight: 600;
+}
+.stChip.st-stalled {
+  color: var(--gold);
+  border-color: color-mix(in srgb, var(--gold) 50%, var(--line));
+  background: color-mix(in srgb, var(--gold) 14%, transparent);
+  font-weight: 600;
+}
+.microBox {
+  background: color-mix(in srgb, var(--surface) 75%, var(--base));
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.microItem {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+.microTs { flex: none; font-size: 11px; color: var(--sub) }
+
+.tailLogBox {
+  background: color-mix(in srgb, var(--base) 85%, #000 15%);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tailLogHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--sub);
+}
+.tailLogPre {
+  margin: 0;
+  max-height: 280px;
+  overflow: auto;
+  font: 11px/1.5 var(--mono);
+  color: var(--ink-soft);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tailLogEmpty { font-size: 11.5px; color: var(--sub) }
+
+/* Steer & Verify-Stage Boxes */
+.steerRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding-top: 2px;
+}
+.steerInput {
+  flex: 1 1 220px;
+  min-width: 180px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font: 12px/1.4 var(--font-sans, var(--orca-font-sans, "Segoe UI", "Microsoft YaHei", sans-serif));
+}
+.steerInput:focus { outline: none; border-color: var(--blue) }
+.steerInput:disabled { opacity: .55; cursor: not-allowed }
+.modeToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  cursor: pointer;
+  user-select: none;
+}
+.modeToggle.disabled { opacity: .5; cursor: not-allowed }
+.verifySteerBox {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  background: color-mix(in srgb, var(--gold) 8%, var(--surface));
+  border: 1px dashed color-mix(in srgb, var(--gold) 48%, var(--line));
+  border-radius: 6px;
+  padding: 9px 11px;
+}
+.verifySteerHead {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+}
+.verifySteerHead strong { color: var(--gold) }
+.reworkBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--gold) 36%, var(--line));
+  background: color-mix(in srgb, var(--gold) 10%, var(--base));
+  font-size: 12px;
+  color: var(--ink);
+}
+
+/* Queue & Done Rows */
+.queueRows, .doneRows {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.qRow {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 7px;
+  background: var(--base);
+  border: 1px solid var(--line);
+}
+.qRow.qDecision { border-color: color-mix(in srgb, var(--gold) 52%, var(--line)) }
+.qRowMain {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.qLeft { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 }
+.qTitleLine { display: flex; flex-wrap: wrap; align-items: center; gap: 6px }
+.qTitleBtn {
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-strong);
+  text-align: left;
+  white-space: normal;
+}
+.qTitleBtn:hover { color: var(--blue); background: transparent }
+.qMetaLine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--sub);
+}
+.qActs, .inlineConfirm { display: flex; flex-wrap: wrap; align-items: center; gap: 5px }
+.doneRowBtn {
+  width: 100%;
+  justify-content: space-between;
+  padding: 8px 11px;
+  border-radius: 7px;
+  background: var(--base);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  white-space: normal;
+  text-align: left;
+}
+.doneRowBtn:hover { border-color: var(--line-strong); background: var(--soft) }
+.doneRowLeft, .doneRowMeta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.doneRowTitle { font-size: 12.5px; font-weight: 550; color: var(--ink-strong) }
+
 @media (max-width: 1100px) {
   header { gap: 8px; padding: 8px 12px }
   .tools { order: 3; width: 100%; flex-wrap: wrap }
   .metrics { gap: 12px }
+}
+@media (max-width: 780px) {
+  .cockpitShell { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr) }
+  .projectRail { border-right: 0; border-bottom: 1px solid var(--line); max-height: 156px }
+  .railList { flex-direction: row; overflow-x: auto; overflow-y: hidden }
+  .railBtn { flex: 0 0 auto; width: auto; min-width: 140px }
 }
 @media (max-width: 580px) {
   header { font-size: 11px }
@@ -938,5 +1601,5 @@ dd { margin: 0; font-family: var(--mono); color: var(--ink-soft) }
   .sync { margin-left: auto }
 }
 @media (prefers-reduced-motion: reduce) {
-  .running i, aside, .react-flow .react-flow__edge.animated path { animation: none }
+  .running i, aside.detailDrawer, .react-flow .react-flow__edge.animated path { animation: none }
 }

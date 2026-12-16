@@ -582,6 +582,17 @@ html.light {
 .q-headline { font-size: 17px; font-weight: 600; line-height: 1.42; letter-spacing: -.015em; color: var(--fg) }
 .q-desc { font-size: 13px; color: var(--muted); line-height: 1.6 }
 .q-desc.kernel-context { white-space: pre-wrap; overflow-wrap: anywhere }
+.rework-guide-box {
+  padding: 9px 11px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--line));
+  background: color-mix(in srgb, var(--amber) 9%, var(--surface));
+  display: grid;
+  gap: 7px;
+}
+.rework-guide-head { font-size: 11.5px; font-weight: 600; color: var(--amber-fg) }
+.rework-guide-txt { font-size: 12.5px; line-height: 1.5; color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere }
+.rework-guide-acts { display: flex; flex-wrap: wrap; gap: 6px }
 .techDetails {
   border-top: 1px solid var(--line-soft);
   padding-top: 10px;
@@ -1646,6 +1657,18 @@ function renderQueueView(s) {
         </div></details>`
       : '';
 
+    const reworkGuideHtml = cur.reworkGuide && cur.reworkGuide.text
+      ? `<div class="rework-guide-box">
+          <div class="rework-guide-head">你在验货期间预挂的下轮返工指引</div>
+          <div class="rework-guide-txt">${esc(cur.reworkGuide.text)}</div>
+          <div class="rework-guide-acts">
+            <button class="btn xs" data-act="fill-rework-guide" data-num="${cur.number}" data-key="${esc(key)}" ${ui.busy ? 'disabled' : ''}>带入输入框</button>
+            <button class="btn solid xs" data-act="submit-rework-guide" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>一键带入提交返工</button>
+            ${cur.taskId ? `<button class="btn ghost xs" data-act="clear-rework-guide" data-task="${esc(cur.taskId)}" ${ui.busy ? 'disabled' : ''}>清除指引</button>` : ''}
+          </div>
+        </div>`
+      : '';
+
     mainBody = `
       <div class="q-titles">
         ${cur.title !== cur.question ? `<div class="q-ctx">${cur.source === 'kernel' ? '' : '#' + cur.number + ' · '}${esc(cleanTitle(cur.title))}</div>` : ''}
@@ -1653,6 +1676,7 @@ function renderQueueView(s) {
         ${ctx.summary ? `<div class="q-desc${cur.source === 'kernel' ? ' kernel-context' : ''}">${esc(ctx.summary)}</div>` : ''}
         ${cur.decisionCount > 1 ? `<div class="q-ctx">共 ${cur.decisionCount} 问，先答第 1 问</div>` : ''}
       </div>
+      ${reworkGuideHtml}
       <div class="opt-list">${optsHtml}${notDoneRow}</div>
       <div class="composer">
         <textarea class="composer-inp" id="queue-composer" rows="1" data-draft="${esc(key)}" data-num="${cur.number}" placeholder="${esc(placeholder)}" ${ui.busy ? 'disabled' : ''}>${esc(draft)}</textarea>
@@ -2363,6 +2387,34 @@ document.addEventListener('click', (e) => {
     } else if (act === 'send-draft') {
       const composer = document.getElementById('queue-composer');
       submitDraft(Number(actBtn.dataset.num), actBtn.dataset.key, composer ? composer.value : undefined);
+    } else if (act === 'fill-rework-guide') {
+      const c = findCard(Number(actBtn.dataset.num));
+      if (!c || !c.reworkGuide || !c.reworkGuide.text) return;
+      const guideKey = actBtn.dataset.key || draftKey(c);
+      ui.drafts[guideKey] = c.reworkGuide.text;
+      render();
+      const composer = document.getElementById('queue-composer');
+      if (composer) { composer.focus(); composer.selectionStart = composer.selectionEnd = composer.value.length; }
+    } else if (act === 'submit-rework-guide') {
+      const c = findCard(Number(actBtn.dataset.num));
+      if (!c || !c.reworkGuide || !c.reworkGuide.text) return;
+      const reworkOpt = c.replies.find(r => /返工|重改|再派/.test(r.label));
+      const payloadText = reworkOpt ? `${reworkOpt.label}：${c.reworkGuide.text}` : `再派一轮返工：${c.reworkGuide.text}`;
+      void runAction(async () => {
+        const upd = await request('queue.respond', {
+          itemNumber: c.number, botName: c.botName, decisionId: c.decisionId, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
+          chatId: c.chatId, responseText: payloadText
+        });
+        await acceptUpdate(upd);
+        showNotice('已带入返工指引并提交');
+      });
+    } else if (act === 'clear-rework-guide') {
+      const taskId = actBtn.dataset.task;
+      if (!taskId) return;
+      void runAction(async () => {
+        await acceptUpdate(await request('queue.clearReworkGuide', { taskId }));
+        showNotice('已清除预挂返工指引');
+      });
     } else if (act === 'grill-item') {
       const c = findCard(Number(actBtn.dataset.num));
       if (!c) return;

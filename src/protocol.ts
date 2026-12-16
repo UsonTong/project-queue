@@ -47,6 +47,7 @@ export type QueueCard = ItemSummary & {
   decisionId?: string
   projectId?: string
   taskId?: string
+  reworkGuide?: CanvasReworkGuide
 }
 
 export type Project = {
@@ -208,7 +209,24 @@ export type QueueView = Snapshot & QueueUpdate & {
 type Change<T> = { input: T; output: QueueUpdate }
 
 export type CanvasAction = 'pause' | 'resume' | 'defer' | 'cancel'
-export type CanvasSource = 'kernel' | 'ut' | 'project'
+export type CanvasSource = 'kernel' | 'ut' | 'project' | 'session'
+export type VerifyProfile = 'standard' | 'fast'
+export type CanvasStageKey = 'dispatch' | 'coding' | 'verify' | 'review' | 'deliver'
+export type CanvasStageItem = {
+  key: CanvasStageKey
+  label: string
+  state: 'done' | 'active' | 'pending' | 'stalled'
+  durationText?: string
+  durationMs?: number
+}
+export type CanvasMicroAction = {
+  at: number
+  text: string
+}
+export type CanvasReworkGuide = {
+  text: string
+  updatedAt: number
+}
 export type CanvasDecisionInfo = {
   id: string
   title: string
@@ -289,11 +307,23 @@ export type CanvasTask = {
   reworkCount?: number
   maxRework?: number
   spec?: CanvasTaskSpec
+  verifyProfile?: VerifyProfile
+  priority?: number
   checks?: CanvasCheckItem[]
   commandStats?: CanvasCommandStats
   review?: CanvasReviewInfo
   workers?: CanvasWorkerSummary[]
   heartbeat: number
+  lastActivityAt?: number
+  stalled?: boolean
+  stalledSec?: number
+  stageTimings?: CanvasStageItem[]
+  microActions?: CanvasMicroAction[]
+  sessionAddress?: string
+  terminalHandle?: string
+  subWorkerTitle?: string
+  isAdhoc?: boolean
+  reworkGuide?: CanvasReworkGuide
   events: { at: number; text: string }[]
   timeline?: { at: number; text: string }[]
   actions: CanvasAction[]
@@ -316,6 +346,8 @@ export type CanvasProject = {
   queued: number
   delivered: number
   decisions: number
+  stalledCount?: number
+  isAdhocGroup?: boolean
   tasks: CanvasTask[]
 }
 export type CanvasState = {
@@ -323,7 +355,7 @@ export type CanvasState = {
   syncedAt: number
   error?: string
   projects: CanvasProject[]
-  totals: { running: number; queued: number; delivered: number; decisions: number }
+  totals: { running: number; queued: number; delivered: number; decisions: number; stalled?: number }
   hiddenProbes?: number
 }
 
@@ -337,9 +369,40 @@ export type CanvasBatchDispatchRequest = {
   tasks?: { title: string; goal?: string }[]
   sequential?: boolean
   kind?: string
+  verifyProfile?: VerifyProfile
   prompt?: string
 }
 export type CanvasBatchDispatchResult = { count: number; taskIds: string[]; message: string }
+export type CanvasQuickAddRequest = {
+  projectId: string
+  title: string
+  verifyProfile?: VerifyProfile
+  urgent?: boolean
+}
+export type CanvasQuickAddResult = { taskId: string; priority: number; verifyProfile: VerifyProfile; message: string }
+export type CanvasTaskLogsRequest = {
+  taskId: string
+  dispatchId?: string
+  terminalHandle?: string
+  workspace?: string
+}
+export type CanvasTaskLogsResult = {
+  lines: string[]
+  source: 'worker' | 'terminal' | 'events' | 'unavailable'
+  message?: string
+  fetchedAt: number
+}
+export type CanvasSteerTaskRequest = {
+  taskId: string
+  text: string
+  interrupt?: boolean
+  mode?: 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify'
+}
+export type CanvasSteerTaskResult = {
+  message: string
+  mode: string
+  savedGuide?: CanvasReworkGuide | null
+}
 export type CanvasOpenWorkspaceRequest = {
   taskId: string
   projectId: string
@@ -356,9 +419,13 @@ declare module 'orca' {
     'canvas.taskAction': { input: { taskId: string; action: CanvasAction; reason?: string }; output: { message: string } }
     'canvas.setConcurrency': { input: CanvasSetConcurrencyRequest; output: CanvasSetConcurrencyResult }
     'canvas.batchDispatch': { input: CanvasBatchDispatchRequest; output: CanvasBatchDispatchResult }
+    'canvas.quickAdd': { input: CanvasQuickAddRequest; output: CanvasQuickAddResult }
+    'canvas.taskLogs': { input: CanvasTaskLogsRequest; output: CanvasTaskLogsResult }
+    'canvas.steerTask': { input: CanvasSteerTaskRequest; output: CanvasSteerTaskResult }
     'canvas.openWorkspace': { input: CanvasOpenWorkspaceRequest; output: CanvasOpenWorkspaceResult }
     'canvas.openChat': { input: { projectId: string; botName?: string; chatId?: string }; output: { message: string } }
     'canvas.openQueue': { input: CanvasOpenQueueRequest; output: { message: string; opened?: boolean; focused?: boolean } }
+    'queue.clearReworkGuide': { input: { taskId: string }; output: QueueUpdate }
     'queue.getState': { input: ViewRequest | undefined; output: QueueView }
     'queue.refresh': { output: QueueUpdate }
     'queue.confirmForward': Change<{ eventId: string }>

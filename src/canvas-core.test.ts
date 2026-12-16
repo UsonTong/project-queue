@@ -8,7 +8,7 @@ import { assert, test } from 'orca/testing'
 import { connections, deliveredId, overflowId, swimlaneConnections, taskId } from './canvas-edges'
 import { arrange, CARD_GAP_X, CARD_H, CARD_W, COMPACT_H, computeSafeViewport, FOCUS_H, groupId, LANE_PAD_Y, ZONE_GAP, type FlowNode } from './canvas-layout'
 import { aggregate, emptySources, localState } from './queue-core'
-import { canvasState, CanvasHistory, describeTask, isProbeTask, parseVerdictEvidence, sanitizeReviewSummary, summarizeDecisionReason, summarizeWaitingNote } from './canvas-core'
+import { actionsFor, ADHOC_LANE_ID, ADHOC_LANE_NAME, canvasState, CanvasHistory, describeTask, isBotHomeWorktree, isProbeTask, parseVerdictEvidence, sanitizeReviewSummary, STALL_THRESHOLD_MS, stripAnsi, summarizeDecisionReason, summarizeWaitingNote } from './canvas-core'
 import type { KernelDecision, KernelProject, KernelTask } from './kernel-client'
 
 const now = new Date(2026, 11, 15, 15).getTime()
@@ -717,4 +717,167 @@ test('连线严格不穿过任何第三张卡片包围盒，3 并发宽泳道视
   assert.equal(oddNodes.find(n => n.id === 'task:o1')?.height, 78)
   assert.equal(oddNodes.find(n => n.id === 'task:o2')?.height, 78)
   assert.equal(oddNodes.find(n => n.id === 'task:o3')?.height, 168)
+})
+
+test('v0.10.0 分段耗时、3 分钟卡顿预警、验证档位与真实内核操作边界', () => {
+  const history = new CanvasHistory()
+  let seq = 0
+  const push = (eventType: string, ts: number, payload = {}, taskId = 't-stage') => history.append([{
+    eventId: 'ev-' + (++seq), seq, eventType, payload, taskId, entityId: taskId, ts
+  }])
+
+  // Task 1: active verifying, last activity 4m12s ago -> stalled=true
+  const t0 = now - 20 * 60_000
+  push('task.claimed', t0)
+  push('task.dispatched', t0 + 8_000, { provider: 'codex', model: 'gpt-6.2-sol', branch: 'ak-stage-1', dispatchId: 'ctx_stage_1' })
+  push('execution.progress', t0 + 10 * 60_000, { message: '完成核心改动与单测' })
+  push('task.verification_started', t0 + 15 * 60_000)
+  push('lease.heartbeat', now - 252_000) // 4m 12s ago (>= 180s)
+
+  const verifyingTask: KernelTask = {
+    ...task('t-stage', 'verifying', 'agent-kernel'),
+    title: '全链路提速改造',
+    updatedAt: now - 252_000,
+    spec: { verifyProfile: 'fast', goal: '提速' }
+  }
+  const d1 = describeTask(verifyingTask, history.traces.get('t-stage'), now, false, {
+    reworkGuide: { text: '若单测超时先检查并行锁', updatedAt: now - 5_000 }
+  })
+  assert.equal(d1.verifyProfile, 'fast')
+  assert.equal(d1.stalled, true)
+  assert.ok((d1.stalledSec ?? 0) >= STALL_THRESHOLD_MS / 1000)
+  assert.equal(d1.reworkGuide?.text, '若单测超时先检查并行锁')
+  assert.equal(d1.stageTimings?.length, 5)
+  assert.equal(d1.stageTimings?.[0].label, '派发')
+  assert.equal(d1.stageTimings?.[0].state, 'done')
+  assert.equal(d1.stageTimings?.[0].durationText, '8s')
+  assert.equal(d1.stageTimings?.[1].label, '编码')
+  assert.equal(d1.stageTimings?.[1].state, 'done')
+  assert.equal(d1.stageTimings?.[2].label, '验货')
+  assert.equal(d1.stageTimings?.[2].state, 'stalled')
+  assert.ok(d1.microActions?.some(m => m.text.includes('完成核心改动与单测')))
+
+  // Task 2: active coding, heartbeat 14s ago -> healthy (stalled undefined/false)
+  push('task.claimed', now - 120_000, {}, 't-healthy')
+  push('task.dispatched', now - 114_000, { provider: 'antigravity', model: 'gemini-4-neon' }, 't-healthy')
+  push('lease.heartbeat', now - 14_000, {}, 't-healthy')
+  const healthyTask: KernelTask = { ...task('t-healthy', 'running', 'agent-kernel'), updatedAt: now - 14_000 }
+  const d2 = describeTask(healthyTask, history.traces.get('t-healthy'), now, false)
+  assert.equal(d2.verifyProfile, 'standard')
+  assert.equal(d2.stalled, undefined)
+  assert.equal(d2.stalledSec, 14)
+
+  // Real kernel state-machine action boundaries (no fake pause/cancel on leased tasks)
+  assert.deepEqual(actionsFor('queued'), ['pause', 'defer', 'cancel'])
+  assert.deepEqual(actionsFor('rework_queued'), ['pause', 'defer'])
+  assert.deepEqual(actionsFor('paused'), ['resume', 'cancel'])
+  assert.deepEqual(actionsFor('needs_decision'), ['pause', 'cancel'])
+  assert.deepEqual(actionsFor('running'), [])
+  assert.deepEqual(actionsFor('verifying'), [])
+  assert.deepEqual(actionsFor('done'), [])
+  assert.equal(stripAnsi('\u001b[32m✓ passed\u001b[0m\r\n'), '✓ passed\n')
+})
+
+test('v0.10.0 全源临时会话聚合：透出子工作区微动作、收录本机临时分组、屏蔽 Bot 家目录与项目经理且不编造环节耗时', () => {
+  const aigcProj = project('aigc-canvas-studio')
+  const ledger = { projects: [aigcProj], tasks: [], decisions: [] }
+  const botItems = [
+    {
+      uid: 'p-101', number: 101, status: 'in_progress', __botName: '项目',
+      title: 'aigc-canvas-studio 一期上线冲刺',
+      createdAt: now - 600_000, updatedAt: now - 60_000
+    }
+  ]
+  const worktrees = [
+    // 1. Bot home directories -> MUST be excluded!
+    {
+      workspaceKind: 'folder-workspace', worktreeId: 'folder:ut-home', repo: 'Bots', displayName: 'UT',
+      path: 'C:\\Users\\SC990785\\.orca\\bots\\ut', bot: 'UT', status: 'working', lastActivityAt: now - 5_000,
+      agents: [{ agentType: 'antigravity', state: 'working', address: 'orca_session_id:ut-home', taskTitle: 'UT 自身' }]
+    },
+    {
+      workspaceKind: 'folder-workspace', worktreeId: 'folder:proj-home', repo: 'Bots', displayName: '项目',
+      path: 'C:\\Users\\SC990785\\.orca\\bots\\bot-3', bot: '项目', status: 'working', lastActivityAt: now - 5_000
+    },
+    // 2. bot:项目经理 worktree -> MUST be excluded!
+    {
+      workspaceKind: 'git', worktreeId: 'mgr::c:/mgr', repo: 'aigc-canvas-studio', displayName: 'old-mgr',
+      path: 'C:/mgr', bot: '项目经理', status: 'working', lastActivityAt: now - 10_000,
+      agents: [{ agentType: 'claude', state: 'working', taskTitle: '项目经理旧噪音' }]
+    },
+    // 3. Active child worktree of bot:项目 on aigc-canvas-studio -> enriches p-101 without creating duplicate card!
+    {
+      workspaceKind: 'git', worktreeId: 'wt-aigc::C:/ws/yunling', repo: 'aigc-canvas-studio', displayName: 'yunling-runnable-20261216',
+      branch: 'refs/heads/feat/yunling-chat', path: 'C:/ws/yunling', bot: '项目', status: 'working',
+      lastActivityAt: now - 12_000, createdAt: now - 300_000,
+      agents: [{
+        agentType: 'antigravity', state: 'working', address: 'orca_session_id:child-yunling',
+        taskTitle: '排查线上对话发你好卡住', lastAssistantMessage: '已验证 /api/chat 首包 640ms 返回',
+        updatedAt: now - 12_000
+      }]
+    },
+    // 4. Standalone adhoc session on aigc-canvas-studio (no bot item) -> enters aigc lane as session
+    {
+      workspaceKind: 'git', worktreeId: 'wt-aigc-adhoc::C:/ws/quick-fix', repo: 'aigc-canvas-studio', displayName: 'quick-css',
+      branch: 'refs/heads/fix/css', path: 'C:/ws/quick-css', status: 'working',
+      lastActivityAt: now - 240_000, createdAt: now - 400_000, // 4m ago -> stalled!
+      agents: [{ agentType: 'codex', state: 'working', address: 'orca_session_id:adhoc-aigc', taskTitle: '顺手修登录页按钮间距', updatedAt: now - 240_000 }]
+    },
+    // 5. Home non-business adhoc sessions -> MUST enter 「本机 / 临时任务」 group!
+    {
+      workspaceKind: 'git', worktreeId: 'home::C:/Users/SC990785::kingfish', repo: 'home', displayName: 'kingfish',
+      path: 'C:/Users/SC990785', status: 'inactive', liveTerminalCount: 1, lastActivityAt: now - 120_000,
+      agents: [{ agentType: 'codex', state: 'idle', address: 'orca_session_id:home-kingfish', taskTitle: '工程造价软件技术方案', lastAssistantMessage: '已输出架构选型表', updatedAt: now - 120_000 }]
+    },
+    {
+      workspaceKind: 'git', worktreeId: 'home::C:/Users/SC990785::murex', repo: 'home', displayName: 'murex',
+      path: 'C:/Users/SC990785', status: 'inactive', lastActivityAt: now - 1800_000,
+      agents: [{ agentType: 'antigravity', state: 'done', address: 'orca_session_id:home-murex', taskTitle: '清理 C 盘与 WSL 压缩', lastAssistantMessage: '已释放 31.19 GB 可用', updatedAt: now - 1800_000 }]
+    }
+  ]
+
+  assert.equal(isBotHomeWorktree(worktrees[0]), true)
+  assert.equal(isBotHomeWorktree(worktrees[3]), false)
+
+  const state = canvasState(ledger, new CanvasHistory(), now, [], {
+    botItems, worktrees, frontBotName: '项目', utBotName: 'UT'
+  })
+
+  // No Bot home or 项目经理 leaked anywhere
+  const allTasks = state.projects.flatMap(p => p.tasks)
+  assert.equal(allTasks.some(t => t.title.includes('UT 自身') || t.title.includes('项目经理旧噪音')), false)
+
+  // aigc lane: enriched Bot item (#101) + standalone adhoc session (quick-css), zero duplicate for yunling
+  const aigc = state.projects.find(p => p.id === 'aigc-canvas-studio')!
+  assert.equal(aigc.tasks.length, 2)
+  const botCard = aigc.tasks.find(t => t.itemNumber === 101)!
+  assert.match(botCard.subWorkerTitle || '', /yunling-runnable-20261216/)
+  assert.ok(botCard.microActions?.some(m => m.text.includes('/api/chat')))
+  assert.equal(botCard.stageTimings, undefined, 'non-kernel bot card must not fabricate stageTimings')
+  assert.equal(botCard.stalled, undefined)
+
+  const adhocAigc = aigc.tasks.find(t => t.source === 'session')!
+  assert.equal(adhocAigc.isAdhoc, true)
+  assert.equal(adhocAigc.stalled, true)
+  assert.equal(adhocAigc.stageTimings, undefined, 'non-kernel session must not fabricate stageTimings')
+  assert.equal(aigc.stalledCount, 1)
+  assert.equal(state.totals.stalled, 1)
+
+  // 「本机 / 临时任务」 lane captures kingfish (idle/paused) & murex (done)
+  const adhocLane = state.projects.find(p => p.id === ADHOC_LANE_ID)!
+  assert.ok(adhocLane)
+  assert.equal(adhocLane.name, ADHOC_LANE_NAME)
+  assert.equal(adhocLane.isAdhocGroup, true)
+  assert.equal(adhocLane.tasks.length, 2)
+  assert.equal(adhocLane.tasks.find(t => t.title.includes('工程造价'))?.tone, 'paused')
+  assert.equal(adhocLane.tasks.find(t => t.title.includes('清理 C 盘'))?.tone, 'done')
+})
+
+test('v0.10.0 两级指挥舱前端源码与 1px 细边框规整度静态守卫', () => {
+  const dir = fileURLToPath(new URL('.', import.meta.url))
+  const tsx = readFileSync(join(dir, 'canvas.tsx'), 'utf8')
+  for (const token of ['项目导航', '全部项目总览', '单项目指挥舱', '+ 临时插队任务', '标准重甲', '轻量快速', '展开最近 30 行日志', '挂为下轮返工指引', '立刻打断改向', '温和插话 Steer', '返回全部总览']) {
+    assert.ok(tsx.includes(token), `canvas.tsx must include "${token}"`)
+  }
+  assert.ok(!/自有产品|外部甲方|私有仓/.test(tsx))
 })

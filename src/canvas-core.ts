@@ -1,9 +1,14 @@
 import type { KernelDecision, KernelEvent, KernelLedger, KernelTask, KernelVerdictEvidence } from './kernel-client'
 import type {
-  CanvasAction, CanvasCheckItem, CanvasCommandStats, CanvasDecisionInfo, CanvasProject,
-  CanvasReviewInfo, CanvasSource, CanvasState, CanvasTask, CanvasTaskSpec, CanvasWorkerSummary, Project
+  CanvasAction, CanvasCheckItem, CanvasCommandStats, CanvasDecisionInfo, CanvasMicroAction, CanvasProject,
+  CanvasReviewInfo, CanvasReworkGuide, CanvasSource, CanvasStageItem, CanvasState, CanvasTask, CanvasTaskSpec,
+  CanvasWorkerSummary, Project, VerifyProfile
 } from './protocol'
 import { belongsTo, kernelReplies, object, parseQuestion, rows, short, str, type Row } from './queue-core.ts'
+
+export const STALL_THRESHOLD_MS = 180_000
+export const ADHOC_LANE_ID = 'lane/adhoc'
+export const ADHOC_LANE_NAME = '本机 / 临时任务'
 
 const terminal = new Set(['done', 'cancelled', 'failed'])
 const queued = new Set(['queued', 'rework_queued'])
@@ -58,6 +63,21 @@ const duration = (ms: number) => {
   if (seconds < 3600) return Math.floor(seconds / 60) + '分钟'
   return Math.floor(seconds / 3600) + '小时' + Math.floor(seconds % 3600 / 60) + '分'
 }
+export function compactDuration(ms: number, withSeconds = false): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  if (seconds < 60) return seconds + 's'
+  const mins = Math.floor(seconds / 60)
+  const remSec = seconds % 60
+  if (mins < 60) return withSeconds && remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`
+  const hrs = Math.floor(mins / 60)
+  const remMin = mins % 60
+  return remMin > 0 ? `${hrs}h ${remMin}m` : `${hrs}h`
+}
+export function stripAnsi(raw: string): string {
+  return raw
+    .replace(/[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><~]/g, '')
+    .replace(/\r/g, '')
+}
 function time(at: number, now: number) {
   const date = new Date(at)
   const day = at < new Date(now).setHours(0, 0, 0, 0) ? (date.getMonth() + 1) + '月' + date.getDate() + '日 ' : ''
@@ -65,14 +85,47 @@ function time(at: number, now: number) {
 }
 const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : 0
 
+export function cleanMicroText(raw: string, maxLen = 140): string {
+  const cleaned = stripAnsi(raw)
+    .split(/\n/)
+    .map(l => l.trim())
+    .filter(Boolean)
+    .join(' ')
+    .replace(/(?:\*\*|__|~~|`+)/g, '')
+    .replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned ? short(cleaned, maxLen) : ''
+}
+
+export function isBotHomeWorktree(tree: Row): boolean {
+  const kind = str(tree.workspaceKind).toLowerCase()
+  const repo = str(tree.repo).toLowerCase()
+  const path = str(tree.path)
+  const display = str(tree.displayName).toLowerCase()
+  if (/[\\/]\.orca[\\/]bots(?:[\\/]|$)/i.test(path)) return true
+  if (kind === 'folder-workspace' && (repo === 'bots' || ['ut', '项目', '项目经理'].includes(display))) return true
+  if (repo === 'bots' && ['ut', '项目', '项目经理'].includes(display)) return true
+  return false
+}
+
+export function isManagerBotWorktree(tree: Row): boolean {
+  return str(tree.bot) === '项目经理'
+}
+
 type Trace = Pick<CanvasTask, 'branch' | 'headCommit' | 'provider' | 'model' | 'heartbeat' | 'events' | 'step'> & {
+  claimedAt: number
   started: number
   verifying: number
+  reviewing: number
+  verdictAt: number
+  lastEventAt: number
   reviewer: string
   reviewModel: string
   baseCommit: string
   dispatchId: string
   timeline: { at: number; text: string }[]
+  progressNotes: CanvasMicroAction[]
 }
 
 // Keep just the fields rendered by the panel. Raw events can contain whole logs and review reports.
@@ -89,29 +142,40 @@ export class CanvasHistory {
       if (!id) continue
       const t: Trace = this.traces.get(id) ?? {
         provider: '', model: '', branch: '', baseCommit: '', headCommit: '', dispatchId: '',
-        reviewer: '', reviewModel: '', started: 0, verifying: 0, heartbeat: 0, events: [], timeline: [], step: 1
+        reviewer: '', reviewModel: '', claimedAt: 0, started: 0, verifying: 0, reviewing: 0, verdictAt: 0,
+        lastEventAt: 0, heartbeat: 0, events: [], timeline: [], progressNotes: [], step: 1
       }
       this.traces.set(id, t)
       const delivery = object(data.delivery)
       const to = str(data.toStatus)
+      if (at > t.lastEventAt) t.lastEventAt = at
+      if (kind === 'task.claimed' || to === 'claimed') {
+        t.claimedAt = at
+      }
       if (kind === 'task.dispatched' || to === 'running') {
         t.step = 2
         t.started = at
-        t.heartbeat = t.verifying = 0
+        t.heartbeat = t.verifying = t.reviewing = t.verdictAt = 0
         t.reviewer = t.reviewModel = t.headCommit = ''
         if (kind === 'task.dispatched') t.model = t.provider = t.branch = ''
       }
       if (kind === 'task.verification_started' || to === 'verifying') {
         t.verifying = at
+        t.reviewing = t.verdictAt = 0
         t.step = 3
       }
-      if (kind === 'verify.review_dispatched') {
+      if (kind === 'verify.review_dispatched' || to === 'reviewing') {
         t.step = 4
-        t.reviewer = providerName(str(data.reviewer) || str(data.provider))
-        t.reviewModel = str(data.model)
+        t.reviewing = at
+        t.reviewer = providerName(str(data.reviewer) || str(data.provider)) || t.reviewer
+        t.reviewModel = str(data.model) || t.reviewModel
       } else {
         t.provider = providerName(str(data.provider)) || t.provider
         t.model = str(data.model) || t.model
+      }
+      if (kind === 'task.verdict_recorded' || kind === 'task.completed' || kind === 'task.failed' ||
+        to === 'ready_to_merge' || to === 'merging' || to === 'done') {
+        if (!t.verdictAt || at > t.verdictAt) t.verdictAt = at
       }
       if (kind === 'task.delivery_failed' || to === 'merging') t.step = 5
       t.branch = str(delivery.branch) || str(data.branch) || t.branch
@@ -123,6 +187,19 @@ export class CanvasHistory {
       if (!text) continue
       if (kind === 'task.dispatched') text += ' ' + (t.model || t.provider)
       if (kind === 'verify.review_dispatched') text += ' ' + (t.reviewModel || t.reviewer)
+      // Capture rich micro-action detail when payload carries progress/summary text.
+      const richRaw = kind === 'execution.progress' || kind === 'autopilot.message_received'
+        ? str(data.message) || str(data.summary) || str(data.detail) || str(data.note) || str(data.step) || str(data.text)
+        : ''
+      if (kind !== 'lease.heartbeat') {
+        const noteText = cleanMicroText(richRaw || text, 130)
+        if (noteText) {
+          const existingIdx = t.progressNotes.findIndex(n => n.text === noteText)
+          if (existingIdx >= 0) t.progressNotes.splice(existingIdx, 1)
+          t.progressNotes.unshift({ at, text: noteText })
+          if (t.progressNotes.length > 5) t.progressNotes.length = 5
+        }
+      }
       // Existing compact event ring (capped at 10).
       if (t.events[0]?.text === text) t.events.shift()
       t.events.unshift({ at, text })
@@ -147,10 +224,14 @@ export class CanvasHistory {
 
 export function actionsFor(status: string): CanvasAction[] {
   if (terminal.has(status)) return []
-  if (queued.has(status)) return ['pause', 'defer', 'cancel']
+  if (status === 'queued') return ['pause', 'defer', 'cancel']
+  if (status === 'rework_queued') return ['pause', 'defer']
   if (status === 'paused') return ['resume', 'cancel']
-  if (['claimed', 'running', 'verifying'].includes(status)) return ['pause', 'cancel']
-  return ['cancel']
+  if (status === 'needs_decision') return ['pause', 'cancel']
+  if (status === 'ready_to_merge') return ['pause']
+  // Leased statuses (claimed, running, verifying, reviewing, merging) hold an autopilot lease;
+  // external HTTP pause/cancel are rejected with 409 by agent-kernel state machine.
+  return []
 }
 
 export function isProbeTask(task: Pick<KernelTask, 'id' | 'title'>): boolean {
@@ -398,10 +479,236 @@ function hasBotNeedsYouForProject(aliases: string[], needsYouItems: Row[], proje
   return false
 }
 
+type ParsedWorktree = {
+  raw: Row
+  worktreeId: string
+  repo: string
+  displayName: string
+  branch: string
+  path: string
+  bot: string
+  status: string
+  isWorking: boolean
+  isIdleLive: boolean
+  isArchived: boolean
+  lastActivityAt: number
+  createdAt: number
+  provider: string
+  sessionAddress: string
+  terminalHandle: string
+  title: string
+  microActions: CanvasMicroAction[]
+  promptText: string
+}
+
+function isMonitoringOnlyAgent(agent: Row): boolean {
+  const mainState = str(object(agent.mainAgent).state).toLowerCase()
+  const actStatus = str(object(agent.activity).status).toLowerCase()
+  return mainState === 'done' && actStatus === 'monitoring'
+}
+
+function parseWorktree(tree: Row): ParsedWorktree {
+  const worktreeId = str(tree.worktreeId) || str(tree.id)
+  const repo = str(tree.repo)
+  const displayName = str(tree.displayName)
+  const branch = str(tree.branch).replace(/^refs\/heads\//, '')
+  const path = str(tree.path)
+  const bot = str(tree.bot)
+  const status = str(tree.status).toLowerCase()
+  const agents = rows(tree.agents)
+  const workingAgents = agents.filter(a => str(a.state).toLowerCase() === 'working' && !isMonitoringOnlyAgent(a))
+  const sortedAgents = [...agents].sort((a, b) => Math.max(num(b.updatedAt), num(object(b.mainAgent).stateStartedAt)) - Math.max(num(a.updatedAt), num(object(a.mainAgent).stateStartedAt)))
+  const primaryAgent = workingAgents[0] ?? sortedAgents[0]
+  const terminals = rows(tree.terminals)
+  const liveTerminal = terminals.find(t => str(t.status).toLowerCase() === 'running') ?? terminals[0]
+  const terminalHandle = str(liveTerminal?.handle) || str(tree.terminalHandle)
+  const liveTerminalCount = Math.max(num(tree.liveTerminalCount), terminals.filter(t => str(t.status).toLowerCase() === 'running').length)
+  const isWorking = workingAgents.length > 0 || (status === 'working' && !agents.some(isMonitoringOnlyAgent))
+  const agentState = str(primaryAgent?.state).toLowerCase()
+  const isIdleLive = !isWorking && (liveTerminalCount > 0 || agentState === 'idle' || agentState === 'waiting')
+  const lastActivityAt = Math.max(
+    num(tree.lastOutputAt),
+    num(tree.lastActivityAt),
+    ...agents.map(a => Math.max(num(a.updatedAt), num(object(a.mainAgent).stateStartedAt)))
+  )
+  const createdAt = num(tree.createdAt) || lastActivityAt
+  const provider = providerName(str(primaryAgent?.agentType))
+  const sessionAddress = str(primaryAgent?.address) || (str(primaryAgent?.orcaSessionId) ? 'orca_session_id:' + str(primaryAgent?.orcaSessionId) : '')
+  const rawTitle = str(primaryAgent?.taskTitle) || str(primaryAgent?.conversationName) || str(primaryAgent?.displayName) || displayName || branch || '临时会话'
+  const title = cleanMicroText(rawTitle, 90) || displayName || '临时会话'
+  const promptText = [str(primaryAgent?.prompt), rawTitle, branch, displayName].filter(Boolean).join(' ')
+
+  const microActions: CanvasMicroAction[] = []
+  const pushMicro = (at: number, raw: string) => {
+    const text = cleanMicroText(raw, 130)
+    if (!text || microActions.some(m => m.text === text)) return
+    microActions.push({ at: at || lastActivityAt, text })
+  }
+  if (primaryAgent) {
+    const aAt = Math.max(num(primaryAgent.updatedAt), lastActivityAt)
+    const lastMsg = str(primaryAgent.lastAssistantMessage)
+    if (lastMsg) pushMicro(aAt, lastMsg)
+    const tool = str(primaryAgent.toolName)
+    const toolIn = str(primaryAgent.toolInput)
+    if (isWorking && tool) {
+      pushMicro(aAt, toolIn ? `执行 ${tool}：${short(toolIn, 80)}` : `正在调用工具 ${tool}`)
+    }
+  }
+  const previewLines = stripAnsi(str(tree.preview)).split('\n').map(l => l.trim()).filter(Boolean)
+  for (const line of previewLines.slice(-2).reverse()) {
+    pushMicro(num(tree.lastOutputAt) || lastActivityAt, line)
+  }
+
+  return {
+    raw: tree,
+    worktreeId,
+    repo,
+    displayName,
+    branch,
+    path,
+    bot,
+    status,
+    isWorking,
+    isIdleLive,
+    isArchived: tree.isArchived === true,
+    lastActivityAt,
+    createdAt,
+    provider,
+    sessionAddress,
+    terminalHandle,
+    title,
+    microActions: microActions.slice(0, 3),
+    promptText
+  }
+}
+
 export type DescribeTaskOptions = {
   backgroundHandled?: boolean
   backgroundNote?: string
   environment?: string
+  matchedWorktree?: ParsedWorktree
+  reworkGuide?: CanvasReworkGuide
+}
+
+function computeKernelStageTimings(
+  task: KernelTask,
+  trace: Trace | undefined,
+  step: CanvasTask['step'],
+  tone: CanvasTask['tone'],
+  stalled: boolean,
+  deliveredAt: string,
+  now: number
+): CanvasStageItem[] {
+  const isTerminal = terminal.has(task.status)
+  const claimedAt = trace?.claimedAt || 0
+  const started = trace?.started || 0
+  const verifying = trace?.verifying || 0
+  const reviewing = trace?.reviewing || 0
+  const verdictAt = trace?.verdictAt || 0
+
+  const stageEntry = (
+    key: CanvasStageItem['key'],
+    label: string,
+    state: CanvasStageItem['state'],
+    ms?: number,
+    customText?: string
+  ): CanvasStageItem => {
+    const validMs = typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : undefined
+    return {
+      key,
+      label,
+      state,
+      ...(validMs !== undefined ? { durationMs: validMs, durationText: compactDuration(validMs, state !== 'pending' && validMs < 3600_000) } : {}),
+      ...(customText ? { durationText: customText } : {})
+    }
+  }
+
+  // 1. 派发 (claimed -> dispatched)
+  let dispatchItem: CanvasStageItem
+  if (claimedAt && started && started >= claimedAt) {
+    dispatchItem = stageEntry('dispatch', '派发', 'done', started - claimedAt)
+  } else if (task.status === 'claimed') {
+    dispatchItem = stageEntry('dispatch', '派发', stalled ? 'stalled' : 'active', Math.max(0, now - (claimedAt || task.updatedAt)))
+  } else if (step >= 2 || started > 0) {
+    dispatchItem = stageEntry('dispatch', '派发', 'done')
+  } else {
+    dispatchItem = stageEntry('dispatch', '派发', 'pending')
+  }
+
+  // 2. 编码 (dispatched -> verification_started / now)
+  let codingItem: CanvasStageItem
+  if (started > 0) {
+    if (verifying >= started) {
+      codingItem = stageEntry('coding', '编码', 'done', verifying - started)
+    } else if (task.status === 'running') {
+      codingItem = stageEntry('coding', '编码', stalled ? 'stalled' : 'active', Math.max(0, now - started))
+    } else if (step >= 3 || isTerminal || task.status === 'needs_decision') {
+      const endTs = verdictAt >= started ? verdictAt : task.updatedAt >= started ? task.updatedAt : started
+      codingItem = stageEntry('coding', '编码', 'done', endTs - started)
+    } else {
+      codingItem = stageEntry('coding', '编码', 'pending')
+    }
+  } else if (task.status === 'running') {
+    codingItem = stageEntry('coding', '编码', stalled ? 'stalled' : 'active', Math.max(0, now - task.updatedAt))
+  } else if (step >= 3) {
+    codingItem = stageEntry('coding', '编码', 'done')
+  } else {
+    codingItem = stageEntry('coding', '编码', 'pending')
+  }
+
+  // 3. 验货 (verification_started -> review_dispatched / verdict / now)
+  let verifyItem: CanvasStageItem
+  if (verifying > 0) {
+    if (reviewing >= verifying) {
+      verifyItem = stageEntry('verify', '验货', 'done', reviewing - verifying)
+    } else if (verdictAt >= verifying) {
+      verifyItem = stageEntry('verify', '验货', 'done', verdictAt - verifying)
+    } else if (task.status === 'verifying' && step === 3) {
+      verifyItem = stageEntry('verify', '验货', stalled ? 'stalled' : 'active', Math.max(0, now - verifying))
+    } else if (step >= 4 || task.status === 'done' || task.status === 'needs_decision') {
+      verifyItem = stageEntry('verify', '验货', 'done', Math.max(0, task.updatedAt - verifying))
+    } else {
+      verifyItem = stageEntry('verify', '验货', 'pending')
+    }
+  } else if (task.status === 'verifying' && step === 3) {
+    verifyItem = stageEntry('verify', '验货', stalled ? 'stalled' : 'active', Math.max(0, now - task.updatedAt))
+  } else if (step >= 4) {
+    verifyItem = stageEntry('verify', '验货', 'done')
+  } else {
+    verifyItem = stageEntry('verify', '验货', 'pending')
+  }
+
+  // 4. 审查 (review_dispatched -> verdict / now)
+  let reviewItem: CanvasStageItem
+  if (reviewing > 0) {
+    if (verdictAt >= reviewing) {
+      reviewItem = stageEntry('review', '审查', 'done', verdictAt - reviewing)
+    } else if (step === 4 && tone === 'running') {
+      reviewItem = stageEntry('review', '审查', stalled ? 'stalled' : 'active', Math.max(0, now - reviewing))
+    } else if (step >= 5 || task.status === 'done' || task.status === 'needs_decision') {
+      reviewItem = stageEntry('review', '审查', 'done', Math.max(0, task.updatedAt - reviewing))
+    } else {
+      reviewItem = stageEntry('review', '审查', 'pending')
+    }
+  } else if (step === 4 && tone === 'running') {
+    reviewItem = stageEntry('review', '审查', stalled ? 'stalled' : 'active', Math.max(0, now - task.updatedAt))
+  } else if (step >= 5) {
+    reviewItem = stageEntry('review', '审查', 'done')
+  } else {
+    reviewItem = stageEntry('review', '审查', 'pending')
+  }
+
+  // 5. 交付
+  let deliverItem: CanvasStageItem
+  if (task.status === 'done') {
+    deliverItem = stageEntry('deliver', '交付', 'done', undefined, deliveredAt || undefined)
+  } else if (task.status === 'merging' || task.status === 'ready_to_merge') {
+    deliverItem = stageEntry('deliver', '交付', stalled ? 'stalled' : 'active')
+  } else {
+    deliverItem = stageEntry('deliver', '交付', 'pending')
+  }
+
+  return [dispatchItem, codingItem, verifyItem, reviewItem, deliverItem]
 }
 
 export function describeTask(
@@ -441,13 +748,18 @@ export function describeTask(
 
   const evidence = parseVerdictEvidence(task.verdictEvidence)
   const spec = parseTaskSpec(task.spec)
-  const provider = (step === 4 ? (trace?.reviewer || evidence.review?.reviewerProvider) : (trace?.provider || providerName(str(task.spec?.provider)))) || ''
+  const verifyProfile: VerifyProfile = task.spec?.verifyProfile === 'fast' ? 'fast' : 'standard'
+  const wt = options.matchedWorktree
+  const provider = (step === 4 ? (trace?.reviewer || evidence.review?.reviewerProvider) : (trace?.provider || wt?.provider || providerName(str(task.spec?.provider)))) || ''
   const model = (step === 4 ? trace?.reviewModel : trace?.model) || ''
-  const branch = trace?.branch || evidence.branch || ''
+  const branch = trace?.branch || evidence.branch || wt?.branch || ''
   const baseCommit = trace?.baseCommit || evidence.baseCommit || ''
   const headCommit = trace?.headCommit || evidence.headCommit || ''
   const dispatchId = trace?.dispatchId || evidence.dispatchId || ''
   const heartbeat = trace?.heartbeat || 0
+  const lastActivityAt = Math.max(heartbeat, trace?.lastEventAt || 0, wt?.lastActivityAt || 0, task.updatedAt || 0)
+  const stalledSec = lastActivityAt > 0 ? Math.max(0, Math.floor((now - lastActivityAt) / 1000)) : 0
+  const stalled = tone === 'running' && lastActivityAt > 0 && (now - lastActivityAt >= STALL_THRESHOLD_MS)
   const end = isTerminal || isPaused ? task.updatedAt : now
   const elapsed = duration(end - (queued.has(status) ? task.createdAt : trace?.started || task.createdAt))
   const backgroundNote = backgroundHandled ? (options.backgroundNote || '') : undefined
@@ -479,9 +791,27 @@ export function describeTask(
   const deliveredAt = tone === 'done' || tone === 'failed' ? time(end, now) : ''
   const events = trace?.events.slice() ?? []
   const timeline = trace?.timeline.slice() ?? []
+  const stageTimings = computeKernelStageTimings(task, trace, step, tone, stalled, deliveredAt, now)
+
+  const microActions: CanvasMicroAction[] = []
+  const pushMicro = (m: CanvasMicroAction) => {
+    if (!m.text || microActions.some(x => x.text === m.text)) return
+    microActions.push(m)
+  }
+  for (const m of wt?.microActions ?? []) pushMicro(m)
+  for (const m of trace?.progressNotes ?? []) pushMicro(m)
+  if (microActions.length === 0 && events.length > 0) {
+    for (const ev of events.filter(e => e.text !== eventLabels['lease.heartbeat']).slice(0, 3)) {
+      pushMicro(ev)
+    }
+  }
+  microActions.sort((a, b) => b.at - a.at)
+
   return {
     id, title, projectId, status, step, label, tone, detail,
     source: 'kernel',
+    verifyProfile,
+    priority: task.priority,
     ...(backgroundNote ? { backgroundNote } : {}),
     ...(backgroundHandled ? { backgroundHandled: true } : {}),
     ...(decisionInfo ? { decision: decisionInfo } : {}),
@@ -489,6 +819,9 @@ export function describeTask(
     ...(baseCommit ? { baseCommit } : {}),
     headCommit,
     ...(dispatchId ? { dispatchId } : {}),
+    ...(wt?.worktreeId ? { workspace: wt.worktreeId } : {}),
+    ...(wt?.sessionAddress ? { sessionAddress: wt.sessionAddress } : {}),
+    ...(wt?.terminalHandle ? { terminalHandle: wt.terminalHandle } : {}),
     ...(options.environment ? { environment: options.environment } : {}),
     ...(typeof task.reworkCount === 'number' ? { reworkCount: task.reworkCount } : {}),
     ...(typeof task.maxRework === 'number' ? { maxRework: task.maxRework } : {}),
@@ -496,7 +829,13 @@ export function describeTask(
     ...(evidence.checks ? { checks: evidence.checks } : {}),
     ...(evidence.commandStats ? { commandStats: evidence.commandStats } : {}),
     ...(evidence.review ? { review: evidence.review } : {}),
-    heartbeat, events,
+    heartbeat,
+    ...(lastActivityAt > 0 ? { lastActivityAt, stalledSec } : {}),
+    ...(stalled ? { stalled: true } : {}),
+    stageTimings,
+    ...(microActions.length ? { microActions: microActions.slice(0, 3) } : {}),
+    ...(options.reworkGuide ? { reworkGuide: options.reworkGuide } : {}),
+    events,
     ...(timeline.length ? { timeline } : {}),
     actions: actionsFor(status), predecessors
   }
@@ -534,7 +873,8 @@ function describeBotItem(
   owner: string,
   source: CanvasSource,
   laneProjectId: string,
-  now: number
+  now: number,
+  matchedWorktree?: ParsedWorktree
 ): CanvasTask {
   const status = botStatusOf(item)
   const number = Number(item.number)
@@ -552,7 +892,7 @@ function describeBotItem(
   const workers = extractBotWorkers(item)
   const activeWorkers = workers.filter(w => w.state === 'working' || w.state === 'running')
   const latestDispatch = activeWorkers[0] ?? workers[0]
-  const provider = latestDispatch?.agent || ''
+  const provider = latestDispatch?.agent || matchedWorktree?.provider || ''
   const chatId = str(object(item.chat).id) || undefined
   const events: { at: number; text: string }[] = []
   if (createdAt) events.push({ at: createdAt, text: `${owner} 创建待办` })
@@ -585,6 +925,8 @@ function describeBotItem(
     step = 2
     if (activeWorkers.length) {
       detail = `${activeWorkers.length} 个 Worker 执行中（${activeWorkers.map(w => w.agent).join(' / ')}）`
+    } else if (matchedWorktree?.isWorking) {
+      detail = `${matchedWorktree.provider || 'Worker'} 在 ${matchedWorktree.displayName || '工作区'} 推进中`
     } else if (doneMeans) {
       detail = short(doneMeans, 60)
     } else {
@@ -617,7 +959,7 @@ function describeBotItem(
   }
 
   const end = status === 'done' ? closedAt : now
-  const elapsed = duration(end - (status === 'in_progress' ? (num(rows(item.links).find(l => l.kind === 'dispatch' && l.state === 'working')?.startedAt) || createdAt) : createdAt))
+  const elapsed = duration(end - (status === 'in_progress' ? (num(rows(item.links).find(l => l.kind === 'dispatch' && l.state === 'working')?.startedAt) || matchedWorktree?.createdAt || createdAt) : createdAt))
   const spec: CanvasTaskSpec | undefined = (doneMeans || description || closeNote || waitRaw) ? {
     ...(doneMeans ? { doneMeans: short(doneMeans, 1600) } : {}),
     ...(description ? { description: short(description, 1600) } : {}),
@@ -625,6 +967,31 @@ function describeBotItem(
     ...(!description && !waitRaw && closeNote ? { description: short(closeNote, 800) } : {})
   } : undefined
 
+  const lastActivityAt = Math.max(matchedWorktree?.lastActivityAt || 0, updatedAt)
+  const stalledSec = lastActivityAt > 0 ? Math.max(0, Math.floor((now - lastActivityAt) / 1000)) : 0
+  const stalled = tone === 'running' && lastActivityAt > 0 && (now - lastActivityAt >= STALL_THRESHOLD_MS)
+  const subWorkerTitle = matchedWorktree && (matchedWorktree.title !== title)
+    ? `${matchedWorktree.displayName ? matchedWorktree.displayName + ' · ' : ''}${matchedWorktree.title}`
+    : undefined
+
+  const microActions: CanvasMicroAction[] = []
+  const pushMicro = (m: CanvasMicroAction) => {
+    if (!m.text || microActions.some(x => x.text === m.text)) return
+    microActions.push(m)
+  }
+  for (const m of matchedWorktree?.microActions ?? []) pushMicro(m)
+  for (const link of rows(item.links)) {
+    if (link.kind !== 'dispatch') continue
+    const lastSaid = str(link.lastSaid) || str(object(link.report).subject)
+    if (lastSaid) pushMicro({ at: num(link.settledAt) || num(link.startedAt) || updatedAt, text: cleanMicroText(lastSaid, 130) })
+  }
+  for (const ev of trimmedEvents) {
+    if (microActions.length >= 3) break
+    pushMicro(ev)
+  }
+  microActions.sort((a, b) => b.at - a.at)
+
+  const workspace = latestDispatch?.workspace || matchedWorktree?.worktreeId || undefined
   return {
     id,
     projectId: laneProjectId,
@@ -643,17 +1010,80 @@ function describeBotItem(
     deliveredAt: status === 'done' ? time(closedAt, now) : '',
     elapsed,
     provider,
-    model: activeWorkers.length ? `${activeWorkers.length} Worker` : '',
-    branch: '',
+    model: activeWorkers.length ? `${activeWorkers.length} Worker` : (matchedWorktree?.isWorking ? '子工作区活跃' : ''),
+    branch: matchedWorktree?.branch || '',
     headCommit: '',
     ...(latestDispatch?.dispatchId ? { dispatchId: latestDispatch.dispatchId } : {}),
-    ...(latestDispatch?.workspace ? { workspace: latestDispatch.workspace } : {}),
+    ...(workspace ? { workspace } : {}),
+    ...(matchedWorktree?.sessionAddress ? { sessionAddress: matchedWorktree.sessionAddress } : {}),
+    ...(matchedWorktree?.terminalHandle ? { terminalHandle: matchedWorktree.terminalHandle } : {}),
+    ...(subWorkerTitle ? { subWorkerTitle } : {}),
     environment: `Orca Bot (${owner})`,
     ...(spec ? { spec } : {}),
     ...(workers.length ? { workers } : {}),
-    heartbeat: 0,
+    heartbeat: matchedWorktree?.lastActivityAt || 0,
+    ...(lastActivityAt > 0 ? { lastActivityAt, stalledSec } : {}),
+    ...(stalled ? { stalled: true } : {}),
+    ...(microActions.length ? { microActions: microActions.slice(0, 3) } : {}),
     events: trimmedEvents.slice(0, 10),
     timeline: trimmedEvents,
+    actions: [],
+    predecessors: []
+  }
+}
+
+function describeSessionWorktree(wt: ParsedWorktree, laneProjectId: string, now: number): CanvasTask {
+  const isRunning = wt.isWorking
+  const isIdle = !isRunning && wt.isIdleLive
+  const tone: CanvasTask['tone'] = isRunning ? 'running' : isIdle ? 'paused' : 'done'
+  const label = isRunning ? '临时会话' : isIdle ? '空闲待命' : '已完成'
+  const status = isRunning ? 'running' : isIdle ? 'idle' : 'done'
+  const step: CanvasTask['step'] = tone === 'done' ? 5 : 2
+  const lastActivityAt = wt.lastActivityAt || wt.createdAt || now
+  const stalledSec = lastActivityAt > 0 ? Math.max(0, Math.floor((now - lastActivityAt) / 1000)) : 0
+  const stalled = isRunning && lastActivityAt > 0 && (now - lastActivityAt >= STALL_THRESHOLD_MS)
+  const end = tone === 'done' ? lastActivityAt : now
+  const elapsed = duration(Math.max(0, end - (wt.createdAt || lastActivityAt)))
+  const deliveredAt = tone === 'done' ? time(lastActivityAt, now) : ''
+  const firstMicro = wt.microActions[0]?.text
+  const detail = isRunning
+    ? (firstMicro || `${wt.provider || '本地'} 临时会话运行中（${compactDuration(now - lastActivityAt)}前活跃）`)
+    : isIdle
+      ? (firstMicro || `最后活跃于 ${duration(now - lastActivityAt)}前，等待追问`)
+      : (firstMicro || `${deliveredAt} 结束`)
+
+  const events = wt.microActions.length
+    ? wt.microActions.map(m => ({ at: m.at, text: m.text }))
+    : [{ at: lastActivityAt, text: detail }]
+
+  return {
+    id: `session:${wt.worktreeId}`,
+    projectId: laneProjectId,
+    title: wt.title,
+    status,
+    step,
+    label,
+    tone,
+    detail,
+    source: 'session',
+    isAdhoc: true,
+    deliveredAt,
+    elapsed,
+    provider: wt.provider || '本地会话',
+    model: wt.displayName || '',
+    branch: wt.branch,
+    headCommit: '',
+    workspace: wt.worktreeId,
+    ...(wt.sessionAddress ? { sessionAddress: wt.sessionAddress } : {}),
+    ...(wt.terminalHandle ? { terminalHandle: wt.terminalHandle } : {}),
+    environment: wt.repo ? `本机工作区 (${wt.repo})` : '本机临时工作区',
+    heartbeat: lastActivityAt,
+    lastActivityAt,
+    stalledSec,
+    ...(stalled ? { stalled: true } : {}),
+    ...(wt.microActions.length ? { microActions: wt.microActions } : {}),
+    events,
+    timeline: events,
     actions: [],
     predecessors: []
   }
@@ -665,6 +1095,8 @@ export type CanvasStateOptions = {
   frontBotName?: string
   utBotName?: string
   repos?: Row[]
+  worktrees?: Row[]
+  reworkGuides?: Record<string, CanvasReworkGuide>
 }
 
 const GENERAL_LANE_ID = 'lane/general'
@@ -771,6 +1203,25 @@ export function canvasState(
   const waitingBotItems = allowedBotItems.filter(item => botStatusOf(item) === 'waiting')
   const needsYouFrontItems = frontBotItems.filter(item => botStatusOf(item) === 'needs_you')
 
+  const reworkGuides = options.reworkGuides ?? {}
+  const eligibleWorktrees = (options.worktrees ?? [])
+    .filter(w => !isBotHomeWorktree(w) && !isManagerBotWorktree(w))
+    .map(parseWorktree)
+    .filter(w => Boolean(w.worktreeId))
+  const consumedWorktrees = new Set<string>()
+  const matchKernelWorktree = (t: KernelTask, trace: Trace | undefined): ParsedWorktree | undefined => {
+    const branch = trace?.branch || str(t.verdictEvidence?.branch)
+    const idPrefix = t.id.trim().toLowerCase().slice(0, 8)
+    const hit = eligibleWorktrees.find(w =>
+      !consumedWorktrees.has(w.worktreeId) && (
+        (branch && w.branch && w.branch.toLowerCase() === branch.toLowerCase()) ||
+        (idPrefix.length >= 8 && w.promptText.toLowerCase().includes(idPrefix))
+      )
+    )
+    if (hit) consumedWorktrees.add(hit.worktreeId)
+    return hit
+  }
+
   const midnight = new Date(now).setHours(0, 0, 0, 0)
   const probeIds = new Set(ledger.tasks.filter(isProbeTask).map(t => t.id))
   const hiddenProbes = includeProbes ? 0 : probeIds.size
@@ -841,7 +1292,14 @@ export function canvasState(
           consumedBotItems.add(botItemIdentity(matchedWait, belongsTo(matchedWait, frontBot)))
         }
       }
-      const described = describeTask(t, history.traces.get(t.id), now, openDecision, { backgroundHandled, backgroundNote, environment: env })
+      const matchedWt = !terminal.has(t.status) ? matchKernelWorktree(t, history.traces.get(t.id)) : undefined
+      const described = describeTask(t, history.traces.get(t.id), now, openDecision, {
+        backgroundHandled,
+        backgroundNote,
+        environment: env,
+        matchedWorktree: matchedWt,
+        reworkGuide: reworkGuides[t.id]
+      })
       if (described.tone === 'decision') {
         rowOwnerDecisions += Math.max(1, rowDecisions.filter(d => d.taskId === t.id).length)
         projectHasKernelDecision.add(project.id)
@@ -926,12 +1384,51 @@ export function canvasState(
     }
 
     const lane = ensureLane(target)
-    const described = describeBotItem(item, owner, source, lane.members[0]?.id || lane.id, now)
+    const itemLinks = rows(item.links)
+    const linkedWs = itemLinks.flatMap(l => [str(l.worktreeId), str(object(l.pr).worktreeId)]).filter(Boolean)
+    const laneAliasSet = new Set([lane.id, lane.name, ...lane.members.flatMap(m => [m.id, m.name])].map(s => s.toLowerCase()))
+    let matchedWt = linkedWs.length
+      ? eligibleWorktrees.find(w => !consumedWorktrees.has(w.worktreeId) && linkedWs.some(ws => w.worktreeId === ws || w.displayName === ws))
+      : undefined
+    if (!matchedWt && status === 'in_progress') {
+      matchedWt = eligibleWorktrees.find(w =>
+        !consumedWorktrees.has(w.worktreeId) &&
+        w.isWorking &&
+        (!w.bot || w.bot === owner) &&
+        w.repo && laneAliasSet.has(w.repo.toLowerCase())
+      )
+    }
+    if (matchedWt) consumedWorktrees.add(matchedWt.worktreeId)
+    const described = describeBotItem(item, owner, source, lane.members[0]?.id || lane.id, now, matchedWt)
     lane.tasks.push(described)
     lane.active = true
     if (described.tone === 'running') lane.running++
     else if (described.tone === 'decision') lane.decisions++
     else if (described.tone === 'queued') lane.queued++
+  }
+
+  // Standalone adhoc local sessions from worktree ps (non-bot-home, non-项目经理, unconsumed).
+  const dayAgo = now - 24 * 3600_000
+  const adhocTarget = { id: ADHOC_LANE_ID, name: ADHOC_LANE_NAME }
+  for (const wt of eligibleWorktrees) {
+    if (consumedWorktrees.has(wt.worktreeId)) continue
+    if (wt.isArchived && !wt.isWorking) continue
+    const hasSignal = wt.isWorking || wt.isIdleLive || wt.microActions.length > 0 || Boolean(wt.sessionAddress)
+    if (!hasSignal) continue
+    if (!wt.isWorking && wt.lastActivityAt > 0 && wt.lastActivityAt < dayAgo) continue
+
+    const isHomeRepo = !wt.repo || wt.repo.toLowerCase() === 'home' || str(wt.raw.workspaceKind).toLowerCase() !== 'git'
+    const repoMatch = !isHomeRepo
+      ? matchLane({ title: wt.repo, projectName: wt.repo, links: [{ worktreeId: wt.worktreeId }] })
+      : undefined
+    const target = repoMatch ?? adhocTarget
+    const lane = ensureLane(target)
+    if (target.id === ADHOC_LANE_ID) lane.isAdhocGroup = true
+    const described = describeSessionWorktree(wt, lane.members[0]?.id || lane.id, now)
+    lane.tasks.push(described)
+    lane.active = true
+    if (described.tone === 'running') lane.running++
+    else if (described.tone === 'done' && wt.lastActivityAt >= midnight) lane.delivered++
   }
 
   for (const [, entries] of botDoneByLane) {
@@ -947,20 +1444,26 @@ export function canvasState(
     }
   }
 
+  let totalStalled = 0
   for (const p of projects.values()) {
+    const stalledCount = p.tasks.filter(t => t.stalled).length
+    if (stalledCount > 0) p.stalledCount = stalledCount
+    totalStalled += stalledCount
     totals.running += p.running
     totals.queued += p.queued
     totals.decisions += p.decisions
     totals.delivered += p.delivered
   }
+  const finalTotals = totalStalled > 0 ? { ...totals, stalled: totalStalled } : totals
   return {
     syncedAt: now,
     connected: true,
-    totals,
+    totals: finalTotals,
     hiddenProbes,
     projects: [...projects.values()].sort((a, b) =>
-      b.decisions - a.decisions || b.running - a.running || b.queued - a.queued || b.delivered - a.delivered ||
-      Number(a.id === GENERAL_LANE_ID) - Number(b.id === GENERAL_LANE_ID)
+      Number(a.id === GENERAL_LANE_ID) - Number(b.id === GENERAL_LANE_ID) ||
+      Number(a.id === ADHOC_LANE_ID) - Number(b.id === ADHOC_LANE_ID) ||
+      b.decisions - a.decisions || b.running - a.running || b.queued - a.queued || b.delivered - a.delivered
     )
   }
 }

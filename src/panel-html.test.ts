@@ -602,3 +602,75 @@ test('待处理队列快捷键改为宿主零冲突的 Alt+Shift+1-9 / G / S，�
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.ok(requests.some(([name, input]) => name === 'queue.respond' && (input as { responseText?: string })?.responseText === '方案 A'))
 })
+
+test('v0.10.0 拍板卡展示预挂下轮返工指引，支持一键带入提交返工与清除且不干扰快捷键', async () => {
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  let click!: (event: Record<string, unknown>) => void
+  const requests: unknown[][] = []
+  const panel = runInNewContext(script + '\n({ loadView, ui });', {
+    document: {
+      addEventListener(name: string, fn: (event: Record<string, unknown>) => void) {
+        if (name === 'click') click = fn
+      },
+      getElementById: (id: string) => id === 'app' ? root : null
+    },
+    window: {
+      orca: {
+        on() {},
+        plugin: {
+          on() {},
+          request: (name: string, input?: unknown) => {
+            requests.push([name, input])
+            return Promise.resolve({
+              tab: 'queue', activeCount: 1, page: 0, projects: [],
+              activeQueue: [{
+                source: 'kernel', decisionId: 'd-rework', taskId: 'task-verifying-1', number: -1,
+                title: '验收未通过', question: '重跑审查还是再派返工？', summary: '测试失败',
+                projectName: 'aigc-canvas-studio', kind: 'decide', at: 0, grillWaiting: false,
+                reworkGuide: { text: '只修空状态文案，不要改动接口结构', updatedAt: 100 },
+                replies: [{ label: '再派一轮返工', recommended: true }, { label: '结案为失败', recommended: false }],
+                decisionCount: 1
+              }]
+            })
+          }
+        }
+      }
+    },
+    setInterval() {}
+  })
+  await panel.loadView()
+  assert.match(root.innerHTML, /你在验货期间预挂的下轮返工指引/)
+  assert.match(root.innerHTML, /只修空状态文案，不要改动接口结构/)
+  assert.match(root.innerHTML, /data-act="fill-rework-guide"/)
+  assert.match(root.innerHTML, /data-act="submit-rework-guide"/)
+  assert.match(root.innerHTML, /data-act="clear-rework-guide"/)
+
+  // 一键带入提交返工
+  click({
+    target: {
+      closest: (selector: string) => selector === '[data-act]'
+        ? { dataset: { act: 'submit-rework-guide', num: '-1' } }
+        : null
+    }
+  })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.ok(requests.some(([name, input]) =>
+    name === 'queue.respond' &&
+    String((input as { responseText?: string })?.responseText).includes('再派一轮返工：只修空状态文案，不要改动接口结构')
+  ))
+
+  // 清除指引
+  click({
+    target: {
+      closest: (selector: string) => selector === '[data-act]'
+        ? { dataset: { act: 'clear-rework-guide', task: 'task-verifying-1' } }
+        : null
+    }
+  })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.ok(requests.some(([name, input]) =>
+    name === 'queue.clearReworkGuide' && (input as { taskId?: string })?.taskId === 'task-verifying-1'
+  ))
+})
