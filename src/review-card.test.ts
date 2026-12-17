@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { assert as orcaAssert, test } from 'orca/testing'
 import type { KernelDecision } from './kernel-client'
 import { DEFAULT_GROUPS, aggregate, localState } from './queue-core'
-import { REREVIEW_CODE_CONSEQUENCE, extractReviewFindings, stripCodeNames } from './review-card'
+import { REREVIEW_CODE_CONSEQUENCE, buildReviewBlocker, extractReviewFindings, stripCodeNames } from './review-card'
 import { zhSystemTerms } from './display-zh'
 
 type RAssert = typeof orcaAssert & { doesNotMatch(value: string, pattern: RegExp): void }
@@ -298,4 +298,161 @@ test('v1.0.4 内核选项含英文时展示中文，答复仍回传内核原文'
   assert.equal(card.replies[1].answer, undefined)
   assert.equal(card.techDetails?.rawQuestion, '要让 worker 重试这个 task 吗？')
   assert.doesNotMatch(visibleText(card), /worker|\btask\b/i)
+})
+
+// ---------------------------------------------------------------------------
+// v1.0.5: 跨模型审查驳回的新写法（审查结论 / 阻断问题 / 驳回原因 / 次要问题 / 修复建议）
+// 真实内核卡：halo H2 第 3 轮、game1 0.1.9
+// ---------------------------------------------------------------------------
+const round3 = JSON.parse(readFileSync(join(here, 'fixtures', 'review-cards-round3.json'), 'utf8')) as KernelDecision[]
+const h2Round3 = round3.find(d => d.projectId === 'halo-sfc')!
+const game1Round3 = round3.find(d => d.projectId === 'game1')!
+
+const WRONG_CAUSE_RE = /验收失败|构建或测试|命令真的没通过|测试命令/
+const ROUND3_CODE_NAME_RE = /AutoOrderCoordinator|SfcEngine|fetchDriverActiveJourneys|capacitySynced|guardOfficialAutoAccept|test_automation_gate|test_server|\.js\b|\.ts\b|\.kt\b|run\.ts|tt\.ts|apps\/mini|v019_wechat|203508e|6519e28|REJECT|同源应急审查|`/
+
+test('v1.0.5 H2 第 3 轮：审查驳回，不写成构建或测试没通过，必修项用括号标题加人话后果', () => {
+  const card = cardFor(h2Round3)
+  const lines = card.contextSummary!.blocker.split('\n')
+  assert.equal(lines[0], '审查驳回：代码有 1 处必须修（已返工 2/2 轮）')
+  assert.match(lines[1], /^1\. 防超载（出错时默认放行）：司机已有乘客时可能被自动抢单超载/)
+  assert.doesNotMatch(lines[1], /fail-open|…$/)
+  assert.equal(lines[2], '另有 1 处小问题，见技术细节')
+  assert.equal(lines.length, 3)
+  assert.doesNotMatch(card.contextSummary!.blocker, WRONG_CAUSE_RE)
+  assert.doesNotMatch(card.contextSummary!.blocker, ROUND3_CODE_NAME_RE)
+  assert.equal(card.summary, card.contextSummary!.blocker)
+  assert.doesNotMatch(visibleText(card), /同源应急审查|REVIEW_DECISION|修复建议/)
+
+  // 推荐返工，且返工答复带必修项原文 + 修复建议
+  const rework = card.replies.find(r => r.label === '再派一轮返工')!
+  assert.equal(rework.recommended, true)
+  assert.equal(card.replies.find(r => r.label === '重跑审查')!.recommended, false)
+  assert.equal(card.replies.find(r => r.label === '重跑审查')!.detail, REREVIEW_CODE_CONSEQUENCE)
+  assert.ok(rework.answer!.startsWith('再派一轮返工：'))
+  assert.match(rework.answer!, /1\. 防超载（出错时默认放行）：AutoOrderCoordinator.*后果：司机已有乘客/)
+  assert.match(rework.answer!, /\n审查员的修复建议：增加 capacitySynced 标志.*把 test_automation_gate\.js 接入验收。$/)
+  // 次要问题不进返工答复的必修项清单，但原文都在技术细节
+  assert.doesNotMatch(rework.answer!, /\n2\. /)
+  assert.ok(card.techDetails?.raw.includes('[同源应急审查：异构审查器全不可用'))
+  assert.ok(card.techDetails?.raw.includes('次要问题：control-server/test_automation_gate.js'))
+  assert.ok(card.techDetails?.raw.includes('修复建议：增加 capacitySynced 标志'))
+})
+
+test('v1.0.5 game1 驳回原因（阻断项）：用审查驳回的一句话作标题，非阻断问题只算处数', () => {
+  const card = cardFor(game1Round3)
+  const lines = card.contextSummary!.blocker.split('\n')
+  assert.equal(lines[0], '审查驳回：代码有 1 处必须修（已返工 2/2 轮）')
+  assert.match(lines[1], /^1\. 0\.1\.9 验收要求的单测在最终提交中被全部删除：验收标准明确要求游戏圈切回黑屏修复要「补单测覆盖」/)
+  // 第 3 点「其余改动没发现明显缺陷」不是问题，不计数
+  assert.equal(lines[2], '另有 2 处小问题，见技术细节')
+  assert.equal(lines.length, 3)
+  assert.doesNotMatch(card.contextSummary!.blocker, WRONG_CAUSE_RE)
+  assert.doesNotMatch(card.contextSummary!.blocker, ROUND3_CODE_NAME_RE)
+  assert.doesNotMatch(visibleText(card), /同源应急审查|REVIEW_DECISION/)
+  assert.equal(card.replies.find(r => r.recommended)?.label, '再派一轮返工')
+  const rework = card.replies.find(r => r.label === '再派一轮返工')!
+  assert.match(rework.answer!, /^再派一轮返工：[\s\S]*1\. 0\.1\.9 验收要求的单测在最终提交中被全部删除：/)
+  assert.ok(card.techDetails?.raw.includes('非阻断问题：1）tt.ts'))
+})
+
+test('v1.0.5 提取兼容：必须修复 N / 阻断问题 / 阻断项 / 驳回原因，次要问题按处计数，同源应急审查前缀不进卡点', () => {
+  const f = extractReviewFindings([
+    '- cross_model_review: Cross-model reviewer rejected the candidate',
+    '- Reviewer: [同源应急审查：异构审查器全不可用，由独立只读 claude 会话执行]',
+    '审查结论：REJECT（退款金额按分取整丢精度）',
+    'REVIEW_DECISION=REJECT',
+    '阻断问题 1（退款少退）：RefundService.calc 用 Math.floor 取整，后果：用户可能少收到几分钱退款。',
+    '阻断项 2（并发重复退款）：同一订单并发点两次会各退一次。',
+    '次要问题：',
+    '1. 日志里打印了手机号',
+    '2. 注释有错别字',
+    '修复建议：统一用整数分计算并加幂等键。'
+  ].join('\n'))
+  assert.equal(f.rejected, true)
+  assert.equal(f.cause, 'code')
+  assert.deepEqual(f.mustFix.map(i => i.title), ['退款少退', '并发重复退款'])
+  assert.equal(f.mustFix[0].text, '用户可能少收到几分钱退款')
+  assert.equal(f.mustFix[1].text, '同一订单并发点两次会各退一次')
+  assert.equal(f.minorCount, 2)
+  assert.equal(f.headline, '退款金额按分取整丢精度')
+  assert.equal(f.suggestions, '统一用整数分计算并加幂等键。')
+
+  const g = extractReviewFindings('审查驳回：缺少回归测试\nREVIEW_DECISION=REJECT\n驳回原因（阻断项）：验收要求补单测，但提交里没有任何测试。\n非阻断问题：只有一处文案不统一。')
+  assert.equal(g.mustFix.length, 1)
+  assert.equal(g.mustFix[0].title, '缺少回归测试')
+  assert.equal(g.minorCount, 1)
+
+  // 审查员的话紧跟在 Reviewer: 与同源应急审查前缀之后（同一行）
+  const h = extractReviewFindings('- cross_model_review: Cross-model reviewer rejected the candidate\n- Reviewer: [同源应急审查：异构审查器全不可用] 审查驳回：缺少回归测试\n驳回原因：验收要求补单测，但提交里没有任何测试。')
+  assert.equal(h.headline, '缺少回归测试')
+  assert.equal(h.mustFix.length, 1)
+  assert.equal(h.mustFix[0].title, '缺少回归测试')
+})
+
+test('v1.0.5 只要有 REVIEW_DECISION=REJECT 或 cross_model_review 就是审查驳回，绝不写成构建或测试没通过', () => {
+  // 没有任何可识别的分节，正文里还出现 fail / 失败 / 测试 字样
+  for (const raw of [
+    '- cross_model_review: Cross-model reviewer rejected the candidate\n- Reviewer: 整体不行，fail-open 且测试失败',
+    'REVIEW_DECISION=REJECT\n审查员认为单测失败的问题没解决，exit code 1',
+    '- cross_model_review: Cross-model reviewer rejected the candidate\n- clean_commands: Command `npm test` exited with code 1'
+  ]) {
+    const f = extractReviewFindings(raw)
+    assert.equal(f.rejected, true)
+    assert.equal(f.cause, 'code')
+    assert.match(buildReviewBlocker(f), /^审查驳回：/)
+    assert.doesNotMatch(buildReviewBlocker(f), WRONG_CAUSE_RE)
+  }
+  // 纯测试命令失败（没有审查驳回）仍如实说验收失败
+  assert.match(buildReviewBlocker(extractReviewFindings('- clean_commands: Command `npm test` exited with code 1')), /^验收失败：构建或测试命令真的没通过/)
+  // 审查进程超时（没有审查员的结论）仍是环境抖动
+  assert.match(buildReviewBlocker(extractReviewFindings('- cross_model_review: Reviewer process exited without a code (spawn claude ETIMEDOUT after 600s)')), /^审查或验收没跑完：像是环境抖动/)
+  // 审查员已明确给出 REJECT 时，正文里的「超时」字样不是环境抖动
+  const decided = extractReviewFindings('- cross_model_review: Cross-model reviewer rejected the candidate\nREVIEW_DECISION=REJECT\n阻断问题（超时没处理）：调用外部接口没设置超时。')
+  assert.equal(decided.envFlaky, false)
+  assert.match(buildReviewBlocker(decided), /^审查驳回：代码有 1 处必须修/)
+})
+
+test('v1.0.5 面板：H2 第 3 轮卡渲染出审查驳回与另有小问题，点「再派一轮返工」带上修复建议', async () => {
+  const card = cardFor(h2Round3)
+  const script = readFileSync(join(here, 'panel.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const state = { tab: 'queue', activeCount: 1, page: 0, projects: [], activeQueue: [card],
+    kernelStatus: { mode: 'hybrid', connected: true, url: 'http://127.0.0.1:7420', activeTasks: 0, pendingDecisions: 1 } }
+  // @ts-ignore Node global
+  const dumpPath = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env.PQ_V105_DUMP
+  if (dumpPath) {
+    // @ts-ignore Node built-in
+    const { writeFileSync } = await import('node:fs')
+    writeFileSync(dumpPath, JSON.stringify({ ...state, activeCount: 2, activeQueue: [card, cardFor(game1Round3)] }, null, 1))
+  }
+  const root = { innerHTML: '' }
+  let click!: (event: Record<string, unknown>) => void
+  const requests: unknown[][] = []
+  // @ts-ignore Node built-in
+  const { runInNewContext } = await import('node:vm')
+  const panel = runInNewContext(script + '\n({ loadView, ui });', {
+    document: {
+      addEventListener(name: string, fn: (event: Record<string, unknown>) => void) { if (name === 'click') click = fn },
+      getElementById: (id: string) => id === 'app' ? root : null
+    },
+    window: { orca: { on() {}, plugin: { on() {}, request: (name: string, input?: unknown) => {
+      requests.push([name, input]); return Promise.resolve(state)
+    } } } },
+    setInterval() {}
+  })
+  await panel.loadView()
+  const html = root.innerHTML
+  assert.match(html, /审查驳回：代码有 1 处必须修/)
+  assert.match(html, /防超载（出错时默认放行）/)
+  assert.match(html, /另有 1 处小问题，见技术细节/)
+  assert.doesNotMatch(html, /验收失败：构建或测试/)
+  assert.match(html, /<span class="opt-lbl">再派一轮返工<\/span>\s*<span class="opt-hint">推荐<\/span>/)
+  const reworkIndex = card.replies.findIndex(r => r.label === '再派一轮返工')
+  click({ target: { closest: (selector: string) => selector === '[data-act]'
+    ? { dataset: { act: 'choose', num: String(card.number), opt: String(reworkIndex) } } : null } })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  const sent = requests.find(([name]) => name === 'queue.respond')?.[1] as { responseText?: string } | undefined
+  assert.equal(sent?.responseText, card.replies[reworkIndex].answer)
+  assert.match(String(sent?.responseText), /审查员的修复建议：增加 capacitySynced 标志/)
 })
