@@ -2930,10 +2930,10 @@ document.addEventListener('click', (e) => {
       void runAction(async () => {
         const upd = await request('queue.respond', {
           itemNumber: c.number, botName: c.botName, decisionId: c.decisionId, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
-          chatId: c.chatId, responseText: opt.label, isApproveComplete: isApprove
+          chatId: c.chatId, responseText: (c.source === 'kernel' && opt.answer) ? opt.answer : opt.label, isApproveComplete: isApprove
         });
         await acceptUpdate(upd);
-        showNotice(c.source === 'kernel' ? '已答复内核决策卡' : c.kind === 'grill' ? '已回复，正在梳理下一问…' : '已发给负责人');
+        showNotice(c.source === 'kernel' ? (opt.answer ? '已答复内核决策卡，并附上必修项清单' : '已答复内核决策卡') : c.kind === 'grill' ? '已回复，正在梳理下一问…' : '已发给负责人');
       });
     } else if (act === 'not-done') {
       const c = findCard(Number(actBtn.dataset.num));

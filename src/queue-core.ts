@@ -1,5 +1,6 @@
 import type { BackgroundRepairReceipt, BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueContextSummary, QueueLocalState, QueueTechDetails, QueueTimelineStep, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
 import type { KernelDecision, KernelLedger, KernelTask } from './kernel-client'
+import { applyReviewRecommendation, buildReviewBlocker, extractReviewFindings, reviewGoal } from './review-card'
 
 export type Row = Record<string, unknown>
 export type Sources = { repos: Row[]; items: Row[]; chats: Row[]; worktrees: Row[] }
@@ -758,7 +759,7 @@ export function formatKernelDecisionContext(
   return { summary: summary || '请结合下方技术细节确认下一步处理方式。', techDetails }
 }
 
-const DECISION_TITLE_PREFIX_RE = /^(?:(?:验收环境失败|验收失败|验收被推翻|验收未通过|复验未通过|跨模型审查未通过|跨模型审查拒绝|审查未通过|审查拒绝|派单启动失败|派单失败|工作区创建失败|环境初始化失败|worker\s*提问|待决策|等待决策|返工已达上限|自动排障已熔断)(?:[，,、][^：:]{0,18})?\s*[：:]\s*)+/i
+const DECISION_TITLE_PREFIX_RE = /^(?:(?:验收环境失败|验收失败|验收被推翻|验收未验证|验收未通过|复验未通过|跨模型审查未通过|跨模型审查拒绝|审查未通过|审查拒绝|派单启动失败|派单失败|工作区创建失败|环境初始化失败|worker\s*提问|待决策|等待决策|返工已达上限|自动排障已熔断)(?:[，,、][^：:]{0,18})?\s*[：:]\s*)+/i
 
 export function cleanGoalTitle(raw: string): string {
   const withoutTag = str(raw).replace(/^\[[^\]]{1,48}\]\s*/, '').trim()
@@ -928,6 +929,30 @@ function buildBotContextSummary(
   }
 }
 
+/** v1.0.3: plain-language view for verification_failed (review rejection / acceptance failure) cards. */
+function reviewRejectionView(
+  decision: KernelDecision,
+  task: KernelTask | undefined,
+  env: KernelEnvFaultClassification | undefined,
+  replies: Reply[]
+): { goal: string; blocker: string; replies: Reply[] } | null {
+  if (str(decision.kind) !== 'verification_failed') return null
+  const raw = str(decision.contextMd)
+  const findings = extractReviewFindings(raw)
+  if (findings.cause === 'unknown') return null
+  const reworkCount = env?.reworkCount ?? extractDecisionReworkCount(decision, task)
+  const maxMatch = raw.match(/上限\s*(\d+)/)
+  const maxRework = typeof task?.maxRework === 'number' ? task.maxRework : maxMatch ? Number(maxMatch[1]) : 0
+  const roundNote = reworkCount > 0 ? (maxRework ? `（已返工 ${reworkCount}/${maxRework} 轮）` : `（已返工 ${reworkCount} 轮）`) : ''
+  const blocker = buildReviewBlocker(findings, roundNote)
+  if (!blocker) return null
+  return {
+    goal: reviewGoal(cleanGoalTitle(str(task?.title) || str(decision.title)), str(task?.spec?.goal)),
+    blocker,
+    replies: applyReviewRecommendation(replies, findings)
+  }
+}
+
 function kernelQuestion(
   decision: KernelDecision,
   env?: KernelEnvFaultClassification,
@@ -958,9 +983,19 @@ function kernelQuestion(
     }
   }
   const contextSummary = buildKernelContextSummary(decision, task, formattedQ, formatted, env, taskEvents, now)
+  let summary = formatted.summary
+  let finalReplies = replies
+  const review = reviewRejectionView(decision, task, env, replies)
+  if (review) {
+    contextSummary.goal = review.goal || contextSummary.goal
+    contextSummary.blocker = review.blocker
+    summary = review.blocker
+    finalReplies = review.replies
+    if (!techDetails) techDetails = { raw: str(decision.contextMd) }
+  }
   return {
-    kind, kindLabel: kernelKinds[kind], replies, question: formattedQ.question,
-    summary: formatted.summary,
+    kind, kindLabel: kernelKinds[kind], replies: finalReplies, question: formattedQ.question,
+    summary,
     contextSummary,
     ...(techDetails ? { techDetails } : {})
   }

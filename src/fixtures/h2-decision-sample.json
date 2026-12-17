@@ -1,0 +1,19 @@
+{
+  "id": "verification_failed-5564f701-887c-4af0-b66f-5d6563030a25-1797485408781",
+  "projectId": "halo-sfc",
+  "taskId": "5564f701-887c-4af0-b66f-5d6563030a25",
+  "kind": "verification_failed",
+  "title": "[halo-sfc] 验收被推翻，返工已达上限：H2: 可开关「自动发话术 + 自动抢单」状态机闭环 + 中控按设备远程授权总闸",
+  "contextMd": "分支 `UsonTong/ak-5564f701-887c-4af0-b66f-5d6563030a25-15`，提交 4c49faf2f381de3a58ee5b6d9c3aa81c071d8522，已返工 2 轮（上限 2）。\n\n- cross_model_review: Cross-model reviewer rejected the candidate\n- Reviewer: H2 双锁自动话术/抢单审查：驳回（座位兜底与真实执行路径缺测试）\nREVIEW_DECISION=REJECT\n做了什么：只读审查了 a7fef90..4c49faf 共 22 个文件的差异，重点看了 AutoOrderCoordinator、HaloApiAutomationExecutor、AutomationGate/RemotePolicyStore、AppConfig.mergeRemote、MainActivity 二次确认、HaloApiClient.fetchNegotiationReplies 以及 server.js/cloud.js 的 automationGate。\n没问题的部分：双锁设计本身是对的。出厂默认双关；mergeRemote 和服务端 sanitizeConfig 都不能远程打开本地开关；AutomationGate.parse 失败即关闭、只存内存；每次抢单或发话术前，在协调器里和执行器里各重新核验一次远程总闸加本地确认；set_automation_gate、revoke_automation、kill-all、rebind/unbind/ban 都会关闭总闸并推送；ReplyAnalyzer 白名单足够严。\n必须修复 1（抢单超载风险）：候选单人数在 HaloApiClient.kt:1641 的解析里缺省为 1（optInt(passengerCount, optInt(seatCount,1))），AutoOrderCoordinator.kt:408/469 再 coerceAtLeast(1)。候选单缺人数字段时会被当成 1 人自动抢单，可能超出余座。这和本次声明的“外部单人数未知即保守暂停”自相矛盾。应改为人数未知时不自动抢单、不发话术。\n必须修复 2（真实执行路径没有测试）：真实调用 receiveOrder 和 hitch.im.message 的唯一入口 HaloApiAutomationExecutor 在测试目录里一次都没被引用。防误抢的关键逻辑 isConfirmedPassengerSender/parseImReplyMessages/fetchNegotiationReplies 也完全没有单测。这些逻辑依赖猜测的接口字段：roleType==1、direction==2 当作乘客，hitch.im.getMessageList 也是新加的猜测接口。一旦猜错，司机自己手动发的“好的”可能被判成乘客确认，从而自动抢下时间不匹配的单。需要补离线 mock 单测，至少覆盖：任一锁关闭时执行器拒绝调用 api；司机、系统、身份不明的消息被拒；无时间戳或早于话术发送时间的消息被拒。\n建议修复：control-server/test_automation_gate.js 没有被 test_server.js 或任何验收命令调用，新增的服务端总闸测试实际没跑。另外，网络超时这类结果不明确的抢单失败没有计入已占座位，建议同样按保守策略暂停后续抢单。\n请协调者向主人确认：AGENTS.md 的安全红线是本次实现方在提交 c80ffe2 里自己改的，写着 owner-authorized 2026-12-17，但仓库里查不到授权依据。\n剩余工作：修复上面两项必须修复后重新审查；本次没有运行任何构建或测试。",
+  "question": "对同一提交重跑审查（不计返工），再派一轮返工（新 worker 接着这个分支做），还是结案为失败？",
+  "options": [
+    "重跑审查",
+    "再派一轮返工",
+    "结案为失败"
+  ],
+  "recommendedOption": null,
+  "status": "open",
+  "answerText": null,
+  "answeredAt": null,
+  "createdAt": 1797485408781
+}

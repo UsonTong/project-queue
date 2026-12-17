@@ -32,7 +32,7 @@ export type QueueLocalState = {
   bgRepairDispatched?: Record<string, BackgroundRepairReceipt>
 }
 
-export type Reply = { label: string; detail: string; recommended: boolean }
+export type Reply = { label: string; detail: string; recommended: boolean; answer?: string }
 export type ItemSummary = { number: number; title: string; at: number; source?: DataSource; status?: string; dispatchIds?: string[] }
 
 export type QueueTimelineStep = {
