@@ -1,5 +1,6 @@
 import type { BackgroundRepairReceipt, BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueContextSummary, QueueLocalState, QueueTechDetails, QueueTimelineStep, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
 import type { KernelDecision, KernelLedger, KernelTask } from './kernel-client'
+import { zhSystemTerms } from './display-zh'
 import { applyReviewRecommendation, buildReviewBlocker, extractReviewFindings, reviewGoal, humanizeLines, OWNER_RESERVED_RE, triageOwnerCard } from './review-card'
 
 export type Row = Record<string, unknown>
@@ -282,8 +283,8 @@ const ENV_FAULT_KIND_LABELS: Record<string, string> = {
   workspace_create_failed: '工作区创建失败',
   worktree_failed: '工作区创建失败',
   worker_no_progress: '后台执行停滞',
-  worker_start_failed: 'Worker 启动失败',
-  worker_runtime_error: 'Worker 运行中断',
+  worker_start_failed: '执行端启动失败',
+  worker_runtime_error: '执行端运行中断',
   worker_runtime_alert: '系统运行告警'
 }
 
@@ -409,14 +410,14 @@ export function formatKernelDecisionQuestion(raw: string): { question: string; r
   }
   if (ORCA_RUNTIME_START_FAILED_RE.test(trimmed)) {
     return {
-      question: '后台 Worker 启动失败，需重试拉起',
+      question: '后台执行端启动失败，需重试拉起',
       rawQuestion: trimmed,
       translated: true
     }
   }
   if (ORCA_RUNTIME_ERROR_RE.test(trimmed)) {
     return {
-      question: '后台 Worker 运行中断，需排查原因',
+      question: '后台执行端运行中断，需排查原因',
       rawQuestion: trimmed,
       translated: true
     }
@@ -522,15 +523,15 @@ function translateEnvErrorLine(line: string): { text: string; specific: boolean 
     return {
       text: mins
         ? `后台执行超过 ${mins} 分钟暂无新输出，正在核查是否卡住。`
-        : '后台 Worker 长时间暂无新输出，正在核查是否卡住。',
+        : '后台执行端长时间暂无新输出，正在核查是否卡住。',
       specific: true
     }
   }
   if (ORCA_RUNTIME_START_FAILED_RE.test(line)) {
-    return { text: '后台 Worker 启动失败，需重试拉起。', specific: true }
+    return { text: '后台执行端启动失败，需重试拉起。', specific: true }
   }
   if (ORCA_RUNTIME_ERROR_RE.test(line)) {
-    return { text: '后台 Worker 运行中断，需排查原因。', specific: true }
+    return { text: '后台执行端运行中断，需排查原因。', specific: true }
   }
   if (/\bstuck on a tool\b|It is still running;\s*nothing was stopped/i.test(line)) {
     return { text: '后台执行疑似卡住，正在核查运行状态。', specific: true }
@@ -1001,6 +1002,39 @@ function kernelQuestion(
   }
 }
 
+/**
+ * v1.0.4: display-layer Chinese for leftover English system words, tags and ISO dates on kernel cards.
+ * Runs after owner triage. Raw kernel text stays in techDetails; translated option labels keep the
+ * original kernel label in `answer` so the kernel still parses the reply.
+ */
+function localizeKernelCard(card: QueueCard, decision: KernelDecision, now: number) {
+  const refYear = now > 0 ? new Date(now).getFullYear() : undefined
+  const zh = (text: string) => zhSystemTerms(text, refYear)
+  const question = zh(card.question)
+  if (question !== card.question) {
+    const rawQuestion = card.techDetails?.rawQuestion || str(decision.question) || card.question
+    const raw = card.techDetails?.raw || str(decision.contextMd)
+    card.techDetails = {
+      ...(card.techDetails ?? { raw }),
+      rawQuestion,
+      raw: raw.includes(rawQuestion) ? raw : `${rawQuestion}\n\n${raw}`.trim()
+    }
+    card.question = question
+  }
+  card.summary = zh(card.summary)
+  if (card.contextSummary) {
+    card.contextSummary.goal = zh(card.contextSummary.goal)
+    card.contextSummary.blocker = zh(card.contextSummary.blocker)
+    card.contextSummary.timeline = card.contextSummary.timeline.map(step => ({ ...step, text: zh(step.text) }))
+  }
+  card.replies = card.replies.map(reply => {
+    const label = zh(reply.label)
+    const detail = zh(reply.detail)
+    if (label === reply.label) return detail === reply.detail ? reply : { ...reply, detail }
+    return { ...reply, label, detail, answer: reply.answer || reply.label }
+  })
+}
+
 type KernelSource = {
   ledger: KernelLedger
   numberFor: (id: string) => number
@@ -1118,6 +1152,7 @@ function mergeKernel(
       card.backgroundKind = triage.kind as NonNullable<QueueCard['backgroundKind']>
       card.backgroundLabel = triage.label
     }
+    localizeKernelCard(card, decision, now)
     if ((env.shouldDivert || triage?.divert) && !takenOver) {
       backgroundRepair.push(card)
     } else {

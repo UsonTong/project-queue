@@ -44,7 +44,7 @@ export function buildBackgroundRepairHandoff(card: QueueCard) {
 /** v1.0.3: worker questions and cards not fit for the owner queue are answered by bot:UT via the kernel API. */
 function buildBackgroundAnswerHandoff(card: QueueCard, projectLabel: string, rawError: string) {
   const decisionId = card.decisionId || card.eventId
-  const reason = card.backgroundLabel || 'Worker 技术提问'
+  const reason = card.backgroundLabel || '执行端技术提问'
   const subject = `[内核技术提问代答] ${short(card.projectName, 36)} · ${short(card.title, 64)}`
   const options = card.replies.map((r, i) => `${i + 1}. ${r.label}`)
   const lines = [

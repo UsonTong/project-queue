@@ -252,7 +252,7 @@ export type OwnerTriage = { divert: boolean; kind: '' | 'worker_question' | 'no_
  */
 export function triageOwnerCard(input: { kind: string; options: number; headline: string; blocker: string; ownerReserved?: boolean }): OwnerTriage {
   const kind = String(input.kind || '')
-  if (kind === 'worker_question') return { divert: true, kind: 'worker_question', label: 'Worker 技术提问', reasons: ['worker 提问'] }
+  if (kind === 'worker_question') return { divert: true, kind: 'worker_question', label: '执行端技术提问', reasons: ['worker 提问'] }
   if (kind === 'plan_clarification') return { divert: false, kind: '', label: '', reasons: [] }
   // Safety red lines / hard-deny are the owner's call; never let a background bot decide them.
   if (input.ownerReserved && input.options >= 2) return { divert: false, kind: '', label: '', reasons: [] }

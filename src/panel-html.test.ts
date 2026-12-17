@@ -815,7 +815,7 @@ test('v1.0.2 真实漏网样本 worker_escalation 前端渲染：粗体标题纯
   assert.doesNotMatch(headline, /structworker_|task_|has made no progress/i)
 
   // Main body has no "任务 的 worker" and no "dispatch ctx_"
-  assert.match(desc, /后台 Worker 长时间暂无新输出，正在核查是否卡住/)
+  assert.match(desc, /后台执行端长时间暂无新输出，正在核查是否卡住/)
   assert.doesNotMatch(desc, /任务\s*的\s*worker|dispatch\s*ctx_|ctx_74d9e791365a/i)
 
   // Technical details preserves full original English question + dispatch ctx_74d9e791365a + agent + taskId
@@ -871,7 +871,7 @@ test('v1.0.2 增补：三段式前因后果卡渲染（前因+卡点+按钮后�
     backgroundRepair: [{
       source: 'kernel', decisionId: 'd-bg-1', number: -2, projectName: 'aigc-canvas-studio',
       title: '后台排障项', question: '后台执行超过 10 分钟暂无新输出，正在核查是否卡住',
-      summary: '后台 Worker 长时间暂无新输出，正在核查是否卡住。',
+      summary: '后台执行端长时间暂无新输出，正在核查是否卡住。',
       envFaultLabel: '后台执行停滞', reworkCount: 0, replies: [], decisionCount: 1
     }]
   }

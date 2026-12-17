@@ -8,6 +8,7 @@ import { assert as orcaAssert, test } from 'orca/testing'
 import type { KernelDecision } from './kernel-client'
 import { DEFAULT_GROUPS, aggregate, localState } from './queue-core'
 import { REREVIEW_CODE_CONSEQUENCE, extractReviewFindings, stripCodeNames } from './review-card'
+import { zhSystemTerms } from './display-zh'
 
 type RAssert = typeof orcaAssert & { doesNotMatch(value: string, pattern: RegExp): void }
 const assert: RAssert = orcaAssert as RAssert
@@ -226,7 +227,7 @@ test('v1.0.3 增补：game1 worker 提问、无选项卡、标题含文件路径
 
   const bg = new Map((s.backgroundRepair ?? []).map(c => [c.decisionId, c]))
   assert.equal(bg.get(game1.id)?.backgroundKind, 'worker_question')
-  assert.equal(bg.get(game1.id)?.backgroundLabel, 'Worker 技术提问')
+  assert.equal(bg.get(game1.id)?.backgroundLabel, '执行端技术提问')
   assert.equal(bg.get(haloWorkerQuestion.id)?.backgroundKind, 'worker_question')
   assert.equal(bg.get('decide-no-options')?.backgroundKind, 'no_options')
   assert.equal(bg.get('decide-file-path')?.backgroundKind, 'technical')
@@ -242,4 +243,59 @@ test('v1.0.3 增补：game1 worker 提问、无选项卡、标题含文件路径
   assert.equal(h2Card.replies.find(r => r.recommended)?.label, '再派一轮返工')
   // 项目卡片计数只算主人队列
   assert.ok(s.projects.every(p => p.activeNeedsYouCount <= 2))
+})
+
+// ---------------------------------------------------------------------------
+// v1.0.4: 展示层英文系统词、英文标签与日期统一转中文，原文保留在技术细节
+// ---------------------------------------------------------------------------
+function visibleText(card: ReturnType<typeof cardFor>): string {
+  return [
+    card.question, card.summary, card.contextSummary?.goal, card.contextSummary?.blocker,
+    ...(card.contextSummary?.timeline ?? []).map(s => s.text),
+    ...card.replies.flatMap(r => [r.label, r.detail])
+  ].filter(Boolean).join('\n')
+}
+
+test('v1.0.4 H2 卡可见文字里没有 worker 与 owner-authorized，原文保留在技术细节', () => {
+  const card = cardFor(h2)
+  const text = visibleText(card)
+  assert.doesNotMatch(text, /worker/i)
+  assert.doesNotMatch(text, /owner-authorized/i)
+  assert.doesNotMatch(text, /\b(?:dispatch|task|review|verified|reviewer)\b/i)
+  assert.doesNotMatch(text, /\d{4}-\d{2}-\d{2}/)
+  assert.equal(card.question, '对同一提交重跑审查（不计返工），再派一轮返工（新执行端接着这个分支做），还是结案为失败？')
+  assert.match(card.contextSummary!.blocker,
+    /审查员想问你：安全红线是本次实现方在提交里自己改的，写着「主人已授权（(?:2026 年 )?12 月 17 日）」，但仓库里查不到授权依据/)
+  // 原文完整保留
+  assert.equal(card.techDetails?.rawQuestion, h2.question)
+  assert.ok(card.techDetails?.raw.includes('owner-authorized 2026-12-17'))
+  // 选项原文不变，返工 answer 仍以内核选项原文开头
+  assert.deepEqual(card.replies.map(r => r.label), ['重跑审查', '再派一轮返工', '结案为失败'])
+  assert.ok(card.replies[1].answer!.startsWith('再派一轮返工：'))
+})
+
+test('v1.0.4 英文标签、日期与系统词的通用确定性替换', () => {
+  assert.equal(zhSystemTerms('写着 owner-authorized 2026-12-17，但查不到', 2026), '写着「主人已授权（12 月 17 日）」，但查不到')
+  assert.equal(zhSystemTerms('标记 owner-approved (2025-03-08) 已过期', 2026), '标记「主人已批准（2025 年 3 月 8 日）」已过期')
+  assert.equal(zhSystemTerms('状态 review-pending，签字 signed-off', 2026), '状态「审查待定」，签字「已签」')
+  assert.equal(zhSystemTerms('新 worker 接手 dispatch 的 task，review 后 verified', 2026), '新执行端接手派单的任务，审查后已验证')
+  assert.equal(zhSystemTerms('截止 2026-1-5', 2026), '截止 1 月 5 日')
+  // 未知英文标签、文件名、标识符不乱改
+  assert.equal(zhSystemTerms('见 build-config 与 task.json、worker_pool', 2026), '见 build-config 与 task.json、worker_pool')
+})
+
+test('v1.0.4 内核选项含英文时展示中文，答复仍回传内核原文', () => {
+  const decision: KernelDecision = {
+    ...h2, id: 'decide-english-option', kind: 'decide', title: '[halo-sfc] 待决策：卡住的任务',
+    question: '要让 worker 重试这个 task 吗？', contextMd: '执行端已经停了 10 分钟。',
+    options: ['让 worker 重试', '结案为失败'], recommendedOption: '让 worker 重试', createdAt: h2.createdAt + 9
+  }
+  const card = cardFor(decision)
+  assert.equal(card.question, '要让执行端重试这个任务吗？')
+  assert.equal(card.replies[0].label, '让执行端重试')
+  assert.equal(card.replies[0].answer, '让 worker 重试')
+  assert.equal(card.replies[0].recommended, true)
+  assert.equal(card.replies[1].answer, undefined)
+  assert.equal(card.techDetails?.rawQuestion, '要让 worker 重试这个 task 吗？')
+  assert.doesNotMatch(visibleText(card), /worker|\btask\b/i)
 })

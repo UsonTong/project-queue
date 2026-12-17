@@ -2538,8 +2538,8 @@ test('v1.0.2 真实漏网样本 worker_escalation 运行时告警自动分流给
   assert.equal(qNoProgress.translated, true)
   assert.equal(qNoProgress.question, '后台执行超过 10 分钟暂无新输出，正在核查是否卡住')
   assert.equal(qNoProgress.rawQuestion, realSample.question)
-  assert.equal(formatKernelDecisionQuestion("Worker structworker_1 couldn't start (startFailed)").question, '后台 Worker 启动失败，需重试拉起')
-  assert.equal(formatKernelDecisionQuestion('Worker structworker_1 stopped on an error: exit code 1').question, '后台 Worker 运行中断，需排查原因')
+  assert.equal(formatKernelDecisionQuestion("Worker structworker_1 couldn't start (startFailed)").question, '后台执行端启动失败，需重试拉起')
+  assert.equal(formatKernelDecisionQuestion('Worker structworker_1 stopped on an error: exit code 1').question, '后台执行端运行中断，需排查原因')
   assert.equal(
     formatKernelDecisionQuestion('Worker structworker_999 failed during dispatch on task_deadbeef: Error: ECONNREFUSED').question,
     '后台任务触发系统运行异常，详情见技术细节'
@@ -2593,7 +2593,7 @@ test('v1.0.2 真实漏网样本 worker_escalation 运行时告警自动分流给
 
     // Card body has NO "任务 的 worker" and NO "dispatch ctx_"
     assert.ok(!/任务\s*的\s*worker|dispatch\s*ctx_|ctx_74d9e791365a/i.test(diverted.summary))
-    assert.match(diverted.summary, /后台 Worker 长时间暂无新输出，正在核查是否卡住/)
+    assert.match(diverted.summary, /后台执行端长时间暂无新输出，正在核查是否卡住/)
 
     // Full original English question & dispatch ctx_74d9e791365a preserved in techDetails
     assert.equal(diverted.techDetails?.rawQuestion, realSample.question)
@@ -2775,7 +2775,7 @@ test('v1.0.3 增补：worker_question 走后台分流交给 bot:UT（去重、�
     assert.match(subject, /^\[内核技术提问代答\]/)
     assert.match(body, new RegExp('decisionId：' + game1.id))
     assert.match(body, new RegExp('POST /api/decisions/' + game1.id + '/answer'))
-    assert.match(body, /分流原因：Worker 技术提问（不进主人待处理队列）/)
+    assert.match(body, /分流原因：执行端技术提问（不进主人待处理队列）/)
     assert.match(body, /可选项：无/)
     assert.match(body, /protected_files/)
     assert.deepEqual(toFrontBot, [])
