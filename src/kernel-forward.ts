@@ -1,7 +1,7 @@
 import type { KernelClient, KernelEvent, KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
 import type { Row } from './queue-core'
-import { classifyKernelEnvFault, kernelReplies, object, rows, short, str } from './queue-core.ts'
+import { object, rows, short, str } from './queue-core.ts'
 import type { QueueCard } from './protocol'
 
 const PAGE_SIZE = 1000
@@ -52,7 +52,8 @@ export async function checkForwardChannel(run: Run) {
 
 function kindOf(event: KernelEvent) {
   switch (event.eventType) {
-    case 'decision.opened': return '待决策'
+    // v1.0.2: decision.opened is handled in the right-hand queue (or auto-diverted to bot:UT);
+    // never duplicate-spam bot:项目 chat for pending decisions.
     case 'task.completed': return '任务完成'
     case 'task.delivery_failed': return '交付失败'
     case 'circuit.tripped': return '熔断'
@@ -66,11 +67,10 @@ export function kernelHandoff(event: KernelEvent, ledger: KernelLedger) {
   const kind = kindOf(event)
   if (!kind) return
   const p = object(event.payload)
-  const card = kind === '待决策' ? ledger.decisions.find(d => d.id === event.entityId) : undefined
-  const taskId = event.taskId || card?.taskId || str(p.taskId) ||
+  const taskId = event.taskId || str(p.taskId) ||
     (event.eventType.startsWith('task.') ? event.entityId : '')
   const task = ledger.tasks.find(t => t.id === taskId)
-  const projectId = task?.projectId || card?.projectId || str(p.projectId)
+  const projectId = task?.projectId || str(p.projectId)
   const project = ledger.projects.find(item => item.id === projectId)
   if (project?.autopilotEnabled !== true ||
     /^(?:proj-)?e2e-sandbox$/i.test(project.id) || /^e2e-sandbox$/i.test(project.name.trim())) return
@@ -78,16 +78,7 @@ export function kernelHandoff(event: KernelEvent, ledger: KernelLedger) {
   const lines = ['项目：' + project.name + (project.name === projectId ? '' : '（' + projectId + '）')]
   lines.push('状态：' + kind)
   if (taskId) lines.push('任务：' + taskId + ' · ' + short(task?.title || str(p.title) || '未提供标题', 100))
-  if (kind === '待决策') {
-    if (card && classifyKernelEnvFault(card, task).shouldDivert) return
-    const recommended = card?.recommendedOption || str(p.recommendedOption)
-    const replies = kernelReplies(card?.options ?? p.options, recommended)
-    lines.push('卡片：' + event.entityId,
-      '问题：' + (card?.question || str(p.question) || str(p.title)),
-      '选项：' + (replies.map(r => r.label + (r.detail ? '（' + r.detail + '）' : '')).join(' / ') || '自由回复'),
-      '推荐项：' + (replies.find(r => r.recommended)?.label || recommended || '无'),
-      '请用 list_decisions 核对卡片是否仍待答，需主人拍板时等确认后再用 answer_decision 提交。')
-  } else if (kind === '任务完成') {
+  if (kind === '任务完成') {
     const delivery = object(p.delivery)
     const review = str(p.review)
     const conclusion = review.match(/REVIEW_DECISION\s*=\s*([^\s]+)/)?.[1] || review.split('\n')[0]
@@ -121,6 +112,7 @@ type Options = {
   snapshot?: Awaited<ReturnType<KernelClient['readLedger']>>
   run: Run
   log?(message: string): void
+  onEvents?(events: KernelEvent[]): void
   active(): boolean
   clock(): number
   now: string
@@ -218,6 +210,7 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
   const pending = journal.receipts.filter(retryable)
   const after = Math.min(journal.cursor, ...pending.map(r => r.seq - 1))
   const events = await client.pollEvents(after, PAGE_SIZE)
+  if (events.length) options.onEvents?.(events)
   if (pending.some(r => !events.some(e => e.seq === r.seq && e.eventId === r.eventId)))
     throw new Error('内核事件流和未结回执不一致')
   let snapshot: Options['snapshot']
@@ -229,12 +222,22 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
     journal.cursor = Math.max(event.seq, journal.cursor)
     dirty = true
     const kind = kindOf(event)
-    if (!kind) continue
+    if (!kind) {
+      if (previous) {
+        if (event.eventType === 'decision.opened') {
+          previous.decisionId = event.entityId
+          previous.resolution = 'closed'
+          previous.resolvedAt = clock()
+        } else {
+          journal.receipts.splice(journal.receipts.indexOf(previous), 1)
+        }
+      }
+      continue
+    }
     // Read after the page, so even tasks created during a queue refresh have an owner.
     snapshot ??= await client.readLedger()
     const { ledger } = snapshot
-    if (!previous && event.ts < journal.seedBefore &&
-      !(kind === '待决策' && ledger.decisions.some(d => d.id === event.entityId))) continue
+    if (!previous && event.ts < journal.seedBefore) continue
 
     if (previous?.state === 'reserved') {
       const delivered = await wasDelivered(run, previous)

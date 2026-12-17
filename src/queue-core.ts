@@ -1,4 +1,4 @@
-import type { BackgroundRepairReceipt, BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueLocalState, QueueTechDetails, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
+import type { BackgroundRepairReceipt, BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueContextSummary, QueueLocalState, QueueTechDetails, QueueTimelineStep, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
 import type { KernelDecision, KernelLedger, KernelTask } from './kernel-client'
 
 export type Row = Record<string, unknown>
@@ -14,6 +14,25 @@ export const short = (s: string, n: number) => [...s].length <= n ? s : [...s].s
 const plain = (s: string) => s.replace(/^\s*(?:#{1,6}\s+|>\s*)+/gm, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
   .replace(/(?:\*\*|__|~~|\x60+)/g, '').trim()
 const brief = (s: string) => short(plain(s).replace(/^\s*[-*+]\s+/gm, '').replace(/\s+/g, ' '), 120)
+
+function hasInlineOptionDescription(label: string): boolean {
+  return /[：:]\s*\S{3,}|[（(][^）)]{4,}[)）]/.test(label)
+}
+
+export function inferOptionConsequence(label: string, existingDetail = ''): string {
+  const cleanExisting = str(existingDetail)
+  if (cleanExisting) return cleanExisting
+  const trimmed = str(label)
+  if (!trimmed || hasInlineOptionDescription(trimmed)) return ''
+  if (/重跑审查|重新验收|重跑验收|复验/.test(trimmed)) return '不改代码，只重新跑一遍验收与审查'
+  if (/再派一轮返工|退回返工|派.*返工|返工重做|继续返工/.test(trimmed)) return '保留现有代码继续改，修完自动重验，不推倒重来'
+  if (/结案为失败|标记失败|终止任务|取消任务|放弃此任务/.test(trimmed)) return '终止这个任务，不合并也不影响线上'
+  if (/放行|批准|同意并继续|允许继续|按推荐方案继续|确认，立刻开始执行/.test(trimmed)) return '按推荐方案继续往下执行'
+  if (/暂停|先搁置|暂缓/.test(trimmed)) return '先停在当前节点，后续随时可恢复'
+  if (/重试拉起|重新派单|重新启动/.test(trimmed)) return '保持原任务要求，重新拉起后台执行端继续推进'
+  if (/满意，标为完成|确认完成|验收通过/.test(trimmed)) return '确认结果达标，关闭该待办并归档完成'
+  return ''
+}
 
 export function parseQuestion(value: unknown, title: string, description = '') {
   const q = object(value)
@@ -37,7 +56,8 @@ export function parseQuestion(value: unknown, title: string, description = '') {
     const data = object(option)
     const text = plain(typeof option === 'string' ? option : str(data.label) || str(data.text))
     const label = text.replace(/\s*[(（](?:推荐|recommended)[)）]\s*$/i, '').trim()
-    return label ? [{ label, detail: plain(str(data.detail)), recommended: data.recommended === true || label !== text }] : []
+    const rawDetail = plain(str(data.detail) || str(data.description))
+    return label ? [{ label, detail: inferOptionConsequence(label, rawDetail), recommended: data.recommended === true || label !== text }] : []
   })
   const probe = [title, rawQuestion].join(' ')
   const grillConfirm = /【盘清确认】|盘清确认|最终方案确认/.test(probe)
@@ -48,10 +68,11 @@ export function parseQuestion(value: unknown, title: string, description = '') {
   const kindLabel = kind === 'grill_confirm' ? '盘清确认' : kind === 'grill' ? 'Grill me 盘点中' : kind === 'review' ? '等你验收' : '等你决策'
   const question = rawQuestion.replace(/^(?:【(?:盘一盘|盘清确认)】\s*)+/, '').trim() || rawQuestion
   if (!replies.length) {
+    const fallbackLabel = kind === 'grill_confirm' ? '确认，立刻开始执行' : kind === 'review' ? '满意，标为完成' : '按推荐方案继续'
     replies.push({
-      label: kind === 'grill_confirm' ? '确认，立刻开始执行' : kind === 'review' ? '满意，标为完成' : '按推荐方案继续',
+      label: fallbackLabel,
       recommended: true,
-      detail: ''
+      detail: inferOptionConsequence(fallbackLabel)
     })
   }
   const context = str(q.gist) || lines.slice(0, Math.max(0, questionLine)).join(' ') || description
@@ -233,7 +254,8 @@ export function kernelReplies(options: unknown, recommendedOption: string | null
   return options.flatMap(option => {
     const row = object(option)
     const label = typeof option === 'string' ? option : str(row.label) || str(row.text) || str(row.value)
-    return label ? [{ label, detail: str(row.detail) || str(row.description),
+    const rawDetail = str(row.detail) || str(row.description)
+    return label ? [{ label, detail: inferOptionConsequence(label, rawDetail),
       recommended: row.recommended === true || (recommendedOption != null &&
         [label, row.id, row.value].includes(recommendedOption)) }] : []
   })
@@ -736,7 +758,183 @@ export function formatKernelDecisionContext(
   return { summary: summary || '请结合下方技术细节确认下一步处理方式。', techDetails }
 }
 
-function kernelQuestion(decision: KernelDecision, env?: KernelEnvFaultClassification) {
+const DECISION_TITLE_PREFIX_RE = /^(?:(?:验收环境失败|验收失败|验收被推翻|验收未通过|复验未通过|跨模型审查未通过|跨模型审查拒绝|审查未通过|审查拒绝|派单启动失败|派单失败|工作区创建失败|环境初始化失败|worker\s*提问|待决策|等待决策|返工已达上限|自动排障已熔断)(?:[，,、][^：:]{0,18})?\s*[：:]\s*)+/i
+
+export function cleanGoalTitle(raw: string): string {
+  const withoutTag = str(raw).replace(/^\[[^\]]{1,48}\]\s*/, '').trim()
+  const withoutPrefix = withoutTag.replace(DECISION_TITLE_PREFIX_RE, '').trim() || withoutTag
+  const cleaned = stripTechnicalArtifacts(plain(withoutPrefix)).replace(/\s+/g, ' ').trim()
+  return short(cleaned || withoutPrefix, 80)
+}
+
+function pad2(n: number): string {
+  return n < 10 ? '0' + n : String(n)
+}
+
+function formatTimelineTime(ts: number, now: number): string {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return ''
+  const d = new Date(ts)
+  const ref = new Date(now || Date.now())
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  if (d.getFullYear() === ref.getFullYear() && d.getMonth() === ref.getMonth() && d.getDate() === ref.getDate()) {
+    return hm
+  }
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`
+}
+
+function sanitizeTimelineText(raw: string): string {
+  const cleaned = stripTechnicalArtifacts(plain(raw)).replace(/\s+/g, ' ').trim()
+  if (!cleaned || !/[\u4e00-\u9fff]/.test(cleaned)) return ''
+  if (/^(?:REVIEW_DECISION|Reviewer\s*:)/i.test(raw.trim())) return ''
+  return short(cleaned, 56)
+}
+
+function compactTimeline(rawSteps: { at: number; text: string }[], now: number, maxItems = 5): QueueTimelineStep[] {
+  const cleaned: { at: number; text: string }[] = []
+  for (const step of [...rawSteps].sort((a, b) => a.at - b.at)) {
+    const text = sanitizeTimelineText(step.text)
+    if (!text) continue
+    if (cleaned.length && cleaned[cleaned.length - 1].text === text) continue
+    cleaned.push({ at: step.at, text })
+  }
+  if (!cleaned.length) return []
+  const picked = cleaned.length <= maxItems
+    ? cleaned
+    : [cleaned[0], ...cleaned.slice(-(maxItems - 1))]
+  return picked.map(step => ({
+    timeLabel: formatTimelineTime(step.at, now),
+    text: step.text
+  }))
+}
+
+function buildKernelContextSummary(
+  decision: KernelDecision,
+  task: KernelTask | undefined,
+  formattedQ: { question: string },
+  formattedCtx: { summary: string },
+  env: KernelEnvFaultClassification | undefined,
+  taskEvents: { at: number; text: string }[] | undefined,
+  now: number
+): QueueContextSummary {
+  const titleGoal = cleanGoalTitle(str(task?.title) || str(decision.title))
+  const specFirst = str(task?.spec?.goal).split(/[。！？\r\n]/)[0] || ''
+  const specGoal = specFirst ? cleanGoalTitle(specFirst) : ''
+  let goal = titleGoal || specGoal || cleanGoalTitle(decision.title)
+  if (titleGoal && specGoal && [...titleGoal].length < 14 && !titleGoal.includes(specGoal)) {
+    goal = short(`${titleGoal}：${specGoal}`, 80)
+  }
+
+  const reworkCount = env?.reworkCount ?? (typeof task?.reworkCount === 'number' ? task.reworkCount : 0)
+  let blocker = str(formattedCtx.summary)
+  if (reworkCount > 0 && blocker && !/(?:返工|轮|次)/.test(blocker)) {
+    const roundSuffix = task?.maxRework ? `（已返工 ${reworkCount}/${task.maxRework} 轮）` : `（已返工 ${reworkCount} 轮）`
+    blocker = `${blocker}${roundSuffix}`
+  }
+
+  const steps: { at: number; text: string }[] = []
+  if (taskEvents?.length) {
+    for (const ev of taskEvents) {
+      if (ev && str(ev.text)) steps.push({ at: time(ev.at), text: ev.text })
+    }
+    const lastText = steps.at(-1)?.text || ''
+    if (decision.createdAt && !/(?:等待决策|触发待处理|待处理)/.test(lastText)) {
+      steps.push({ at: decision.createdAt, text: '触发待处理：' + short(formattedQ.question, 34) })
+    }
+  } else {
+    if (task?.createdAt) steps.push({ at: task.createdAt, text: '创建任务并入队' })
+    const author = str(task?.verdictEvidence?.review?.authorProvider)
+    if (author) {
+      steps.push({ at: task?.updatedAt || task?.createdAt || 0, text: `执行端（${author}）完成本轮实现提交` })
+    } else if (reworkCount > 0) {
+      steps.push({ at: task?.updatedAt || task?.createdAt || 0, text: `已推进 ${reworkCount} 轮返工修改` })
+    }
+    const checks = task?.verdictEvidence?.checks ?? []
+    const failedChecks = checks.filter(c => c.status === 'failed')
+    const review = task?.verdictEvidence?.review
+    if (review?.status === 'rejected' || review?.status === 'failed') {
+      const reviewer = str(review.reviewerProvider)
+      steps.push({ at: task?.updatedAt || decision.createdAt, text: reviewer ? `跨模型审查（${reviewer}）未通过` : '跨模型审查未通过' })
+    } else if (failedChecks.length) {
+      steps.push({ at: task?.updatedAt || decision.createdAt, text: `离线验收未通过（${failedChecks.length} 项检查失败）` })
+    } else if (task?.verdictEvidence?.commands?.length) {
+      steps.push({ at: task?.updatedAt || decision.createdAt, text: '已执行离线构建与单测验收' })
+    }
+    if (decision.createdAt) {
+      steps.push({ at: decision.createdAt, text: '触发待处理：' + short(formattedQ.question, 34) })
+    }
+  }
+
+  return {
+    goal: goal || '完成当前内核任务',
+    blocker,
+    timeline: compactTimeline(steps, now, 5)
+  }
+}
+
+function buildBotContextSummary(
+  item: Row,
+  title: string,
+  parsed: ReturnType<typeof parseQuestion>,
+  now: number
+): QueueContextSummary {
+  const baseTitle = cleanGoalTitle(title)
+  const doneMeansRaw = stripTechnicalArtifacts(plain(str(item.doneMeans)))
+  const doneSentence = (doneMeansRaw.split(/[。！？\r\n]/)[0] || '').trim()
+  const goal = doneSentence && !baseTitle.includes(doneSentence)
+    ? short(`${baseTitle}（目标：${doneSentence}）`, 80)
+    : short(baseTitle, 80)
+
+  const rawBlocker = parsed.summary || str(item.description)
+  const cleanBlocker = stripTechnicalArtifacts(plain(rawBlocker)).replace(/\s+/g, ' ').trim()
+  const blocker = cleanBlocker ? short(cleanBlocker, 120) : ''
+
+  const steps: { at: number; text: string }[] = []
+  for (const key of ['history', 'events', 'comments', 'updates', 'notes'] as const) {
+    for (const entry of rows(item[key])) {
+      const text = str(entry.text) || str(entry.body) || str(entry.message) || str(entry.summary) || str(entry.note)
+      if (!text) continue
+      const at = time(entry.at) || time(entry.createdAt) || time(entry.ts) || time(entry.time)
+      steps.push({ at, text })
+    }
+  }
+  for (const link of rows(item.links)) {
+    if (link.kind === 'dispatch') {
+      const report = object(link.report)
+      const subject = str(report.subject)
+      const agent = str(link.agent)
+      const at = time(link.updatedAt) || time(link.at) || time(item.updatedAt)
+      if (subject) steps.push({ at, text: `执行回执：${subject}` })
+      else if (agent) steps.push({ at, text: `已派发后台执行（${agent}）` })
+    } else if (link.kind === 'pr') {
+      const pr = object(link.pr)
+      const prTitle = str(pr.title)
+      const at = time(pr.updatedAt) || time(link.at) || time(item.updatedAt)
+      if (prTitle) steps.push({ at, text: `已关联 PR：${prTitle}` })
+    }
+  }
+  const hasRealHistory = steps.some(s => Boolean(sanitizeTimelineText(s.text)))
+  if (hasRealHistory && time(item.createdAt) > 0) {
+    steps.unshift({ at: time(item.createdAt), text: '创建待办' })
+  }
+  const qAt = time(object(item.question).at)
+  if (hasRealHistory && qAt > 0) {
+    steps.push({ at: qAt, text: '等待主人确认：' + short(parsed.question, 32) })
+  }
+
+  return {
+    goal: goal || title,
+    blocker,
+    timeline: hasRealHistory ? compactTimeline(steps, now, 4) : []
+  }
+}
+
+function kernelQuestion(
+  decision: KernelDecision,
+  env?: KernelEnvFaultClassification,
+  task?: KernelTask,
+  taskEvents?: { at: number; text: string }[],
+  now = 0
+) {
   const replies = kernelReplies(decision.options, decision.recommendedOption)
   const kind = Object.hasOwn(kernelKinds, decision.kind) ? decision.kind as CardKind : 'decide'
   const formattedQ = formatKernelDecisionQuestion(decision.question)
@@ -759,17 +957,24 @@ function kernelQuestion(decision: KernelDecision, env?: KernelEnvFaultClassifica
       raw: combinedRaw
     }
   }
+  const contextSummary = buildKernelContextSummary(decision, task, formattedQ, formatted, env, taskEvents, now)
   return {
     kind, kindLabel: kernelKinds[kind], replies, question: formattedQ.question,
     summary: formatted.summary,
+    contextSummary,
     ...(techDetails ? { techDetails } : {})
   }
 }
 
-type KernelSource = { ledger: KernelLedger; numberFor: (id: string) => number; complete: boolean }
+type KernelSource = {
+  ledger: KernelLedger
+  numberFor: (id: string) => number
+  complete: boolean
+  taskEvents?: Map<string, { at: number; text: string }[]>
+}
 
 function mergeKernel(
-  snapshot: Snapshot, state: QueueLocalState, { ledger, numberFor, complete }: KernelSource, now: number,
+  snapshot: Snapshot, state: QueueLocalState, { ledger, numberFor, complete, taskEvents }: KernelSource, now: number,
   pathExists: (path: string) => boolean, botPaths: Map<string, Set<Project>>
 ) {
   const kernelProjects = new Map<string, Project>()
@@ -860,7 +1065,7 @@ function mergeKernel(
       ...(env.isEnvFault ? { envFaultKind: env.faultKind, envFaultLabel: env.faultLabel, reworkCount: env.reworkCount } : {}),
       ...(env.circuitTripped ? { backgroundRepairEscalated: true } : {}),
       ...(dispatched?.state === 'sent' ? { backgroundRepairDispatchedAt: dispatched.at } : {}),
-      ...kernelQuestion(decision, env)
+      ...kernelQuestion(decision, env, linkedTask, typeof decision.taskId === 'string' ? taskEvents?.get(decision.taskId) : undefined, now)
     }
     if (env.shouldDivert && !takenOver) {
       backgroundRepair.push(card)
@@ -1052,13 +1257,16 @@ export function aggregate(
       }
     }
     const grillState = state.grilling[key]
+    const parsed = parseQuestion(item.question, title, str(item.description))
+    const contextSummary = buildBotContextSummary(item, title, parsed, now)
     const card: QueueCard = {
       number, title, eventId, projectName: p.name, botName: owner, source: 'bot',
       chatId: chatId && (owner !== botName || knownChats.has(ownerChatKey)) ? chatId : projectChats.get(p)?.get(owner) ?? null,
       at: time(object(item.question).at) || time(item.createdAt) || info.at,
       grillWaiting: Boolean(grillState),
       grillNote: grillState?.note || '',
-      ...parseQuestion(item.question, title, str(item.description))
+      ...parsed,
+      contextSummary
     }
     activeQueue.push(card)
     p.activeNeedsYouCount++

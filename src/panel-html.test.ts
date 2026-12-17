@@ -826,3 +826,87 @@ test('v1.0.2 真实漏网样本 worker_escalation 前端渲染：粗体标题纯
   assert.match(details, /has made no progress/)
   assert.match(details, /task_64b74b0567dc/)
 })
+
+test('v1.0.2 增补：三段式前因后果卡渲染（前因+卡点+按钮后果+并排默认折叠来龙去脉与技术细节，无节点时隐藏时间线）', async () => {
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  let state: Record<string, unknown> = {
+    tab: 'queue', activeCount: 2, backgroundRepairCount: 1, page: 0, projects: [],
+    stallReport: { mode: 'active', checkedAt: 1000, runs: 1, waiting: [], stalled: [], errors: 0 },
+    activeQueue: [{
+      source: 'kernel',
+      decisionId: 'd-v102-ui',
+      taskId: 'task-v102-ui',
+      number: -1,
+      title: '[halo-sfc] 跨模型审查未通过：真机顺风车自动接单安全开关改造',
+      question: '审查指出缺少二次人工确认开关，下一步如何处理？',
+      summary: '跨模型审查未通过：命中红线，必须保留人工确认开关。\n已返工 1 轮（上限 2）。',
+      contextSummary: {
+        goal: '真机顺风车自动接单安全开关改造',
+        blocker: '跨模型审查未通过：命中红线，必须保留人工确认开关。\n已返工 1 轮（上限 2）。',
+        timeline: [
+          { timeLabel: '10:05', text: '创建任务并入队' },
+          { timeLabel: '10:12', text: '派发编码任务' },
+          { timeLabel: '10:28', text: '跨模型审查未通过' },
+          { timeLabel: '10:29', text: '触发待处理：审查指出缺少二次人工确认开关' }
+        ]
+      },
+      techDetails: {
+        branch: 'UsonTong/ak-halo-9012',
+        commit: 'a7fef90..164216b',
+        raw: 'raw context'
+      },
+      projectName: 'halo-sfc',
+      kind: 'decide',
+      at: 0,
+      grillWaiting: false,
+      replies: [
+        { label: '再派一轮返工', detail: '', recommended: true },
+        { label: '重跑审查', detail: '', recommended: false },
+        { label: '结案为失败', detail: '', recommended: false }
+      ],
+      decisionCount: 1
+    }, { source: 'bot', projectName: '下一项', question: '下一题' }],
+    backgroundRepair: [{
+      source: 'kernel', decisionId: 'd-bg-1', number: -2, projectName: 'aigc-canvas-studio',
+      title: '后台排障项', question: '后台执行超过 10 分钟暂无新输出，正在核查是否卡住',
+      summary: '后台 Worker 长时间暂无新输出，正在核查是否卡住。',
+      envFaultLabel: '后台执行停滞', reworkCount: 0, replies: [], decisionCount: 1
+    }]
+  }
+
+  const panel = runInNewContext(script + '\n({ loadView, ui });', {
+    document: { addEventListener() {}, getElementById: (id: string) => id === 'app' ? root : null },
+    window: { orca: { on() {}, plugin: { on() {}, request: () => Promise.resolve(state) } } },
+    setInterval() {}
+  })
+
+  await panel.loadView()
+  // Structured 2-row context box: 前因 + 卡点
+  assert.match(root.innerHTML, /<div class="ctx-card">[\s\S]*<span class="ctx-tag">前因<\/span><div class="ctx-goal">真机顺风车自动接单安全开关改造<\/div>[\s\S]*<span class="ctx-tag blocker">卡点<\/span><div class="q-desc kernel-context">/)
+  // Automatic option consequences rendered under each button
+  assert.match(root.innerHTML, /<span class="opt-det">保留现有代码继续改，修完自动重验，不推倒重来<\/span>/)
+  assert.match(root.innerHTML, /<span class="opt-det">不改代码，只重新跑一遍验收与审查<\/span>/)
+  assert.match(root.innerHTML, /<span class="opt-det">终止这个任务，不合并也不影响线上<\/span>/)
+  // Side-by-side collapsed secondary disclosures
+  assert.match(root.innerHTML, /<div class="q-disclosures">[\s\S]*<details class="techDetails timelineDetails"><summary>展开来龙去脉 \(4 步\)<\/summary>[\s\S]*10:05[\s\S]*创建任务并入队[\s\S]*<details class="techDetails"><summary>查看技术细节<\/summary>/)
+  assert.doesNotMatch(root.innerHTML, /<details class="techDetails timelineDetails" open/)
+  // Shortcuts and background repair status pill preserved
+  assert.match(root.innerHTML, /Alt\+Shift\+1-9/)
+  assert.match(root.innerHTML, /后台排障中 1/)
+
+  // When timeline is empty (bare Bot card), the timeline toggle is automatically hidden
+  state = {
+    ...state,
+    activeQueue: [{
+      source: 'bot', number: 52, title: '简单确认项', projectName: '示例项目',
+      question: '要直接发布吗？', summary: '测试已全绿', kind: 'decide', at: 0, grillWaiting: false,
+      contextSummary: { goal: '简单确认项', blocker: '测试已全绿', timeline: [] },
+      replies: [{ label: '批准', detail: '', recommended: true }], decisionCount: 1
+    }]
+  }
+  await panel.loadView()
+  assert.doesNotMatch(root.innerHTML, /展开来龙去脉/)
+  assert.match(root.innerHTML, /<span class="opt-det">按推荐方案继续往下执行<\/span>/)
+})

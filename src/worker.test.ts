@@ -7,7 +7,7 @@ import { join } from 'node:path'
 // @ts-ignore Node built-in
 import { randomUUID } from 'node:crypto'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { aggregate, classifyKernelEnvFault, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources, formatKernelDecisionContext, formatKernelDecisionQuestion, localState, parseProjectConfig, parseProjectGroups, parseQuestion } from './queue-core'
+import { aggregate, classifyKernelEnvFault, cleanGoalTitle, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources, formatKernelDecisionContext, formatKernelDecisionQuestion, inferOptionConsequence, localState, parseProjectConfig, parseProjectGroups, parseQuestion } from './queue-core'
 import type { Row } from './queue-core'
 import { createWorker, loadBotMeta, loadModelConfig, loadProjectConfig, loadProjectGroups, resolveOrcaCli, saveModelConfig, saveProjectArchived, saveProjectStage } from './worker'
 import { fixture, scenarios } from './test-fixture'
@@ -230,8 +230,11 @@ test('混合模式不打开面板也按时转发新卡，显式声明插件身�
     return emptySources()
   }, { kernelFetch: kernel.fetcher, botMetaLoader: dualBotMeta }), { host })
   try {
-    kernel.events.push({ seq: 674, eventId: 'new-card', ts: Date.now(), eventType: 'decision.opened',
-      entityId: '先确认/方案', taskId: '普通排队', payload: {} })
+    kernel.events.push(
+      { seq: 674, eventId: 'skip-decision', ts: Date.now(), eventType: 'decision.opened', entityId: '先确认/方案', taskId: '普通排队', payload: {} },
+      { seq: 675, eventId: 'done-card', ts: Date.now(), eventType: 'task.completed', entityId: '正在施工', taskId: '正在施工',
+        payload: { delivery: { branch: 'kernel/done', commit: 'abc1234' }, verdict: 'verified' } }
+    )
     for (let i = 0; i < 75 && !worker.logs.some(line => line.includes('1/3 sent')); i++)
       await new Promise(resolve => setTimeout(resolve, 100))
     assert.deepEqual(kernel.cursors.slice(0, 2), [673, 673])
@@ -239,8 +242,9 @@ test('混合模式不打开面板也按时转发新卡，显式声明插件身�
     assert.deepEqual(sends[0].slice(0, 8), ['orchestration', 'send', '--to', 'bot:项目',
       '--type', 'handoff', '--from', 'plugin:local.project-queue'])
     assert.ok(!sends[0].includes('--chat'))
+    assert.ok(!sends[0].join(' ').includes('[内核 待决策]'))
     assert.ok(commands.every(args => !args.includes('bot:项目经理') && (!args.includes('项目经理') || args[1] === 'item')))
-    assert.match(worker.logs.join(' '), /内核事件转发 #674 → bot:项目\/Home 1\/3 sent/)
+    assert.match(worker.logs.join(' '), /内核事件转发 #675 → bot:项目\/Home 1\/3 sent/)
   } finally { await worker.deactivate(); kernel.cleanup() }
 })
 
@@ -2616,4 +2620,117 @@ test('v1.0.2 真实漏网样本 worker_escalation 运行时告警自动分流给
     await worker.deactivate()
     kernel.cleanup()
   }
+})
+
+test('v1.0.2 增补：三段式前因后果卡（内核卡 + Bot 待办卡 goal/blocker/timeline 与高频选项后果自动补全）', () => {
+  const now = Date.UTC(2026, 11, 17, 3, 40, 0)
+  // 1. High-frequency option consequence inference (and preserving explicit/inline descriptions)
+  assert.equal(inferOptionConsequence('重跑审查'), '不改代码，只重新跑一遍验收与审查')
+  assert.equal(inferOptionConsequence('再派一轮返工'), '保留现有代码继续改，修完自动重验，不推倒重来')
+  assert.equal(inferOptionConsequence('退回返工'), '保留现有代码继续改，修完自动重验，不推倒重来')
+  assert.equal(inferOptionConsequence('结案为失败'), '终止这个任务，不合并也不影响线上')
+  assert.equal(inferOptionConsequence('放行'), '按推荐方案继续往下执行')
+  assert.equal(inferOptionConsequence('批准'), '按推荐方案继续往下执行')
+  assert.equal(inferOptionConsequence('暂停'), '先停在当前节点，后续随时可恢复')
+  assert.equal(inferOptionConsequence('重跑审查', '已有自定义后果说明'), '已有自定义后果说明')
+  assert.equal(inferOptionConsequence('退回返工（只补单测不改接口）'), '')
+  assert.equal(inferOptionConsequence('重跑审查：仅验证新环境'), '')
+
+  // 2. Goal title prefix stripping
+  assert.equal(cleanGoalTitle('[aigc-canvas-studio] worker 提问：T1: AI 对话秒回快路径'), 'T1: AI 对话秒回快路径')
+  assert.equal(cleanGoalTitle('[aidou-ev-platform] 验收被推翻，返工已达上限：Role A 买家端改造'), 'Role A 买家端改造')
+
+  // 3. Kernel card + Bot card (with history) + bare Bot card (no history -> empty timeline)
+  const taskEvents = new Map<string, { at: number; text: string }[]>([
+    ['t-halo-1', [
+      { at: now - 3600_000, text: '加入任务队列' },
+      { at: now - 2400_000, text: '派发编码任务 codex' },
+      { at: now - 1200_000, text: '开始离线验收' },
+      { at: now - 600_000, text: '发起跨模型审查 claude' }
+    ]]
+  ])
+  const { snapshot } = aggregate(
+    {
+      repos: [{ id: 'r1', kind: 'git', path: '/repos/halo-sfc', displayName: 'halo-sfc' }],
+      worktrees: [],
+      chats: [{ id: 'home', home: true }],
+      items: [
+        {
+          number: 51, status: 'needs_you', title: '慧印万佳订单导出性能优化',
+          doneMeans: '十万级导出响应控制在 3 秒内。补充压测报告。',
+          createdAt: now - 7200_000, updatedAt: now - 600_000, lastEventId: 'ev-51',
+          question: { at: now - 300_000, text: '分页流式导出内存占用已压到 40MB，是否按推荐方案上线？\n- 批准\n- 暂停' },
+          history: [
+            { at: now - 5400_000, text: '完成慢 SQL 定位并补齐联合索引' },
+            { at: now - 1800_000, text: 'REVIEW_DECISION=APPROVE' },
+            { at: now - 1200_000, text: '流式分批导出压测通过，峰值内存 40MB' }
+          ]
+        },
+        {
+          number: 52, status: 'needs_you', title: '裸 Bot 待办无历史节点',
+          createdAt: now - 1000_000, lastEventId: 'ev-52',
+          question: '要继续吗？\n- 放行'
+        }
+      ]
+    },
+    localState(),
+    now,
+    () => true,
+    '项目',
+    true,
+    DEFAULT_GROUPS,
+    {},
+    2,
+    [],
+    {
+      kernel: {
+        complete: true,
+        numberFor: () => -1,
+        taskEvents,
+        ledger: {
+          projects: [{ id: 'halo-sfc', name: 'halo-sfc', repoPath: '/repos/halo-sfc', status: 'active', createdAt: 1, updatedAt: 1 }],
+          tasks: [{
+            id: 't-halo-1', projectId: 'halo-sfc', title: '真机顺风车自动接单安全开关改造',
+            status: 'needs_decision', priority: 1, queueOrder: 1, createdAt: now - 3600_000, updatedAt: now - 600_000,
+            reworkCount: 1, maxRework: 2
+          }],
+          decisions: [{
+            id: 'd-halo-v102', projectId: 'halo-sfc', taskId: 't-halo-1', kind: 'decide',
+            title: '[halo-sfc] 跨模型审查未通过：真机顺风车自动接单安全开关改造',
+            question: '审查指出缺少二次人工确认开关，下一步如何处理？',
+            contextMd: '分支 `UsonTong/ak-halo-9012`，提交 `a7fef90..164216b`，已返工 1 轮（上限 2）。\n- cross_model_review: Cross-model reviewer rejected the candidate.\n命中 AGENTS.md 红线：必须保留人工确认开关。',
+            options: ['再派一轮返工', '重跑审查', '结案为失败'],
+            recommendedOption: '再派一轮返工',
+            status: 'open', answerText: null, answeredAt: null, createdAt: now - 120_000
+          }]
+        }
+      }
+    }
+  )
+
+  const kCard = snapshot.activeQueue.find(c => c.decisionId === 'd-halo-v102')!
+  assert.ok(kCard.contextSummary)
+  assert.equal(kCard.contextSummary.goal, '真机顺风车自动接单安全开关改造')
+  assert.match(kCard.contextSummary.blocker, /跨模型审查未通过/)
+  assert.match(kCard.contextSummary.blocker, /已返工 1 轮（上限 2）/)
+  assert.ok(!/UsonTong\/|a7fef90|cross_model_review|`/.test(kCard.contextSummary.blocker))
+  assert.equal(kCard.contextSummary.timeline.length, 5)
+  assert.equal(kCard.contextSummary.timeline[0].text, '加入任务队列')
+  assert.match(kCard.contextSummary.timeline[4].text, /触发待处理/)
+  assert.equal(kCard.replies[0].detail, '保留现有代码继续改，修完自动重验，不推倒重来')
+  assert.equal(kCard.replies[1].detail, '不改代码，只重新跑一遍验收与审查')
+  assert.equal(kCard.replies[2].detail, '终止这个任务，不合并也不影响线上')
+
+  const botWithHistory = snapshot.activeQueue.find(c => c.number === 51)!
+  assert.ok(botWithHistory.contextSummary)
+  assert.equal(botWithHistory.contextSummary.goal, '慧印万佳订单导出性能优化（目标：十万级导出响应控制在 3 秒内）')
+  assert.equal(botWithHistory.contextSummary.timeline.length, 4)
+  assert.ok(botWithHistory.contextSummary.timeline.every(s => !s.text.includes('REVIEW_DECISION')))
+  assert.equal(botWithHistory.replies[0].detail, '按推荐方案继续往下执行')
+  assert.equal(botWithHistory.replies[1].detail, '先停在当前节点，后续随时可恢复')
+
+  const bareBot = snapshot.activeQueue.find(c => c.number === 52)!
+  assert.ok(bareBot.contextSummary)
+  assert.equal(bareBot.contextSummary.goal, '裸 Bot 待办无历史节点')
+  assert.deepEqual(bareBot.contextSummary.timeline, [])
 })

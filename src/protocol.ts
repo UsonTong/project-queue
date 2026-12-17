@@ -35,6 +35,17 @@ export type QueueLocalState = {
 export type Reply = { label: string; detail: string; recommended: boolean }
 export type ItemSummary = { number: number; title: string; at: number; source?: DataSource; status?: string; dispatchIds?: string[] }
 
+export type QueueTimelineStep = {
+  timeLabel: string
+  text: string
+}
+
+export type QueueContextSummary = {
+  goal: string
+  blocker: string
+  timeline: QueueTimelineStep[]
+}
+
 export type QueueTechDetails = {
   branch?: string
   commit?: string
@@ -52,6 +63,7 @@ export type QueueCard = ItemSummary & {
   chatId: string | null
   question: string
   summary: string
+  contextSummary?: QueueContextSummary
   techDetails?: QueueTechDetails
   replies: Reply[]
   decisionCount: number

@@ -395,6 +395,7 @@ export function createWorker(
     }
     let kernelConfigPath = str(prefs.kernelConfigPath) || DEFAULT_KERNEL_CONFIG
     let kernelStatus: KernelStatus | undefined, kernelClient: KernelClient | undefined, ledger: KernelLedger | undefined
+    const queueHistory = new CanvasHistory()
     let kernelWrites = 0
     let forwardStats: ForwardStats | undefined, forwarding: Promise<void> | undefined
     let forwardCheck: string | undefined
@@ -463,6 +464,17 @@ export function createWorker(
       return rules.get(path)!
     }
 
+    function kernelTaskEvents(): Map<string, { at: number; text: string }[]> | undefined {
+      if (!ledger) return undefined
+      const map = new Map<string, { at: number; text: string }[]>()
+      for (const d of ledger.decisions) {
+        if (d.status !== 'open' || typeof d.taskId !== 'string') continue
+        const trace = queueHistory.traces.get(d.taskId)
+        if (trace?.events.length) map.set(d.taskId, trace.events)
+      }
+      return map.size ? map : undefined
+    }
+
     function publish(force = false) {
       const { snapshot: next, state: cleaned } = aggregate(
         source, state, clock(),
@@ -470,7 +482,7 @@ export function createWorker(
         bot, itemsComplete, projectGroups, projectStages, staleDays, projectArchived,
         { botLayers, modelConfig, useBots: mode !== 'kernel',
           watchdogRunning: !simulated && mode !== 'kernel' && itemsComplete && state.doneSeeded === true,
-          kernel: ledger && { ledger, numberFor: kernelNumber, complete: kernelStatus?.connected === true && !truncated } }
+          kernel: ledger && { ledger, numberFor: kernelNumber, complete: kernelStatus?.connected === true && !truncated, taskEvents: kernelTaskEvents() } }
       )
       state = cleaned
       next.initialTab = initialTab
@@ -695,7 +707,18 @@ export function createWorker(
       forwardKey = key
       forwarding = forwardKernelEvents({
         client, active, clock, now: data.health.now, snapshot: data,
-        run: args => run(args, true), log: message => orca.log(message), storage: journalStorage(key)
+        run: args => run(args, true), log: message => orca.log(message),
+        onEvents: events => {
+          const prevSize = queueHistory.traces.size
+          const prevCursor = queueHistory.cursor
+          queueHistory.append(events)
+          if (queueHistory.cursor !== prevCursor || queueHistory.traces.size !== prevSize) {
+            if (active() && ledger?.decisions.some(d => d.status === 'open')) {
+              void serialize(() => publish()).catch(error => { if (!stopped) orca.log(errorText(error)) })
+            }
+          }
+        },
+        storage: journalStorage(key)
       }).catch(error => ({
         running: false, sent: forwardStats?.sent ?? 0, alerts: forwardStats?.alerts ?? [],
         error: '内核事件转发暂时中断（' + forwardErrorCode(error) + '），请检查内核连接、' + KERNEL_TARGET + ' 主聊天与本地回执。下次同步会重试。'

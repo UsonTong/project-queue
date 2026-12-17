@@ -577,11 +577,110 @@ html.light {
 .q-kind.green { color: var(--green-fg) }
 .q-meta-r { display: flex; align-items: center; gap: 4px; flex-shrink: 0 }
 
-.q-titles { display: grid; gap: 6px }
+.q-titles { display: grid; gap: 8px }
 .q-ctx { font-size: 12px; color: var(--faint) }
 .q-headline { font-size: 17px; font-weight: 600; line-height: 1.42; letter-spacing: -.015em; color: var(--fg) }
-.q-desc { font-size: 13px; color: var(--muted); line-height: 1.6 }
+.q-desc { font-size: 12.5px; color: var(--muted); line-height: 1.55; min-width: 0; overflow-wrap: anywhere }
 .q-desc.kernel-context { white-space: pre-wrap; overflow-wrap: anywhere }
+.ctx-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--line-soft);
+  background: var(--surface);
+}
+.ctx-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.ctx-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.55;
+  white-space: nowrap;
+}
+.ctx-tag.blocker {
+  color: var(--amber-fg);
+  border-color: color-mix(in srgb, var(--amber) 32%, var(--line));
+  background: color-mix(in srgb, var(--amber) 9%, transparent);
+}
+.ctx-goal {
+  font-size: 12.5px;
+  color: var(--fg-soft);
+  line-height: 1.52;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.q-disclosures {
+  border-top: 1px solid var(--line-soft);
+  padding-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 16px;
+}
+.q-disclosures .techDetails {
+  border-top: 0;
+  padding-top: 0;
+}
+.q-disclosures .techDetails[open] {
+  flex: 1 0 100%;
+  width: 100%;
+}
+.timeline-body {
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--line-soft);
+  background: var(--surface);
+  display: grid;
+  gap: 7px;
+  font-size: 12px;
+}
+.timeline-step {
+  display: grid;
+  grid-template-columns: 8px auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  line-height: 1.48;
+}
+.timeline-step.no-time {
+  grid-template-columns: 8px minmax(0, 1fr);
+}
+.timeline-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  transform: translateY(-1px);
+}
+.timeline-step:last-child .timeline-dot {
+  background: var(--amber);
+}
+.timeline-time {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--faint);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.timeline-txt {
+  color: var(--fg-soft);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .rework-guide-box {
   padding: 9px 11px;
   border-radius: 7px;
@@ -1584,6 +1683,41 @@ function formatKernelContext(cur, qInfo) {
   };
 }
 
+const DECISION_TITLE_PREFIX_RE = /^(?:(?:验收环境失败|验收失败|验收被推翻|验收未通过|复验未通过|跨模型审查未通过|跨模型审查拒绝|审查未通过|审查拒绝|派单启动失败|派单失败|工作区创建失败|环境初始化失败|worker\s*提问|待决策|等待决策|返工已达上限|自动排障已熔断)(?:[，,、][^：:]{0,18})?\s*[：:]\s*)+/i;
+
+function cleanGoalTitle(raw) {
+  const withoutTag = cleanTitle(raw);
+  const withoutPrefix = withoutTag.replace(DECISION_TITLE_PREFIX_RE, '').trim() || withoutTag;
+  const cleaned = stripTechnicalArtifacts(withoutPrefix).replace(/\s+/g, ' ').trim();
+  return shortText(cleaned || withoutPrefix, 80);
+}
+
+function inferOptionConsequence(label, existingDetail) {
+  const cleanExisting = String(existingDetail || '').trim();
+  if (cleanExisting) return cleanExisting;
+  const trimmed = String(label || '').trim();
+  if (!trimmed || /[：:]\s*\S{3,}|[（(][^）)]{4,}[)）]/.test(trimmed)) return '';
+  if (/重跑审查|重新验收|重跑验收|复验/.test(trimmed)) return '不改代码，只重新跑一遍验收与审查';
+  if (/再派一轮返工|退回返工|派.*返工|返工重做|继续返工/.test(trimmed)) return '保留现有代码继续改，修完自动重验，不推倒重来';
+  if (/结案为失败|标记失败|终止任务|取消任务|放弃此任务/.test(trimmed)) return '终止这个任务，不合并也不影响线上';
+  if (/放行|批准|同意并继续|允许继续|按推荐方案继续|确认，立刻开始执行/.test(trimmed)) return '按推荐方案继续往下执行';
+  if (/暂停|先搁置|暂缓/.test(trimmed)) return '先停在当前节点，后续随时可恢复';
+  if (/重试拉起|重新派单|重新启动/.test(trimmed)) return '保持原任务要求，重新拉起后台执行端继续推进';
+  if (/满意，标为完成|确认完成|验收通过/.test(trimmed)) return '确认结果达标，关闭该待办并归档完成';
+  return '';
+}
+
+function renderTimelineDetails(timeline) {
+  if (!Array.isArray(timeline) || !timeline.length) return '';
+  return `<details class="techDetails timelineDetails"><summary>展开来龙去脉 (${timeline.length} 步)</summary><div class="timeline-body">
+      ${timeline.map(step => `<div class="timeline-step${step.timeLabel ? '' : ' no-time'}">
+        <span class="timeline-dot" aria-hidden="true"></span>
+        ${step.timeLabel ? `<span class="timeline-time">${esc(step.timeLabel)}</span>` : ''}
+        <span class="timeline-txt">${esc(step.text)}</span>
+      </div>`).join('')}
+    </div></details>`;
+}
+
 function renderTechDetails(tech) {
   if (!tech) return '';
   const showRawQ = tech.rawQuestion && (!tech.raw || !tech.raw.includes(tech.rawQuestion));
@@ -1992,6 +2126,7 @@ function renderQueueView(s) {
   } else {
     const optsHtml = cur.replies.map((r, i) => {
       const recCls = r.recommended ? (isConfirm || isReview ? 'rec-green' : 'rec') : '';
+      const optDetail = inferOptionConsequence(r.label, r.detail || r.description || '');
       return `<button class="opt-row ${recCls}" data-act="choose" data-num="${cur.number}" data-opt="${i}" ${ui.busy ? 'disabled' : ''}>
         <span class="kbd">${i + 1}</span>
         <span class="opt-body">
@@ -1999,7 +2134,7 @@ function renderQueueView(s) {
             <span class="opt-lbl">${esc(r.label)}</span>
             ${r.recommended ? `<span class="opt-hint">${isConfirm ? '确认执行' : '推荐'}</span>` : ''}
           </span>
-          ${r.detail ? `<span class="opt-det">${esc(r.detail)}</span>` : ''}
+          ${optDetail ? `<span class="opt-det">${esc(optDetail)}</span>` : ''}
         </span>
       </button>`;
     }).join('');
@@ -2020,7 +2155,21 @@ function renderQueueView(s) {
       : '或者直接说你的想法（Enter 发送，Shift+Enter 换行）…';
 
     const ctx = formatKernelContext(cur, qInfo);
+    const goalText = (cur.contextSummary && cur.contextSummary.goal) || (cur.title ? cleanGoalTitle(cur.title) : '');
+    const blockerText = (cur.contextSummary && cur.contextSummary.blocker) || ctx.summary;
+    const timeline = (cur.contextSummary && Array.isArray(cur.contextSummary.timeline)) ? cur.contextSummary.timeline : [];
+    const showGoal = Boolean(goalText && goalText !== qInfo.question);
+    const ctxCardHtml = (showGoal || blockerText)
+      ? `<div class="ctx-card">
+          ${showGoal ? `<div class="ctx-row"><span class="ctx-tag">前因</span><div class="ctx-goal">${esc(goalText)}</div></div>` : ''}
+          ${blockerText ? `<div class="ctx-row"><span class="ctx-tag blocker">卡点</span><div class="q-desc${cur.source === 'kernel' ? ' kernel-context' : ''}">${esc(blockerText)}</div></div>` : ''}
+        </div>`
+      : '';
+    const timelineHtml = renderTimelineDetails(timeline);
     const techHtml = renderTechDetails(ctx.tech);
+    const disclosuresHtml = (timelineHtml || techHtml)
+      ? `<div class="q-disclosures">${timelineHtml}${techHtml}</div>`
+      : '';
 
     const reworkGuideHtml = cur.reworkGuide && cur.reworkGuide.text
       ? `<div class="rework-guide-box">
@@ -2036,9 +2185,9 @@ function renderQueueView(s) {
 
     mainBody = `
       <div class="q-titles">
-        ${cur.title !== qInfo.question ? `<div class="q-ctx">${cur.source === 'kernel' ? '' : '#' + cur.number + ' · '}${esc(cleanTitle(cur.title))}</div>` : ''}
+        ${cur.source !== 'kernel' && cur.number > 0 ? `<div class="q-ctx">#${cur.number}</div>` : ''}
         <div class="q-headline">${esc(qInfo.question)}</div>
-        ${ctx.summary ? `<div class="q-desc${cur.source === 'kernel' ? ' kernel-context' : ''}">${esc(ctx.summary)}</div>` : ''}
+        ${ctxCardHtml}
         ${cur.decisionCount > 1 ? `<div class="q-ctx">共 ${cur.decisionCount} 问，先答第 1 问</div>` : ''}
       </div>
       ${reworkGuideHtml}
@@ -2052,7 +2201,7 @@ function renderQueueView(s) {
           <button class="btn solid xs" id="queue-send-btn" data-act="send-draft" data-num="${cur.number}" data-key="${esc(key)}" ${ui.busy || !draft.trim() ? 'disabled' : ''}>发送 ↵</button>
         </div>
       </div>
-      ${techHtml}`;
+      ${disclosuresHtml}`;
   }
 
   return `<div class="q-wrap">

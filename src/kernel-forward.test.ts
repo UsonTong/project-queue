@@ -18,13 +18,11 @@ function event(seq: number, eventType = 'task.completed', payload: Row = {}): Ke
   return { seq, eventType, ts: 1000, eventId: 'ev-' + seq, entityId: eventType === 'decision.opened' ? 'd1' : 't1', taskId: 't1', payload }
 }
 
-test('开卡补全选项与推荐项，交付优先用目标分支和提交，失败包含原因', () => {
+test('停发待决策聊天刷屏，交付优先用目标分支和提交，失败包含原因', () => {
   const data = ledger()
   const body = (type: string, payload: Row = {}) => kernelHandoff(event(1, type, payload), data)?.body || ''
-  assert.match(body('decision.opened'), /卡片：d1\n问题：怎么改？\n选项：甲 \/ 乙（先试点）\n推荐项：乙\n.*list_decisions.*answer_decision/)
-  data.decisions = []
-  assert.match(body('decision.opened', { question: '继续吗？', options: ['继续'], recommendedOption: '继续' }),
-    /继续吗？\n选项：继续\n推荐项：继续/)
+  assert.equal(body('decision.opened'), '')
+  assert.equal(body('decision.opened', { question: '继续吗？', options: ['继续'], recommendedOption: '继续' }), '')
   assert.match(body('task.completed', { branch: 'ak-worker', commit: 'wrong', delivery: { branch: 'kernel/t1', commit: 'abc' },
     verdict: 'verified', reviewer: 'claude', review: 'review\nREVIEW_DECISION=APPROVE' }),
     /t1 · 修复试用开关\n交付分支：kernel\/t1\n提交号：abc\n审查结论：verified · claude · APPROVE\n.*真机.*\n.*当前主聊天.*3~5 行/)
@@ -57,8 +55,8 @@ test('负责人对话缺少、唯一或重名时都不查询，所有内核通�
       .map((type, i) => event(i + 1, type)))
     const commands: string[][] = []
     h.options.run = async args => { commands.push(args); return { chats } }
-    assert.equal((await h.poll()).sent, 5)
-    assert.equal(commands.length, 5)
+    assert.equal((await h.poll()).sent, 4)
+    assert.equal(commands.length, 4)
     for (const args of commands) {
       assert.deepEqual(args.slice(0, 8), ['orchestration', 'send', '--to', 'bot:项目', '--type', 'handoff',
         '--from', 'plugin:local.project-queue'])
@@ -131,7 +129,9 @@ test('旧版回执按序号和事件 ID 回查卡片，已答自动解决，人�
   const h = harness(events)
   await h.options.storage.write({ cursor: 717, sent: 2, seedBefore: 0, lastFailure: '', receipts: events.map(e => ({
     seq: e.seq, eventId: e.eventId, projectId: 'halo-sfc', target: 'bot:项目经理/owner', attempts: 3, state: 'failed',
-    at: 500, subject: kernelHandoff(e, h.data)!.subject
+    at: 500, subject: e.eventType === 'decision.opened'
+      ? `[内核 待决策] halo-sfc #${e.seq} · ${e.eventId}`
+      : kernelHandoff(e, h.data)!.subject
   })) })
   const alerts = async () => (await h.poll()).alerts.map(a => a.eventId)
   assert.deepEqual(await alerts(), ['ev-674', 'ev-676', 'ev-713'])
@@ -170,22 +170,17 @@ test('决策列表不完整或旧事件 ID 不匹配时保留告警', async () =
   assert.deepEqual((await h.poll()).alerts.map(a => a.eventId), ['ev-other'])
 })
 
-test('卡片已答时停止重试，后续同步也不再投递或告警', async () => {
+test('旧版未决待决策回执在卡片已答后自动结案，不再重复投递或告警', async () => {
   const h = harness([event(1, 'decision.opened')])
-  const run = h.options.run
-  h.options.run = async args => {
-    const result = await run(args)
-    if (args[1] === 'send') throw new Error('失败')
-    return result
-  }
-  await h.poll()
-  assert.equal(h.journal()?.receipts[0].decisionId, 'd1')
-  await assert.rejects(confirmForward(h.options.storage, 'ev-1', 50), /已更新/)
+  await h.options.storage.write({ cursor: 1, sent: 0, seedBefore: 0, lastFailure: '', receipts: [
+    { seq: 1, eventId: 'ev-1', projectId: 'halo-sfc', target: 'bot:项目/Home', attempts: 1, state: 'failed',
+      at: 50, subject: '[内核 待决策] halo-sfc #1 · ev-1', decisionId: 'd1' }
+  ] })
   h.data.decisions[0].status = 'answered'
   await h.poll()
   assert.equal(h.journal()?.receipts[0].resolution, 'closed')
   assert.deepEqual((await h.poll()).alerts, [])
-  assert.equal(h.sends.length, 1)
+  assert.equal(h.sends.length, 0)
 })
 
 test('先登记再发，失败下次单独补发，后续已成功事件和同一次失败的两种记录都不重发', async () => {
@@ -235,7 +230,7 @@ test('三次发送失败后停止重试并持续显示面板告警', async () =>
 })
 
 test('CLI 超时返回结构化错误码，先核对已送达回执再决定是否重试', async () => {
-  const h = harness([event(674, 'decision.opened')])
+  const h = harness([event(674, 'task.completed')])
   const run = h.options.run
   h.options.run = async args => {
     const result = await run(args)
@@ -267,15 +262,15 @@ test('投递后记账中断，重启核对收件箱，有回执不重发，无�
   }
 })
 
-test('首次忽略已结案历史，补发仍开放的卡片，满页后继续读取', async () => {
+test('首次忽略已结案历史与待决策刷屏，满页后继续读取并正常转发新完工事件', async () => {
   const events = Array.from({ length: 1000 }, (_, i) => event(i + 1, 'task.claimed'))
   events[0] = { ...event(1), ts: 1 }
   events[1] = { ...event(2, 'decision.opened'), ts: 1 }
-  events.push(event(1001))
+  events.push(event(1001, 'task.completed'))
   const h = harness(events)
+  assert.equal((await h.poll()).sent, 0)
   assert.equal((await h.poll()).sent, 1)
-  assert.match(h.sends[0].join(' '), /卡片：d1/)
-  assert.equal((await h.poll()).sent, 2)
+  assert.match(h.sends[0].join(' '), /状态：任务完成/)
   assert.deepEqual(h.cursors, [0, 1000])
 })
 
@@ -322,45 +317,44 @@ test('无法保存登记时禁止投递，重试前重新检查自动派活开�
   assert.equal(h.journal()?.cursor, 1)
 })
 
-test('纯环境故障决策在 <=2 轮时不转发打扰 bot:项目，>=3 轮熔断后正常转发', () => {
+test('v1.0.2 增补：普通业务与系统故障 decision.opened 均不转发给 bot:项目 刷屏，完工/失败终态正常播报', async () => {
   const data = ledger()
-  data.tasks[0].reworkCount = 1
-  data.decisions[0] = {
-    ...data.decisions[0],
-    kind: 'verification_environment_failed',
-    title: '验收环境失败：离线目录缺失',
-    question: '修复验收环境后重跑？'
-  }
+  data.decisions.push(
+    {
+      ...data.decisions[0],
+      id: 'ask-msg_stop_6f631759f81ae6d8e845b79e',
+      kind: 'worker_escalation',
+      title: '[aigc-canvas-studio] worker 提问：T1: AI 对话快路径',
+      contextMd: '任务 59413254-6c29-4e96-a2d9-ced97a401e79 的 worker（antigravity，dispatch ctx_74d9e791365a）请求处理。\n\nWorker has made no progress',
+      question: 'Worker structworker_700e61c6-eaff-4884-995f-fb80af0bad9e has made no progress on task "T1" (task_64b74b0567dc) for 10 min. It is still running; nothing was stopped.',
+      options: []
+    },
+    {
+      ...data.decisions[0],
+      id: 'ask-msg_biz_zh',
+      kind: 'worker_escalation',
+      contextMd: '任务 59413254-6c29-4e96-a2d9-ced97a401e79 的 worker（antigravity，dispatch ctx_74d9e791365a）请求处理。\n\n需要拍板缓存策略。',
+      question: '是否开启秒回快路径的本地缓存？',
+      options: ['开启', '关闭']
+    }
+  )
+
+  // All decision.opened events (ordinary business + runtime alert + escalated env fault) never spam bot:项目
   assert.equal(kernelHandoff(event(1, 'decision.opened'), data), undefined)
+  assert.equal(kernelHandoff({ ...event(2, 'decision.opened'), entityId: 'ask-msg_stop_6f631759f81ae6d8e845b79e' }, data), undefined)
+  assert.equal(kernelHandoff({ ...event(3, 'decision.opened'), entityId: 'ask-msg_biz_zh' }, data), undefined)
 
-  data.tasks[0].reworkCount = 3
-  const escalated = kernelHandoff(event(2, 'decision.opened'), data)
-  assert.ok(escalated)
-  assert.match(escalated.body, /卡片：d1/)
-})
-
-test('v1.0.2 worker_escalation 运行时系统告警自动分流不打扰 bot:项目，真正中文业务提问正常转发', () => {
-  const data = ledger()
-  data.decisions[0] = {
-    ...data.decisions[0],
-    id: 'ask-msg_stop_6f631759f81ae6d8e845b79e',
-    kind: 'worker_escalation',
-    title: '[aigc-canvas-studio] worker 提问：T1: AI 对话快路径',
-    contextMd: '任务 59413254-6c29-4e96-a2d9-ced97a401e79 的 worker（antigravity，dispatch ctx_74d9e791365a）请求处理。\n\nWorker has made no progress',
-    question: 'Worker structworker_700e61c6-eaff-4884-995f-fb80af0bad9e has made no progress on task "T1" (task_64b74b0567dc) for 10 min. It is still running; nothing was stopped.',
-    options: []
-  }
-  assert.equal(kernelHandoff({ ...event(1, 'decision.opened'), entityId: 'ask-msg_stop_6f631759f81ae6d8e845b79e' }, data), undefined)
-
-  data.decisions[0] = {
-    ...data.decisions[0],
-    id: 'ask-msg_biz_zh',
-    kind: 'worker_escalation',
-    contextMd: '任务 59413254-6c29-4e96-a2d9-ced97a401e79 的 worker（antigravity，dispatch ctx_74d9e791365a）请求处理。\n\n需要拍板缓存策略。',
-    question: '是否开启秒回快路径的本地缓存？',
-    options: ['开启', '关闭']
-  }
-  const forwarded = kernelHandoff({ ...event(2, 'decision.opened'), entityId: 'ask-msg_biz_zh' }, data)
-  assert.ok(forwarded)
-  assert.match(forwarded.body, /是否开启秒回快路径的本地缓存？/)
+  // Terminal broadcasts (task.completed / task.failed) still forward to bot:项目 normally
+  const h = harness([
+    event(1, 'decision.opened'),
+    { ...event(2, 'decision.opened'), entityId: 'ask-msg_biz_zh' },
+    event(3, 'task.completed', { delivery: { branch: 'kernel/t1', commit: 'abc1234' }, verdict: 'verified' }),
+    event(4, 'task.failed', { reason: '构建失败' })
+  ])
+  const stats = await h.poll()
+  assert.equal(stats.sent, 2)
+  assert.equal(h.sends.length, 2)
+  assert.match(h.sends[0].join(' '), /\[内核 任务完成\]/)
+  assert.match(h.sends[1].join(' '), /\[内核 任务失败\]/)
+  assert.ok(h.sends.every(args => !args.join(' ').includes('[内核 待决策]')))
 })
