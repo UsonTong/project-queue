@@ -12,6 +12,15 @@ export type KernelStatus = {
   error?: string
 }
 
+export type BackgroundRepairReceipt = {
+  decisionId: string
+  taskId?: string
+  at: number
+  state: 'reserved' | 'sent' | 'failed'
+  attempts: number
+  errorCode?: string
+}
+
 export type QueueLocalState = {
   tailOrder: Record<string, number>
   pendingHandled: Record<string, { eventId: string; at: number; summary: string }>
@@ -19,6 +28,8 @@ export type QueueLocalState = {
   doneSeeded?: boolean
   reportedDone?: Record<string, number>
   watchdogTriggeredCount?: number
+  takenOverDecisions?: Record<string, number>
+  bgRepairDispatched?: Record<string, BackgroundRepairReceipt>
 }
 
 export type Reply = { label: string; detail: string; recommended: boolean }
@@ -48,6 +59,11 @@ export type QueueCard = ItemSummary & {
   projectId?: string
   taskId?: string
   reworkGuide?: CanvasReworkGuide
+  envFaultKind?: string
+  envFaultLabel?: string
+  reworkCount?: number
+  backgroundRepairEscalated?: boolean
+  backgroundRepairDispatchedAt?: number
 }
 
 export type Project = {
@@ -149,6 +165,7 @@ export type Snapshot = {
   forwardCheck?: string
   stallReport?: StallReport
   activeQueue: QueueCard[]
+  backgroundRepair?: QueueCard[]
   projects: Project[]
   warnings: string[]
   homeChatId: string | null
@@ -204,6 +221,8 @@ export type QueueView = Snapshot & QueueUpdate & {
   projectCount: number
   projectCounts: ProjectCounts
   archivedProjects: Project[]
+  backgroundRepair: QueueCard[]
+  backgroundRepairCount: number
 }
 
 type Change<T> = { input: T; output: QueueUpdate }
@@ -589,6 +608,7 @@ declare module 'orca' {
     'canvas.openQueue': { input: CanvasOpenQueueRequest; output: { message: string; opened?: boolean; focused?: boolean } }
     'canvas.focusProject': { input: { projectId: string | null }; output: { projectId: string | null } }
     'queue.clearReworkGuide': { input: { taskId: string }; output: QueueUpdate }
+    'queue.takeoverRepair': Change<{ decisionId: string }>
     'queue.getState': { input: ViewRequest | undefined; output: QueueView }
     'queue.refresh': { output: QueueUpdate }
     'queue.confirmForward': Change<{ eventId: string }>

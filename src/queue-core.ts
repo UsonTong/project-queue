@@ -1,5 +1,5 @@
-import type { BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueLocalState, QueueTechDetails, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
-import type { KernelDecision, KernelLedger } from './kernel-client'
+import type { BackgroundRepairReceipt, BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueLocalState, QueueTechDetails, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
+import type { KernelDecision, KernelLedger, KernelTask } from './kernel-client'
 
 export type Row = Record<string, unknown>
 export type Sources = { repos: Row[]; items: Row[]; chats: Row[]; worktrees: Row[] }
@@ -77,10 +77,30 @@ export function localState(value?: unknown): QueueLocalState {
   const reportedDone = Object.fromEntries(Object.entries(object(data.reportedDone)).filter(
     ([id, at]) => /^.+:\d+$/.test(id) && typeof at === 'number' && Number.isFinite(at) && at >= 0
   )) as Record<string, number>
+  const takenOverDecisions = Object.fromEntries(Object.entries(object(data.takenOverDecisions)).filter(
+    ([id, at]) => Boolean(str(id)) && time(at) > 0
+  )) as Record<string, number>
+  const bgRepairDispatched: Record<string, BackgroundRepairReceipt> = {}
+  for (const [id, v] of Object.entries(object(data.bgRepairDispatched))) {
+    const r = object(v)
+    const stateVal = r.state === 'reserved' || r.state === 'sent' || r.state === 'failed' ? r.state : null
+    if (str(id) && stateVal && time(r.at) > 0) {
+      bgRepairDispatched[id] = {
+        decisionId: str(r.decisionId) || id,
+        ...(str(r.taskId) ? { taskId: str(r.taskId) } : {}),
+        at: time(r.at),
+        state: stateVal,
+        attempts: Math.max(1, Math.floor(time(r.attempts) || 1)),
+        ...(str(r.errorCode) ? { errorCode: str(r.errorCode) } : {})
+      }
+    }
+  }
   return {
     tailOrder: numbers(data.tailOrder), pendingHandled, grilling,
     doneSeeded: data.doneSeeded === true, reportedDone,
-    watchdogTriggeredCount: Math.max(0, Math.floor(time(data.watchdogTriggeredCount)))
+    watchdogTriggeredCount: Math.max(0, Math.floor(time(data.watchdogTriggeredCount))),
+    takenOverDecisions,
+    bgRepairDispatched
   }
 }
 
@@ -219,61 +239,339 @@ export function kernelReplies(options: unknown, recommendedOption: string | null
   })
 }
 
-export function formatKernelDecisionContext(raw: string): { summary: string; techDetails?: QueueTechDetails } {
-  const trimmed = str(raw)
-  if (!trimmed) return { summary: '' }
+export type KernelEnvFaultClassification = {
+  isEnvFault: boolean
+  faultKind: string
+  faultLabel: string
+  reworkCount: number
+  shouldDivert: boolean
+  circuitTripped: boolean
+}
 
-  const branchMatch = trimmed.match(/(?:分支\s*)?`?((?:ak|kernel)[/-][0-9a-z._/-]{4,})`?/i)
-  const commitMatch = trimmed.match(/(?:提交|commit)\s*`?([0-9a-f]{7,40})`?\b/i)
+const ENV_FAULT_KIND_LABELS: Record<string, string> = {
+  verification_environment_failed: '验收环境失败',
+  verification_env_failed: '验收环境失败',
+  dispatch_failed: '派单启动失败',
+  start_failed: '派单启动失败',
+  environment_failed: '环境初始化失败',
+  env_init_failed: '环境初始化失败',
+  workspace_failed: '工作区创建失败',
+  workspace_create_failed: '工作区创建失败',
+  worktree_failed: '工作区创建失败'
+}
+
+const NON_ENV_REVIEW_OR_BUSINESS_RE = /(?:cross_model_review|AGENTS\.md|红线|跨模型审查|代码审查|安全审查|hard_deny|protected_files|sensitive_paths|source_test_refs|业务决策|方案选型|需求确认)/i
+
+export function extractDecisionReworkCount(decision: KernelDecision, task?: KernelTask): number {
+  if (typeof task?.reworkCount === 'number' && Number.isFinite(task.reworkCount) && task.reworkCount >= 0) {
+    return Math.floor(task.reworkCount)
+  }
+  const extra = object(decision)
+  for (const key of ['reworkCount', 'rework_count', 'retryCount', 'retry_count', 'attempts'] as const) {
+    const val = extra[key]
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return Math.floor(val)
+  }
+  const probe = [str(decision.contextMd), str(decision.title), str(decision.question)].join('\n')
+  const zhMatch = probe.match(/(?:返工次数保持|已返工|已重试|第)\s*(\d+)\s*(?:轮|次|[，,。.\s（(]|$)/)
+  if (zhMatch) return Math.max(0, parseInt(zhMatch[1], 10) || 0)
+  const enMatch = probe.match(/\b(?:reworkCount|rework_count|retryCount|retry_count|attempts)\s*[:=]\s*(\d+)\b/i)
+  if (enMatch) return Math.max(0, parseInt(enMatch[1], 10) || 0)
+  return 0
+}
+
+export function classifyKernelEnvFault(decision: KernelDecision, task?: KernelTask): KernelEnvFaultClassification {
+  const extra = object(decision)
+  const reworkCount = extractDecisionReworkCount(decision, task)
+  const rawTokens = [str(decision.kind), str(extra.reason), str(extra.category), str(extra.errorCode)]
+    .map(v => v.toLowerCase())
+    .filter(Boolean)
+
+  for (const token of rawTokens) {
+    if (Object.hasOwn(ENV_FAULT_KIND_LABELS, token)) {
+      return {
+        isEnvFault: true,
+        faultKind: token,
+        faultLabel: ENV_FAULT_KIND_LABELS[token],
+        reworkCount,
+        shouldDivert: reworkCount <= 2,
+        circuitTripped: reworkCount >= 3
+      }
+    }
+  }
+
+  const titleAndQ = [str(decision.title), str(decision.question)].join('\n')
+  const fullText = [titleAndQ, str(decision.contextMd)].join('\n')
+
+  if (NON_ENV_REVIEW_OR_BUSINESS_RE.test(fullText)) {
+    return { isEnvFault: false, faultKind: '', faultLabel: '', reworkCount, shouldDivert: false, circuitTripped: false }
+  }
+
+  let faultKind = ''
+  if (/验收环境失败|验收环境异常|离线验收环境失败|\bverification_environment_failed\b|\bverification_env_failed\b/i.test(fullText)) {
+    faultKind = 'verification_environment_failed'
+  } else if (/派单启动失败|派单失败|启动执行端失败|\bdispatch_failed\b|\bstart_failed\b/i.test(fullText)) {
+    faultKind = 'dispatch_failed'
+  } else if (/工作区创建失败|工作区初始化失败|\bworkspace_failed\b|\bworkspace_create_failed\b|\bworktree_failed\b/i.test(fullText)) {
+    faultKind = 'workspace_failed'
+  } else if (/环境初始化失败|\benvironment_failed\b|\benv_init_failed\b/i.test(fullText)) {
+    faultKind = 'environment_failed'
+  } else if (/Acceptance command could not complete/i.test(fullText) &&
+    /(?:ENOENT|EACCES|EPERM|realpath|spawn|not recognized|command not found)/i.test(fullText)) {
+    faultKind = 'verification_environment_failed'
+  }
+
+  if (!faultKind) {
+    return { isEnvFault: false, faultKind: '', faultLabel: '', reworkCount, shouldDivert: false, circuitTripped: false }
+  }
+
+  return {
+    isEnvFault: true,
+    faultKind,
+    faultLabel: ENV_FAULT_KIND_LABELS[faultKind] || '环境故障',
+    reworkCount,
+    shouldDivert: reworkCount <= 2,
+    circuitTripped: reworkCount >= 3
+  }
+}
+
+function extractMissingLeafName(text: string): string {
+  const pathMatch = text.match(/['"]([A-Za-z]:\\[^'"]+|\/[^'"]+)['"]/) ||
+    text.match(/\b([A-Za-z]:\\[^\s)'"`,;]+|\/(?:Users|home|srv|var|tmp|opt|workspace|workspaces)\/[^\s)'"`,;]+)/)
+  if (!pathMatch) return ''
+  const parts = pathMatch[1].replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean)
+  const leaf = parts.at(-1) || ''
+  if (!leaf || /^agent-kernel-verify-/i.test(leaf) || leaf.length > 32) return ''
+  return /^[a-z0-9._-]+$/i.test(leaf) ? leaf : ''
+}
+
+function translateEnvErrorLine(line: string): { text: string; specific: boolean } | null {
+  if (/Acceptance command could not complete/i.test(line) || /\b(?:ENOENT|EACCES|EPERM)\b/.test(line)) {
+    if (/ENOENT|no such file or directory/i.test(line)) {
+      const leaf = extractMissingLeafName(line)
+      return {
+        text: leaf
+          ? `离线验收环境缺少 ${leaf} 目录，导致构建脚本无法启动。`
+          : '离线验收环境缺少所需目录或文件，导致构建脚本无法启动。',
+        specific: true
+      }
+    }
+    if (/EACCES|EPERM|permission denied/i.test(line)) {
+      return { text: '离线验收环境权限不足，导致构建脚本无法启动。', specific: true }
+    }
+    if (/not recognized|command not found/i.test(line)) {
+      return { text: '离线验收环境缺少所需命令或工具链，导致验证无法启动。', specific: true }
+    }
+    return { text: '离线验收命令未能正常完成。', specific: false }
+  }
+  if (/^\s*(?:[-*•·]\s*)?Command\s+`?[^`\r\n]+`?\s+(?:exited|timed out|failed)/i.test(line) ||
+    /\bexited without a code\b|\bexited with code\s+\d+\b/i.test(line)) {
+    if (/timed out/i.test(line)) return { text: '离线验收命令执行超时，未能完成验证。', specific: false }
+    if (/exited without a code/i.test(line)) return { text: '离线构建或验收命令异常中断，未能正常完成。', specific: false }
+    return { text: '离线构建或验收命令执行失败，未通过验收。', specific: false }
+  }
+  if (/\b(?:dispatch_failed|start_failed)\b|failed to spawn|unable to start worker/i.test(line)) {
+    return { text: '执行端派单启动失败，后台环境未能拉起任务。', specific: true }
+  }
+  if (/\b(?:workspace_failed|worktree_failed)\b|git worktree add/i.test(line)) {
+    return { text: '任务工作区创建失败，执行环境尚未就绪。', specific: true }
+  }
+  if (/\b(?:ECONNREFUSED|ETIMEDOUT|ENOTFOUND|fetch failed)\b/i.test(line)) {
+    return { text: '后台服务或网络连接异常，导致验收流程未能继续。', specific: true }
+  }
+  return null
+}
+
+function stripTechnicalArtifacts(line: string): string {
+  return line
+    // Remove full branch clauses first (including owner/branch like `UsonTong/ak-xxx` or pre-truncated `分支 \`UsonTong/`)
+    .replace(/^(?:[-*•·]\s*)?(?:分支|branch)\s*[:：]?\s*`[^`\r\n]*`?\s*[，,、。;；]?\s*/gi, '')
+    .replace(/(?:分支|branch)\s*[:：]?\s*`[^`\r\n]+`\s*[，,、;；]?/gi, '')
+    .replace(/(?:分支|branch)\s*[:：]?\s*`?[a-z0-9._-]+\/[a-z0-9._/-]*`?\s*[，,、;；]?/gi, '')
+    .replace(/(?:分支|branch)\s*[:：]?\s*`?(?:ak|kernel)[/-][^\s`，,。;；`]+`?\s*[，,、;；]?/gi, '')
+    .replace(/`?[a-z0-9._-]+\/(?:ak|kernel|feat|fix|chore|hotfix|task)[/-][^\s`，,。;；`]+`?\s*[，,、]?/gi, '')
+    .replace(/`?(?:ak|kernel)[/-][0-9a-z._/-]{4,}`?\s*[，,、]?/gi, '')
+    // Remove commit hashes, commit ranges (e.g. a7fef90..164216b), and UUIDs
+    .replace(/(?:提交|commit)\s*[:：]?\s*`?[0-9a-f]{7,40}(?:\.{2,3}[0-9a-f]{7,40})?`?\s*[，,、;；]?/gi, '')
+    .replace(/`?\b[0-9a-f]{7,40}\.{2,3}[0-9a-f]{7,40}\b`?\s*[，,、;；]?/gi, '')
+    .replace(/`?\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`?/gi, '')
+    .replace(/`?\b[0-9a-f]{24,40}\b`?/gi, '')
+    // Remove Windows & Linux absolute paths
+    .replace(/['"`]?[A-Za-z]:\\[^\s'"`),;，。]+['"`]?/g, '')
+    .replace(/['"`]?[A-Za-z]:\/[^\s'"`),;，。]+['"`]?/g, '')
+    .replace(/(?:^|[\s('"`])\/(?:Users|home|srv|var|tmp|opt|etc|mnt|root|app|workspace|workspaces)\/[^\s'"`),;，。]+['"`]?/g, ' ')
+    // Remove raw command invocations and low-level error tokens
+    .replace(/\bCommand\s+`[^`\r\n]+`(?:\s+exited[^，。\r\n]*)?/gi, '')
+    .replace(/\bAcceptance command could not complete\b(?:\s*\([^)]*\))?/gi, '')
+    .replace(/\b(?:ENOENT|EACCES|EPERM|ECONNREFUSED|ETIMEDOUT|EISDIR|ENOTDIR|realpath)\b[:：]?/gi, '')
+    .replace(/\bexited (?:without a code|with code \d+)\b/gi, '')
+    .replace(/\b(?:gradlew\.bat|mvnw\.cmd|npm\.cmd|pnpm\.cmd|yarn\.cmd)\b[^\r\n，。]*/gi, '')
+    .replace(/\bREVIEW_DECISION\s*=\s*(?:REJECT|APPROVE)\b\s*/gi, '')
+    .replace(/(?:^|\s)[-*•]?\s*Reviewer\s*:\s*[\w.-]*/gi, ' ')
+    .replace(/[（(]\s*[，,、;；:：.\-]*\s*[)）]/g, '')
+    .replace(/`+/g, '')
+    .replace(/：\s*$/g, '')
+    .replace(/^[，,、;；\s]+/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+export function formatKernelDecisionContext(
+  raw: string,
+  opts: { circuitTripped?: boolean; envFaultLabel?: string; reworkCount?: number } = {}
+): { summary: string; techDetails?: QueueTechDetails } {
+  const trimmed = str(raw)
+  if (!trimmed) {
+    if (opts.circuitTripped) {
+      return { summary: '后台已自动尝试排障仍未通过，建议暂停排查或结案。' }
+    }
+    return { summary: '' }
+  }
+
+  const branchMatch =
+    trimmed.match(/(?:分支|branch)\s*[:：]?\s*`([^`\r\n]+)`/i) ||
+    trimmed.match(/(?:分支|branch)\s*[:：]?\s*([a-z0-9._-]+\/[a-z0-9._/-]+|(?:ak|kernel)[/-][0-9a-z._/-]{4,})/i) ||
+    trimmed.match(/`?((?:[a-z0-9._-]+\/)?(?:ak|kernel)[/-][0-9a-z._/-]{4,})`?/i)
+  const commitMatch =
+    trimmed.match(/(?:提交|commit)\s*[:：]?\s*`?([0-9a-f]{7,40}(?:\.{2,3}[0-9a-f]{7,40})?)`?\b/i) ||
+    trimmed.match(/`?\b([0-9a-f]{7,40}\.{2,3}[0-9a-f]{7,40})\b`?/i)
   const branch = branchMatch?.[1]
   const commit = commitMatch?.[1]
 
-  const cleanedLines: string[] = []
-  let strippedAny = Boolean(branch || commit)
+  const reasonLines: string[] = []
+  let pendingGatePrefix = ''
+  let statusLine = ''
+  let hasSpecificEnvReason = false
+  let genericEnvReason = ''
+  let strippedAny = Boolean(branch || commit || opts.circuitTripped)
+
+  const pushReason = (text: string) => {
+    const clean = text.trim()
+    if (!clean || clean === '·') return
+    if (!reasonLines.includes(clean)) reasonLines.push(clean)
+  }
 
   for (const rawLine of trimmed.split(/\r?\n/)) {
     let line = rawLine.trim()
     if (!line) continue
     const before = line
-    // Drop standalone machine decision tokens or bare reviewer metadata lines.
-    if (/^(?:[-*•]\s*)?REVIEW_DECISION\s*=\s*(?:REJECT|APPROVE)\b.*$/i.test(line)) {
-      strippedAny = true
-      continue
-    }
-    if (/^(?:[-*•]\s*)?Reviewer\s*:\s*[\w.-]+\s*$/i.test(line)) {
-      strippedAny = true
-      continue
-    }
-    // Strip leading branch/commit prefix while preserving "已返工 X 轮（上限 Y）".
-    line = line
-      .replace(/^(?:[-*•]\s*)?分支\s*`?(?:ak|kernel)[/-][^\s`，,。`]+`?\s*[，,、]?\s*/gi, '')
-      .replace(/^(?:提交|commit)\s*`?[0-9a-f]{7,40}`?\s*[，,、]?\s*/gi, '')
-      .replace(/(?:分支\s*)?`?(?:ak|kernel)[/-][0-9a-f-]{8,}(?:-\d+)?`?\s*[，,、]?/gi, '')
-      .replace(/(?:提交|commit)\s*`?[0-9a-f]{12,40}`?\b\s*[，,、]?/gi, '')
-      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '')
-      .replace(/\b[0-9a-f]{24,40}\b/gi, '')
-      // Translate common kernel English gate lines into plain Chinese.
-      .replace(/^(?:[-*•]\s*)?cross_model_review\s*:\s*Cross-model reviewer rejected the candidate\.?\s*/i, '· 跨模型审查未通过：')
-      .replace(/^(?:[-*•]\s*)?cross_model_review\s*:\s*/i, '· 跨模型审查未通过：')
-      .replace(/^(?:[-*•]\s*)?source_test_refs\s*:\s*/i, '· 防作弊静态检查未通过：')
-      .replace(/^(?:[-*•]\s*)?clean_commands\s*:\s*/i, '· 离线构建或测试未通过：')
-      .replace(/^(?:[-*•]\s*)?protected_files\s*:\s*/i, '· 受保护测试或配置被改动：')
-      .replace(/^(?:[-*•]\s*)?sensitive_paths\s*:\s*/i, '· 敏感路径保护未通过：')
-      .replace(/^(?:[-*•]\s*)?new_commit\s*:\s*/i, '· 未检测到有效新提交：')
-      // Strip inline machine tokens & Reviewer tags.
-      .replace(/\bREVIEW_DECISION\s*=\s*(?:REJECT|APPROVE)\b\s*/gi, '')
-      .replace(/(?:^|\s)[-*•]?\s*Reviewer\s*:\s*/gi, ' ')
-      .replace(/：\s*$/g, '')
-      .replace(/^[，,、;；\s]+/, '')
-      .replace(/\s{2,}/g, ' ')
-      .trim()
 
+    // Drop standalone machine decision tokens or bare reviewer metadata lines.
+    if (/^(?:[-*•·]\s*)?REVIEW_DECISION\s*=\s*(?:REJECT|APPROVE)\b.*$/i.test(line)) {
+      strippedAny = true
+      continue
+    }
+    if (/^(?:[-*•·]\s*)?Reviewer\s*:\s*[\w.-]+\s*$/i.test(line)) {
+      strippedAny = true
+      continue
+    }
+
+    // Check for translatable English infrastructure/acceptance errors BEFORE general stripping.
+    const envTranslated = translateEnvErrorLine(line)
+    if (envTranslated) {
+      strippedAny = true
+      if (envTranslated.specific) {
+        hasSpecificEnvReason = true
+        pushReason(envTranslated.text)
+      } else if (!genericEnvReason) {
+        genericEnvReason = envTranslated.text
+      }
+      continue
+    }
+
+    // Translate common kernel English gate prefixes into plain Chinese.
+    let gatePrefix = ''
+    if (/^(?:[-*•·]\s*)?cross_model_review\s*:/i.test(line)) {
+      gatePrefix = '跨模型审查未通过'
+      line = line
+        .replace(/^(?:[-*•·]\s*)?cross_model_review\s*:\s*Cross-model reviewer rejected the candidate\.?\s*/i, '')
+        .replace(/^(?:[-*•·]\s*)?cross_model_review\s*:\s*/i, '')
+      strippedAny = true
+    } else if (/^(?:[-*•·]\s*)?source_test_refs\s*:/i.test(line)) {
+      gatePrefix = '防作弊静态检查未通过'
+      line = line.replace(/^(?:[-*•·]\s*)?source_test_refs\s*:\s*/i, '')
+      strippedAny = true
+    } else if (/^(?:[-*•·]\s*)?clean_commands\s*:/i.test(line)) {
+      gatePrefix = '离线构建或测试未通过'
+      line = line.replace(/^(?:[-*•·]\s*)?clean_commands\s*:\s*/i, '')
+      strippedAny = true
+    } else if (/^(?:[-*•·]\s*)?protected_files\s*:/i.test(line)) {
+      gatePrefix = '受保护测试或配置被改动'
+      line = line.replace(/^(?:[-*•·]\s*)?protected_files\s*:\s*/i, '')
+      strippedAny = true
+    } else if (/^(?:[-*•·]\s*)?sensitive_paths\s*:/i.test(line)) {
+      gatePrefix = '敏感路径保护未通过'
+      line = line.replace(/^(?:[-*•·]\s*)?sensitive_paths\s*:\s*/i, '')
+      strippedAny = true
+    } else if (/^(?:[-*•·]\s*)?new_commit\s*:/i.test(line)) {
+      gatePrefix = '未检测到有效新提交'
+      line = line.replace(/^(?:[-*•·]\s*)?new_commit\s*:\s*/i, '')
+      strippedAny = true
+    }
+
+    line = stripTechnicalArtifacts(line)
     if (line !== before) strippedAny = true
-    if (line && line !== '·') cleanedLines.push(line)
+
+    // Capture rework/round status lines separately so they always render cleanly on the bottom line.
+    if (!gatePrefix && /^(?:已返工|返工次数保持|已重试)\s*\d+/.test(line)) {
+      statusLine = line
+      continue
+    }
+
+    // Suppress pure non-Chinese technical noise lines (stack traces, raw English logs, commands).
+    const hasZh = /[\u4e00-\u9fff]/.test(line)
+    if (line && !hasZh) {
+      strippedAny = true
+      line = ''
+    }
+
+    if (gatePrefix) {
+      if (line) {
+        pushReason(gatePrefix + '：' + line)
+        pendingGatePrefix = ''
+      } else {
+        if (pendingGatePrefix) pushReason(pendingGatePrefix)
+        pendingGatePrefix = gatePrefix
+      }
+      continue
+    }
+
+    if (line) {
+      if (pendingGatePrefix) {
+        pushReason(pendingGatePrefix + '：' + line)
+        pendingGatePrefix = ''
+      } else {
+        pushReason(line)
+      }
+    }
   }
 
-  const summary = cleanedLines.join('\n').trim()
-  if (!strippedAny) return { summary: trimmed }
+  if (pendingGatePrefix) pushReason(pendingGatePrefix)
+  if (!hasSpecificEnvReason && genericEnvReason) pushReason(genericEnvReason)
+
+  // Enforce concise 2~3 lines of plain Chinese in the main card body.
+  const rawLineCount = trimmed.split(/\r?\n/).filter(l => l.trim()).length
+  if (!strippedAny && rawLineCount <= 3) {
+    return { summary: trimmed }
+  }
+  strippedAny = true
+
+  const outLines: string[] = []
+  const footerLine = opts.circuitTripped
+    ? '后台已自动尝试排障仍未通过，建议暂停排查或结案。'
+    : statusLine
+  const maxReasonLines = footerLine ? 2 : 3
+
+  if (reasonLines.length <= maxReasonLines) {
+    for (const r of reasonLines) outLines.push(short(r, 160))
+  } else {
+    outLines.push(short(reasonLines[0], 160))
+    if (maxReasonLines >= 2) {
+      outLines.push(short(reasonLines.slice(1).join('；'), 220))
+    }
+  }
+  if (footerLine) outLines.push(footerLine)
+
+  const summary = outLines.filter(Boolean).slice(0, 3).join('\n').trim()
   const techDetails: QueueTechDetails = {
     ...(branch ? { branch } : {}),
     ...(commit ? { commit } : {}),
@@ -282,10 +580,14 @@ export function formatKernelDecisionContext(raw: string): { summary: string; tec
   return { summary: summary || '请结合下方技术细节确认下一步处理方式。', techDetails }
 }
 
-function kernelQuestion(decision: KernelDecision) {
+function kernelQuestion(decision: KernelDecision, env?: KernelEnvFaultClassification) {
   const replies = kernelReplies(decision.options, decision.recommendedOption)
   const kind = Object.hasOwn(kernelKinds, decision.kind) ? decision.kind as CardKind : 'decide'
-  const formatted = formatKernelDecisionContext(decision.contextMd)
+  const formatted = formatKernelDecisionContext(decision.contextMd, {
+    circuitTripped: env?.circuitTripped,
+    envFaultLabel: env?.faultLabel,
+    reworkCount: env?.reworkCount
+  })
   return {
     kind, kindLabel: kernelKinds[kind], replies, question: decision.question,
     summary: formatted.summary,
@@ -367,22 +669,45 @@ function mergeKernel(
   }
 
   const decisionIds = new Set<string>(), taskIds = new Set<string>()
+  const taskById = new Map(ledger.tasks.map(t => [t.id, t]))
+  const backgroundRepair: QueueCard[] = []
   for (const decision of ledger.decisions) {
     const project = kernelProjects.get(decision.projectId)
     if (!project || decision.status !== 'open' || decisionIds.has(decision.id)) continue
     decisionIds.add(decision.id)
-    project.activeNeedsYouCount++
     project.lastActiveAt = Math.max(project.lastActiveAt, decision.createdAt)
-    snapshot.activeQueue.push({
+    const linkedTask = typeof decision.taskId === 'string' ? taskById.get(decision.taskId) : undefined
+    const env = classifyKernelEnvFault(decision, linkedTask)
+    const takenOver = Boolean(state.takenOverDecisions?.[decision.id])
+    const dispatched = state.bgRepairDispatched?.[decision.id]
+    const card: QueueCard = {
       source: 'kernel', decisionId: decision.id, projectId: decision.projectId,
       ...(typeof decision.taskId === 'string' ? { taskId: decision.taskId } : {}),
       number: numberFor(decision.id), eventId: decision.id, botName: snapshot.botName,
       title: decision.title, projectName: project.name, chatId: snapshot.homeChatId, at: decision.createdAt,
-      decisionCount: 1, grillWaiting: false, grillNote: '', ...kernelQuestion(decision)
-    })
+      decisionCount: 1, grillWaiting: false, grillNote: '',
+      ...(env.isEnvFault ? { envFaultKind: env.faultKind, envFaultLabel: env.faultLabel, reworkCount: env.reworkCount } : {}),
+      ...(env.circuitTripped ? { backgroundRepairEscalated: true } : {}),
+      ...(dispatched?.state === 'sent' ? { backgroundRepairDispatchedAt: dispatched.at } : {}),
+      ...kernelQuestion(decision, env)
+    }
+    if (env.shouldDivert && !takenOver) {
+      backgroundRepair.push(card)
+    } else {
+      project.activeNeedsYouCount++
+      snapshot.activeQueue.push(card)
+    }
   }
-  if (complete) for (const id of Object.keys(state.tailOrder)) {
-    if (id.startsWith('kernel/') && !decisionIds.has(id.slice(7))) delete state.tailOrder[id]
+  snapshot.backgroundRepair = backgroundRepair.sort((a, b) => b.at - a.at || (a.decisionId ?? '').localeCompare(b.decisionId ?? ''))
+  if (complete) {
+    for (const id of Object.keys(state.tailOrder)) {
+      if (id.startsWith('kernel/') && !decisionIds.has(id.slice(7))) delete state.tailOrder[id]
+    }
+    if (state.takenOverDecisions) {
+      for (const id of Object.keys(state.takenOverDecisions)) {
+        if (!decisionIds.has(id)) delete state.takenOverDecisions[id]
+      }
+    }
   }
   const tasks = [...ledger.tasks].sort((a, b) =>
     b.priority - a.priority || a.queueOrder - b.queueOrder || a.createdAt - b.createdAt || a.id.localeCompare(b.id))
@@ -602,7 +927,7 @@ export function aggregate(
     }
   }
   const snapshot: Snapshot = {
-    botName, managerBotName, managerBotExists, managerHomeChatId, botLayers, activeQueue, homeChatId,
+    botName, managerBotName, managerBotExists, managerHomeChatId, botLayers, activeQueue, backgroundRepair: [], homeChatId,
     modelConfig: layers.modelConfig ?? defaultModelConfig(),
     watchdogStats: { running: layers.watchdogRunning === true, triggeredCount: state.watchdogTriggeredCount ?? 0 },
     projects: [...projects.values()],
@@ -661,6 +986,8 @@ export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
     archived: archivedAll.length
   }
 
+  const bgRepair = s.backgroundRepair ?? []
+
   return {
     ...s,
     ...counts(s),
@@ -669,6 +996,8 @@ export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
     projectCount: filteredActive.length,
     projectCounts,
     activeQueue: tab === 'queue' ? s.activeQueue.slice(0, 2) : [],
+    backgroundRepair: bgRepair,
+    backgroundRepairCount: bgRepair.length,
     projects: visibleProjects,
     archivedProjects: filteredArchived
   }

@@ -674,3 +674,100 @@ test('v0.10.0 拍板卡展示预挂下轮返工指引，支持一键带入提交
     name === 'queue.clearReworkGuide' && (input as { taskId?: string })?.taskId === 'task-verifying-1'
   ))
 })
+
+test('v1.0.1 顶部次要状态条展示后台排障中入口、展开排障列表与手动接管，且真实脏样本主正文零外泄', async () => {
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  let click!: (event: Record<string, unknown>) => void
+  const requests: unknown[][] = []
+  const dirtyAidou = [
+    '分支 `UsonTong/ak-95e3b13c`，返工次数保持 1。',
+    "- clean_commands: Acceptance command could not complete (ENOENT: no such file or directory, realpath 'C:\\Users\\SC990785\\AppData\\Local\\Temp\\agent-kernel-verify-4R71Yk\\tree\\android')",
+    'Command `gradlew.bat testBuyerDebugUnitTest --rerun-tasks --no-daemon` exited without a code'
+  ].join('\n')
+  const dirtyHalo = [
+    '分支 `UsonTong/ak-halo-9012`，提交 `a7fef90..164216b`，已返工 0 轮（上限 2）。',
+    '- cross_model_review: Cross-model reviewer rejected the candidate.',
+    '命中 AGENTS.md 红线：严禁真机自动接单。'
+  ].join('\n')
+
+  let state: Record<string, unknown> = {
+    tab: 'queue', activeCount: 1, backgroundRepairCount: 1, page: 0, projects: [],
+    stallReport: { mode: 'active', checkedAt: 1000, runs: 1, waiting: [], stalled: [], errors: 0 },
+    activeQueue: [{
+      source: 'kernel', decisionId: 'd-halo', number: -1,
+      title: '跨模型审查未通过：哈啰真机接单开关',
+      question: '是否退回返工补齐人工确认开关？',
+      summary: dirtyHalo,
+      projectName: 'halo-sfc', kind: 'decide', at: 0, grillWaiting: false,
+      replies: [{ label: '退回返工', recommended: true }, { label: '结案为失败', recommended: false }],
+      decisionCount: 1
+    }],
+    backgroundRepair: [{
+      source: 'kernel', decisionId: 'd-aidou-env', taskId: 'task-a1', number: -2,
+      title: '验收环境失败：A1 手机端 H5/PWA 改造',
+      question: '修复验收环境后重跑同一提交的验收与审查，或结案为失败?',
+      summary: dirtyAidou,
+      projectName: 'aidou-ev-platform', kind: 'decide', at: 0, grillWaiting: false,
+      envFaultKind: 'verification_environment_failed', envFaultLabel: '验收环境失败',
+      reworkCount: 1, backgroundRepairDispatchedAt: Date.now() - 30000,
+      replies: [{ label: '重跑审查', recommended: true }], decisionCount: 1
+    }]
+  }
+
+  const panel = runInNewContext(script + '\n({ loadView, ui });', {
+    document: {
+      addEventListener(name: string, fn: (event: Record<string, unknown>) => void) { if (name === 'click') click = fn },
+      getElementById: (id: string) => id === 'app' ? root : null
+    },
+    window: {
+      orca: {
+        on() {},
+        plugin: {
+          on() {},
+          request: (name: string, input?: unknown) => {
+            requests.push([name, input])
+            if (name === 'queue.takeoverRepair') return Promise.resolve({ revision: 2, activeCount: 2 })
+            return Promise.resolve(state)
+          }
+        }
+      }
+    },
+    setInterval() {}
+  })
+
+  await panel.loadView()
+  // Secondary status bar shows subtle "后台排障中 1", drawer collapsed by default
+  assert.match(root.innerHTML, /停工巡检：运行中[\s\S]*data-act="toggle-bg-repair"[^>]*aria-expanded="false"[\s\S]*后台排障中 1/)
+  assert.doesNotMatch(root.innerHTML, /class="bg-repair-drawer"/)
+  // Main card body (halo sample) has zero truncated branch / commit range / backticks
+  const desc = root.innerHTML.match(/<div class="q-desc kernel-context">([\s\S]*?)<\/div>/)?.[1] ?? ''
+  assert.match(desc, /跨模型审查未通过/)
+  assert.match(desc, /严禁真机自动接单/)
+  assert.match(desc, /已返工 0 轮（上限 2）/)
+  assert.doesNotMatch(desc, /UsonTong\/|a7fef90|164216b|cross_model_review|`/)
+  assert.match(root.innerHTML, /<details class="techDetails"><summary>查看技术细节<\/summary>[\s\S]*UsonTong\/ak-halo-9012[\s\S]*a7fef90\.\.164216b/)
+
+  // Click to expand background repair drawer
+  click({ target: { closest: (s: string) => s === '[data-act]' ? { dataset: { act: 'toggle-bg-repair' } } : null } })
+  assert.match(root.innerHTML, /class="bg-repair-drawer"/)
+  assert.match(root.innerHTML, /aidou-ev-platform/)
+  assert.match(root.innerHTML, /已交 UT 自动排障（第 1\/2 轮/)
+  const bgSum = root.innerHTML.match(/<div class="bg-repair-card-sum">([\s\S]*?)<\/div>/)?.[1] ?? ''
+  assert.match(bgSum, /离线验收环境缺少 android 目录，导致构建脚本无法启动/)
+  assert.doesNotMatch(bgSum, /UsonTong\/|C:\\|ENOENT|gradlew\.bat|`/)
+  assert.match(root.innerHTML, /data-act="takeover-bg-repair" data-decision="d-aidou-env"/)
+
+  // Click takeover calls queue.takeoverRepair
+  click({ target: { closest: (s: string) => s === '[data-act]' ? { dataset: { act: 'takeover-bg-repair', decision: 'd-aidou-env' } } : null } })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.ok(requests.some(([name, input]) =>
+    name === 'queue.takeoverRepair' && (input as { decisionId?: string })?.decisionId === 'd-aidou-env'
+  ))
+
+  // When backgroundRepairCount === 0, the pill is hidden
+  state = { ...state, backgroundRepairCount: 0, backgroundRepair: [] }
+  await panel.loadView()
+  assert.doesNotMatch(root.innerHTML, /后台排障中/)
+})

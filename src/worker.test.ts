@@ -7,11 +7,11 @@ import { join } from 'node:path'
 // @ts-ignore Node built-in
 import { randomUUID } from 'node:crypto'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { aggregate, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources, localState, parseProjectConfig, parseProjectGroups, parseQuestion } from './queue-core'
+import { aggregate, classifyKernelEnvFault, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources, formatKernelDecisionContext, localState, parseProjectConfig, parseProjectGroups, parseQuestion } from './queue-core'
 import type { Row } from './queue-core'
 import { createWorker, loadBotMeta, loadModelConfig, loadProjectConfig, loadProjectGroups, resolveOrcaCli, saveModelConfig, saveProjectArchived, saveProjectStage } from './worker'
 import { fixture, scenarios } from './test-fixture'
-import { KernelClient, type KernelEvent } from './kernel-client'
+import { KernelClient, type KernelEvent, type KernelTask } from './kernel-client'
 import type { QueueCard } from './protocol'
 
 type WorkerArgs = Parameters<typeof createWorker>
@@ -75,7 +75,7 @@ function fakeKernel() {
   writeFileSync(kernelConfigPath, JSON.stringify({ url, token }), 'utf8')
   const project = (id: string, name: string, repoPath: string, status = 'active') =>
     ({ id, name, repoPath, status, maxConcurrency: 1, createdAt: 10, updatedAt: 20, autopilotEnabled: false })
-  const task = (id: string, status: string, priority = 0, queueOrder = 1) =>
+  const task = (id: string, status: string, priority = 0, queueOrder = 1): KernelTask =>
     ({ id, projectId: 'k-alpha', title: id, status, priority, queueOrder, createdAt: 10, updatedAt: 20 })
   const decision = (id: string, taskId: string | null, createdAt: number) => ({
     id, projectId: 'k-alpha', taskId, kind: 'decide', title: id, question: id + '？',
@@ -2309,4 +2309,166 @@ test('v1.0.0 跨仓对齐真实后端 rules 契约：解析 ruleText/rule_text �
   } finally {
     kernel.cleanup()
   }
+})
+
+test('v1.0.1 纯环境故障 <=2 轮自动分流给 bot:UT 并严格去重，>=3 轮熔断升回主队列，不误伤业务/红线/Bot 卡', async () => {
+  const kernel = fakeKernel()
+  kernel.projects[0].name = 'aidou-ev-platform'
+  kernel.tasks.push(
+    { id: 'task-env-1', projectId: 'k-alpha', title: 'A1: 手机端 H5/PWA 生产化改造', status: 'needs_decision', priority: 1, queueOrder: 10, createdAt: 10, updatedAt: 20, reworkCount: 1 },
+    { id: 'task-dispatch-2', projectId: 'k-alpha', title: 'A2: 派单初始化', status: 'needs_decision', priority: 1, queueOrder: 11, createdAt: 10, updatedAt: 20, reworkCount: 2 },
+    { id: 'task-env-3', projectId: 'k-alpha', title: 'A3: 多次排障仍失败', status: 'needs_decision', priority: 1, queueOrder: 12, createdAt: 10, updatedAt: 20, reworkCount: 3 },
+    { id: 'task-redline', projectId: 'k-alpha', title: 'A4: 红线审查拒绝', status: 'needs_decision', priority: 1, queueOrder: 13, createdAt: 10, updatedAt: 20, reworkCount: 0 }
+  )
+  const dirtyAidouContext = [
+    '分支 `UsonTong/ak-95e3b13c-2256-4954-a8b9-c3fb6d6b0b32`，返工次数保持 1。',
+    "- clean_commands: Acceptance command could not complete (ENOENT: no such file or directory, realpath 'C:\\Users\\SC990785\\AppData\\Local\\Temp\\agent-kernel-verify-4R71Yk\\tree\\android')",
+    'Command `gradlew.bat testBuyerDebugUnitTest --rerun-tasks --no-daemon` exited without a code'
+  ].join('\n')
+  const dirtyHaloContext = [
+    '分支 `UsonTong/ak-halo-9012`，提交 `a7fef90..164216b`，已返工 0 轮（上限 2）。',
+    '- cross_model_review: Cross-model reviewer rejected the candidate.',
+    '- Reviewer: claude',
+    'REVIEW_DECISION=REJECT',
+    '命中 AGENTS.md 红线：本次改动涉及真机自动接单逻辑，必须保留人工确认开关。'
+  ].join('\n')
+
+  kernel.decisions.splice(0, kernel.decisions.length,
+    {
+      id: 'dec-env-1', projectId: 'k-alpha', taskId: 'task-env-1', kind: 'verification_environment_failed',
+      title: '验收环境失败：A1: 手机端 H5/PWA 生产化改造', question: '修复验收环境后重跑同一提交的验收与审查，或结案为失败?',
+      contextMd: dirtyAidouContext, options: ['重跑审查', '结案为失败'], recommendedOption: '重跑审查',
+      status: 'open', answerText: null, answeredAt: null, createdAt: 100
+    },
+    {
+      id: 'dec-dispatch-2', projectId: 'k-alpha', taskId: 'task-dispatch-2', kind: 'dispatch_failed',
+      title: '派单启动失败：A2: 派单初始化', question: '重新派单还是暂停排查？',
+      contextMd: '分支 `UsonTong/ak-dispatch-2`，已返工 2 轮（上限 2）。\nFailed to spawn worker process (ENOENT)',
+      options: ['重新派单', '结案为失败'], recommendedOption: '重新派单',
+      status: 'open', answerText: null, answeredAt: null, createdAt: 110
+    },
+    {
+      id: 'dec-env-3', projectId: 'k-alpha', taskId: 'task-env-3', kind: 'verification_environment_failed',
+      title: '验收环境失败：A3: 多次排障仍失败', question: '修复验收环境后重跑，或结案为失败?',
+      contextMd: dirtyAidouContext, options: ['重跑审查', '结案为失败'], recommendedOption: '结案为失败',
+      status: 'open', answerText: null, answeredAt: null, createdAt: 120
+    },
+    {
+      id: 'dec-redline', projectId: 'k-alpha', taskId: 'task-redline', kind: 'decide',
+      title: '跨模型审查拒绝：A4: 红线审查拒绝', question: '是否按红线意见退回返工？',
+      contextMd: dirtyHaloContext, options: ['退回返工', '人工放行'], recommendedOption: '退回返工',
+      status: 'open', answerText: null, answeredAt: null, createdAt: 130
+    }
+  )
+
+  // Verify pure classifier rules
+  assert.equal(classifyKernelEnvFault(kernel.decisions[0], kernel.tasks.find(t => t.id === 'task-env-1')).shouldDivert, true)
+  assert.equal(classifyKernelEnvFault(kernel.decisions[1], kernel.tasks.find(t => t.id === 'task-dispatch-2')).shouldDivert, true)
+  const tripped = classifyKernelEnvFault(kernel.decisions[2], kernel.tasks.find(t => t.id === 'task-env-3'))
+  assert.equal(tripped.shouldDivert, false)
+  assert.equal(tripped.circuitTripped, true)
+  assert.equal(classifyKernelEnvFault(kernel.decisions[3], kernel.tasks.find(t => t.id === 'task-redline')).isEnvFault, false)
+
+  const utHandoffs: string[][] = []
+  const host = mockHost({ settings: { ...kernel.settings, dataSourceMode: 'hybrid' } })
+  const runCli = async (args: string[]): Promise<Row> => {
+    if (args[0] === 'orchestration' && args[1] === 'send' && args.includes('bot:UT') && args.includes('handoff')) {
+      utHandoffs.push(args)
+      return { messageId: 'msg_ut_' + utHandoffs.length }
+    }
+    if (args[0] === 'repo') return { repos: [{ id: 'r1', kind: 'git', path: '/repos/alpha', displayName: 'aidou-ev-platform' }] }
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    if (args[1] === 'item') {
+      return {
+        items: [{
+          number: 88, title: '验收环境失败（Bot 人工待办不应分流）', status: 'needs_you',
+          createdAt: 140, lastEventId: 'ev-bot-88', question: '请确认是否继续？\n- 继续\n- 暂停'
+        }]
+      }
+    }
+    return { messageId: 'msg_check' }
+  }
+
+  let worker = await mountWorker(createTestWorker(runCli, { kernelFetch: kernel.fetcher }), { host })
+  try {
+    const view1 = await worker.request('queue.getState', { tab: 'queue' })
+    // Main queue has: dec-env-3 (rework>=3 escalated), dec-redline (AGENTS.md redline), and Bot item #88
+    assert.equal(view1.activeCount, 3)
+    assert.equal(view1.backgroundRepairCount, 2)
+    assert.deepEqual(view1.backgroundRepair.map(c => c.decisionId).sort(), ['dec-dispatch-2', 'dec-env-1'])
+    assert.ok(view1.activeQueue.every(c => c.decisionId !== 'dec-env-1' && c.decisionId !== 'dec-dispatch-2'))
+
+    // Escalated card (reworkCount = 3) appears at head of queue with clear Chinese circuit-trip notice
+    const escalated = view1.activeQueue.find(c => c.decisionId === 'dec-env-3')!
+    assert.ok(escalated)
+    assert.equal(escalated.backgroundRepairEscalated, true)
+    assert.match(escalated.summary, /离线验收环境缺少 android 目录/)
+    assert.match(escalated.summary, /后台已自动尝试排障仍未通过，建议暂停排查或结案/)
+    assert.ok(!/UsonTong\/|C:\\|ENOENT|gradlew\.bat|`/.test(escalated.summary))
+    assert.ok(escalated.summary.split('\n').length <= 3)
+
+    // Exactly 1 handoff sent per diverted decision (2 total)
+    assert.equal(utHandoffs.length, 2)
+    const envHandoff = utHandoffs.find(args => args.join(' ').includes('dec-env-1'))!
+    assert.ok(envHandoff)
+    assert.match(envHandoff[envHandoff.indexOf('--subject') + 1], /^\[内核环境故障自动排障\]/)
+    const envBody = envHandoff[envHandoff.indexOf('--body') + 1]
+    assert.match(envBody, /taskId：task-env-1/)
+    assert.match(envBody, /decisionId：dec-env-1/)
+    assert.match(envBody, /projectId：k-alpha/)
+    assert.match(envBody, /ENOENT/)
+
+    // Refreshing repeatedly AND restarting the worker must NOT re-send handoffs to bot:UT
+    await worker.request('queue.refresh')
+    await worker.request('queue.refresh')
+    assert.equal(utHandoffs.length, 2)
+    await worker.deactivate()
+    worker = await mountWorker(createTestWorker(runCli, { kernelFetch: kernel.fetcher }), { host })
+    await worker.request('queue.refresh')
+    assert.equal(utHandoffs.length, 2)
+
+    // Owner manual takeover brings diverted card straight to head of main queue
+    await worker.request('queue.takeoverRepair', { decisionId: 'dec-env-1' })
+    const afterTakeover = await worker.request('queue.getState', { tab: 'queue' })
+    assert.equal(afterTakeover.activeCount, 4)
+    assert.equal(afterTakeover.backgroundRepairCount, 1)
+    assert.equal(afterTakeover.activeQueue[0].decisionId, 'dec-env-1')
+  } finally {
+    await worker.deactivate()
+    kernel.cleanup()
+  }
+})
+
+test('v1.0.1 真实脏样本清洗：根治分支截断乱码、零反引号/路径/英文报错外泄、<=3行中文人话且原文全保留在技术细节', () => {
+  const aidouRaw = [
+    '分支 `UsonTong/ak-95e3b13c-2256-4954-a8b9-c3fb6d6b0b32`，返工次数保持 1。',
+    "- clean_commands: Acceptance command could not complete (ENOENT: no such file or directory, realpath 'C:\\Users\\SC990785\\AppData\\Local\\Temp\\agent-kernel-verify-4R71Yk\\tree\\android')",
+    'Command `gradlew.bat testBuyerDebugUnitTest --rerun-tasks --no-daemon` exited without a code'
+  ].join('\n')
+  const aidou = formatKernelDecisionContext(aidouRaw)
+  assert.ok(aidou.summary.split('\n').length <= 3)
+  assert.match(aidou.summary, /离线验收环境缺少 android 目录，导致构建脚本无法启动/)
+  assert.match(aidou.summary, /返工次数保持 1/)
+  assert.ok(!/UsonTong\/|分支|ak-95e3b13c|`/.test(aidou.summary))
+  assert.ok(!/C:\\|ENOENT|realpath|gradlew\.bat|Acceptance command|exited without a code/i.test(aidou.summary))
+  assert.equal(aidou.techDetails?.branch, 'UsonTong/ak-95e3b13c-2256-4954-a8b9-c3fb6d6b0b32')
+  assert.equal(aidou.techDetails?.raw, aidouRaw)
+
+  const haloRaw = [
+    '分支 `UsonTong/ak-halo-9012`，提交 `a7fef90..164216b`，已返工 0 轮（上限 2）。',
+    '- cross_model_review: Cross-model reviewer rejected the candidate.',
+    '- Reviewer: claude',
+    'REVIEW_DECISION=REJECT',
+    '命中 AGENTS.md 红线：本次改动涉及真机自动接单逻辑，必须保留人工确认开关。'
+  ].join('\n')
+  const halo = formatKernelDecisionContext(haloRaw)
+  assert.ok(halo.summary.split('\n').length <= 3)
+  assert.match(halo.summary, /跨模型审查未通过/)
+  assert.match(halo.summary, /真机自动接单逻辑/)
+  assert.match(halo.summary, /已返工 0 轮（上限 2）/)
+  assert.ok(!/UsonTong\/|分支|ak-halo|a7fef90|164216b|REVIEW_DECISION|Reviewer|cross_model_review|`/.test(halo.summary))
+  assert.equal(halo.techDetails?.branch, 'UsonTong/ak-halo-9012')
+  assert.equal(halo.techDetails?.commit, 'a7fef90..164216b')
+  assert.equal(halo.techDetails?.raw, haloRaw)
 })

@@ -1,7 +1,8 @@
 import type { KernelClient, KernelEvent, KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
 import type { Row } from './queue-core'
-import { kernelReplies, object, rows, short, str } from './queue-core.ts'
+import { classifyKernelEnvFault, kernelReplies, object, rows, short, str } from './queue-core.ts'
+import type { QueueCard } from './protocol'
 
 const PAGE_SIZE = 1000
 const MAX_ATTEMPTS = 3
@@ -11,7 +12,30 @@ const INBOX_LIMIT = 100
 // --from from tmpdir() can select a different workspace or fail before send.
 const PLUGIN_SENDER = 'plugin:local.project-queue'
 export const KERNEL_TARGET = 'bot:项目'
+export const UT_REPAIR_TARGET = 'bot:UT'
 type Run = (args: string[]) => Promise<Row>
+
+export function buildBackgroundRepairHandoff(card: QueueCard) {
+  const projectLabel = card.projectName + (card.projectId && card.projectId !== card.projectName ? `（${card.projectId}）` : '')
+  const faultLabel = card.envFaultLabel || '环境故障'
+  const faultKind = card.envFaultKind || 'environment_failed'
+  const round = card.reworkCount ?? 0
+  const rawError = card.techDetails?.raw || card.summary || card.question || '内核未提供详细报错'
+  const subject = `[内核环境故障自动排障] ${short(card.projectName, 36)} · ${short(card.title, 64)}`
+  const lines = [
+    `项目：${projectLabel}`,
+    `projectId：${card.projectId || '未知'}`,
+    `taskId：${card.taskId || '无'}`,
+    `decisionId：${card.decisionId || card.eventId}`,
+    `任务标题：${card.title}`,
+    `故障类型：${faultLabel}（${faultKind}）`,
+    `当前轮次：第 ${round} 轮（自动排障上限 2 轮，达第 3 轮将熔断升级给主人）`,
+    `问题：${card.question}`,
+    `原始技术报错：\n${short(rawError, 1800)}`,
+    '请 bot:UT 在后台自动定位并修复该内核环境/派单故障，完成后通过内核接口重跑验收或推进任务；无需打扰主人。'
+  ]
+  return { target: UT_REPAIR_TARGET, sender: PLUGIN_SENDER, subject, body: lines.join('\n') }
+}
 
 export async function checkForwardChannel(run: Run) {
   try {
@@ -52,6 +76,7 @@ export function kernelHandoff(event: KernelEvent, ledger: KernelLedger) {
   lines.push('状态：' + kind)
   if (taskId) lines.push('任务：' + taskId + ' · ' + short(task?.title || str(p.title) || '未提供标题', 100))
   if (kind === '待决策') {
+    if (card && classifyKernelEnvFault(card, task).shouldDivert) return
     const recommended = card?.recommendedOption || str(p.recommendedOption)
     const replies = kernelReplies(card?.options ?? p.options, recommended)
     lines.push('卡片：' + event.entityId,

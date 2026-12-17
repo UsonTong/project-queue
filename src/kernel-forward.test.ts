@@ -321,3 +321,20 @@ test('无法保存登记时禁止投递，重试前重新检查自动派活开�
   assert.equal(h.sends.length, 1)
   assert.equal(h.journal()?.cursor, 1)
 })
+
+test('纯环境故障决策在 <=2 轮时不转发打扰 bot:项目，>=3 轮熔断后正常转发', () => {
+  const data = ledger()
+  data.tasks[0].reworkCount = 1
+  data.decisions[0] = {
+    ...data.decisions[0],
+    kind: 'verification_environment_failed',
+    title: '验收环境失败：离线目录缺失',
+    question: '修复验收环境后重跑？'
+  }
+  assert.equal(kernelHandoff(event(1, 'decision.opened'), data), undefined)
+
+  data.tasks[0].reworkCount = 3
+  const escalated = kernelHandoff(event(2, 'decision.opened'), data)
+  assert.ok(escalated)
+  assert.match(escalated.body, /卡片：d1/)
+})

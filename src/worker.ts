@@ -25,7 +25,7 @@ import { CanvasHistory, canvasState, isBotHomeWorktree, stripAnsi } from './canv
 import type { CanvasCollision, CanvasReworkGuide, CanvasState, VerifyProfile, WorkflowMode, WorkspaceKind } from './protocol'
 import type { KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
-import { checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
+import { buildBackgroundRepairHandoff, checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
 import { emptyStallReport, STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
 
 type Execute = (args: string[]) => Promise<Row>
@@ -416,6 +416,7 @@ export function createWorker(
     let source = emptySources()
     let resolvedHome: string | undefined
     let focusedDecisionId = ''
+    const bgRepairInFlight = new Set<string>()
     let state: QueueLocalState, snapshot: Snapshot
     let refreshing: Promise<Snapshot> | undefined
     const storageKey = 'queueState'
@@ -511,6 +512,70 @@ export function createWorker(
       }
       const current = commit(next, force)
       return enqueueWrite(() => syncHost(current)).then(() => snapshot)
+    }
+
+    async function dispatchBackgroundRepairs(cards: QueueCard[]) {
+      if (simulated || stopped || !cards.length) return
+      state.bgRepairDispatched ??= {}
+      let changed = false
+      for (const card of cards) {
+        if (stopped) break
+        const id = card.decisionId
+        if (!id || bgRepairInFlight.has(id)) continue
+        const existing = state.bgRepairDispatched[id]
+        if (existing && (existing.state === 'sent' || existing.state === 'reserved' || existing.attempts >= 3)) {
+          continue
+        }
+        const handoff = buildBackgroundRepairHandoff(card)
+        const now = clock()
+        const receipt = {
+          decisionId: id,
+          ...(card.taskId ? { taskId: card.taskId } : {}),
+          at: now,
+          state: 'reserved' as 'reserved' | 'sent' | 'failed',
+          attempts: (existing?.attempts ?? 0) + 1
+        }
+        bgRepairInFlight.add(id)
+        state.bgRepairDispatched[id] = receipt
+        try {
+          await enqueueWrite(persistState)
+          await run([
+            'orchestration', 'send',
+            '--to', handoff.target,
+            '--type', 'handoff',
+            '--from', handoff.sender,
+            '--subject', handoff.subject,
+            '--body', handoff.body,
+            '--json'
+          ], true)
+          receipt.state = 'sent'
+          receipt.at = clock()
+          changed = true
+          orca.log('内核环境故障已自动分流 → ' + handoff.target + '（' + id + '）')
+        } catch (error) {
+          const code = forwardErrorCode(error)
+          if (!object(error).uncertain && !['runtime_timeout', 'runtime_unavailable', 'operation_unknown'].includes(code)) {
+            receipt.state = 'failed'
+          }
+          state.bgRepairDispatched[id] = { ...receipt, errorCode: code }
+          orca.log('内核环境故障分流发送失败（' + id + '）：' + code)
+        } finally {
+          bgRepairInFlight.delete(id)
+        }
+        try { await enqueueWrite(persistState) } catch { /* publish retries storage writes */ }
+      }
+      // Keep dedup journal bounded while preserving all open cards and recent 200 entries.
+      const entries = Object.entries(state.bgRepairDispatched)
+      if (entries.length > 200) {
+        const activeIds = new Set(cards.map(c => c.decisionId).filter(Boolean))
+        const kept = entries
+          .sort((a, b) => b[1].at - a[1].at)
+          .filter(([id], idx) => activeIds.has(id) || idx < 200)
+        state.bgRepairDispatched = Object.fromEntries(kept)
+      }
+      if (changed && !stopped) {
+        await publish()
+      }
     }
 
     async function syncHost(current: Snapshot) {
@@ -743,7 +808,9 @@ export function createWorker(
       await Promise.all([loadData(), loadLaunches()])
       rules.clear()
       void syncCatalog()
-      return publish()
+      const current = await publish()
+      await dispatchBackgroundRepairs(current.backgroundRepair ?? [])
+      return snapshot
     }
 
     function refresh() {
@@ -2112,12 +2179,18 @@ export function createWorker(
       const focusKey = targetId || (itemNumber && targetBot ? 'bot:' + targetBot + ':' + itemNumber : '')
       if (focusKey) {
         focusedDecisionId = focusKey
-        if (targetId) delete state.tailOrder['kernel/' + targetId]
+        if (targetId) {
+          delete state.tailOrder['kernel/' + targetId]
+          if (snapshot.backgroundRepair?.some(c => c.decisionId === targetId)) {
+            state.takenOverDecisions ??= {}
+            state.takenOverDecisions[targetId] = clock()
+          }
+        }
         else if (itemNumber && targetBot) delete state.tailOrder[itemKey(itemNumber, targetBot, bot)]
         const existsInQueue = snapshot.activeQueue.some(c =>
           (targetId && c.decisionId === targetId) ||
           (itemNumber && c.source === 'bot' && c.number === itemNumber && (!targetBot || c.botName === targetBot))
-        )
+        ) || Boolean(targetId && snapshot.backgroundRepair?.some(c => c.decisionId === targetId))
         focused = true
         if (existsInQueue) {
           await publish(true)
@@ -2184,6 +2257,17 @@ export function createWorker(
           canvas = undefined
         }
         return counts(await publish(true))
+      })),
+      handlePanel('queue.takeoverRepair', ({ decisionId }) => serialize(async () => {
+        const id = str(decisionId)
+        if (!id || !snapshot.backgroundRepair?.some(c => c.decisionId === id)) {
+          throw new Error('该后台排障项已更新或已结案，请刷新查看')
+        }
+        state.takenOverDecisions ??= {}
+        state.takenOverDecisions[id] = clock()
+        focusedDecisionId = id
+        delete state.tailOrder['kernel/' + id]
+        return publishAction()
       })),
       handlePanel('canvas.openChat', ({ projectId, botName: targetBot, chatId: targetChatId }) => interact('canvas/chat', async () => {
         const owner = str(targetBot) === UT_BOT ? UT_BOT : bot

@@ -1100,7 +1100,86 @@ html.light {
 
 .model-actions { display: flex; align-items: center; gap: 8px; padding-top: 8px; flex-wrap: wrap }
 .model-footer { padding-top: 12px; border-top: 1px solid var(--line-soft); font-size: 12px; color: var(--muted) }
-.stall-status { padding: 7px 14px; border-bottom: 1px solid var(--line-soft); font-size: 11px; color: var(--muted) }
+.stall-status {
+  padding: 6px 0 10px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 11.5px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.stall-status-l { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap }
+.bg-repair-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  transition: background .12s ease, border-color .12s ease, color .12s ease;
+}
+.bg-repair-pill:hover:not(:disabled),
+.bg-repair-pill[aria-expanded="true"] {
+  background: var(--surface-2);
+  border-color: var(--line-strong);
+  color: var(--fg);
+}
+.bg-repair-drawer {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 10px 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.bg-repair-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.bg-repair-title { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--fg) }
+.bg-repair-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px }
+.bg-repair-card {
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: var(--bg);
+  padding: 10px 11px;
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.bg-repair-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap }
+.bg-repair-card-meta { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0 }
+.bg-repair-badge {
+  font-size: 11px;
+  color: var(--blue-fg);
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--blue) 12%, transparent);
+}
+.bg-repair-card-title { font-size: 13px; font-weight: 500; color: var(--fg); line-height: 1.42 }
+.bg-repair-card-sum { font-size: 12px; color: var(--muted); line-height: 1.5; white-space: pre-wrap }
+.bg-repair-card-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
+.escalated-tag {
+  font-size: 11px;
+  color: var(--amber-fg);
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--warn-bg);
+}
 .stall-list { margin-bottom: 12px }
 .stall-item { display: grid; gap: 3px; padding: 8px 12px; border-bottom: 1px solid var(--line-soft) }
 .stall-item:last-child { border-bottom: 0 }
@@ -1157,6 +1236,7 @@ const ui = {
   taskDraft: '',
   openRows: {},
   showArchived: false,
+  showBgRepair: false,
   loadId: 0,
   noticeTimer: null,
   modelEdits: {},
@@ -1181,49 +1261,192 @@ function cleanTitle(t) {
   return String(t || '').replace(/^\[[^\]]{1,40}\]\s*/, '').trim() || String(t || '');
 }
 
+function shortText(s, n) {
+  const chars = [...String(s || '')];
+  return chars.length <= n ? chars.join('') : chars.slice(0, n - 1).join('').trimEnd() + '…';
+}
+
+function extractMissingLeafName(text) {
+  const pathMatch = text.match(/['"]([A-Za-z]:\\[^'"]+|\/[^'"]+)['"]/) ||
+    text.match(/\b([A-Za-z]:\\[^\s)'"`,;]+|\/(?:Users|home|srv|var|tmp|opt|workspace|workspaces)\/[^\s)'"`,;]+)/);
+  if (!pathMatch) return '';
+  const parts = pathMatch[1].replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean);
+  const leaf = parts[parts.length - 1] || '';
+  if (!leaf || /^agent-kernel-verify-/i.test(leaf) || leaf.length > 32) return '';
+  return /^[a-z0-9._-]+$/i.test(leaf) ? leaf : '';
+}
+
+function translateEnvErrorLine(line) {
+  if (/Acceptance command could not complete/i.test(line) || /\b(?:ENOENT|EACCES|EPERM)\b/.test(line)) {
+    if (/ENOENT|no such file or directory/i.test(line)) {
+      const leaf = extractMissingLeafName(line);
+      return {
+        text: leaf
+          ? `离线验收环境缺少 ${leaf} 目录，导致构建脚本无法启动。`
+          : '离线验收环境缺少所需目录或文件，导致构建脚本无法启动。',
+        specific: true
+      };
+    }
+    if (/EACCES|EPERM|permission denied/i.test(line)) {
+      return { text: '离线验收环境权限不足，导致构建脚本无法启动。', specific: true };
+    }
+    if (/not recognized|command not found/i.test(line)) {
+      return { text: '离线验收环境缺少所需命令或工具链，导致验证无法启动。', specific: true };
+    }
+    return { text: '离线验收命令未能正常完成。', specific: false };
+  }
+  if (/^\s*(?:[-*•·]\s*)?Command\s+`?[^`\r\n]+`?\s+(?:exited|timed out|failed)/i.test(line) ||
+    /\bexited without a code\b|\bexited with code\s+\d+\b/i.test(line)) {
+    if (/timed out/i.test(line)) return { text: '离线验收命令执行超时，未能完成验证。', specific: false };
+    if (/exited without a code/i.test(line)) return { text: '离线构建或验收命令异常中断，未能正常完成。', specific: false };
+    return { text: '离线构建或验收命令执行失败，未通过验收。', specific: false };
+  }
+  if (/\b(?:dispatch_failed|start_failed)\b|failed to spawn|unable to start worker/i.test(line)) {
+    return { text: '执行端派单启动失败，后台环境未能拉起任务。', specific: true };
+  }
+  if (/\b(?:workspace_failed|worktree_failed)\b|git worktree add/i.test(line)) {
+    return { text: '任务工作区创建失败，执行环境尚未就绪。', specific: true };
+  }
+  if (/\b(?:ECONNREFUSED|ETIMEDOUT|ENOTFOUND|fetch failed)\b/i.test(line)) {
+    return { text: '后台服务或网络连接异常，导致验收流程未能继续。', specific: true };
+  }
+  return null;
+}
+
+function stripTechnicalArtifacts(line) {
+  return line
+    .replace(/^(?:[-*•·]\s*)?(?:分支|branch)\s*[:：]?\s*`[^`\r\n]*`?\s*[，,、。;；]?\s*/gi, '')
+    .replace(/(?:分支|branch)\s*[:：]?\s*`[^`\r\n]+`\s*[，,、;；]?/gi, '')
+    .replace(/(?:分支|branch)\s*[:：]?\s*`?[a-z0-9._-]+\/[a-z0-9._/-]*`?\s*[，,、;；]?/gi, '')
+    .replace(/(?:分支|branch)\s*[:：]?\s*`?(?:ak|kernel)[/-][^\s`，,。;；`]+`?\s*[，,、;；]?/gi, '')
+    .replace(/`?[a-z0-9._-]+\/(?:ak|kernel|feat|fix|chore|hotfix|task)[/-][^\s`，,。;；`]+`?\s*[，,、]?/gi, '')
+    .replace(/`?(?:ak|kernel)[/-][0-9a-z._/-]{4,}`?\s*[，,、]?/gi, '')
+    .replace(/(?:提交|commit)\s*[:：]?\s*`?[0-9a-f]{7,40}(?:\.{2,3}[0-9a-f]{7,40})?`?\s*[，,、;；]?/gi, '')
+    .replace(/`?\b[0-9a-f]{7,40}\.{2,3}[0-9a-f]{7,40}\b`?\s*[，,、;；]?/gi, '')
+    .replace(/`?\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`?/gi, '')
+    .replace(/`?\b[0-9a-f]{24,40}\b`?/gi, '')
+    .replace(/['"`]?[A-Za-z]:\\[^\s'"`),;，。]+['"`]?/g, '')
+    .replace(/['"`]?[A-Za-z]:\/[^\s'"`),;，。]+['"`]?/g, '')
+    .replace(/(?:^|[\s('"`])\/(?:Users|home|srv|var|tmp|opt|etc|mnt|root|app|workspace|workspaces)\/[^\s'"`),;，。]+['"`]?/g, ' ')
+    .replace(/\bCommand\s+`[^`\r\n]+`(?:\s+exited[^，。\r\n]*)?/gi, '')
+    .replace(/\bAcceptance command could not complete\b(?:\s*\([^)]*\))?/gi, '')
+    .replace(/\b(?:ENOENT|EACCES|EPERM|ECONNREFUSED|ETIMEDOUT|EISDIR|ENOTDIR|realpath)\b[:：]?/gi, '')
+    .replace(/\bexited (?:without a code|with code \d+)\b/gi, '')
+    .replace(/\b(?:gradlew\.bat|mvnw\.cmd|npm\.cmd|pnpm\.cmd|yarn\.cmd)\b[^\r\n，。]*/gi, '')
+    .replace(/\bREVIEW_DECISION\s*=\s*(?:REJECT|APPROVE)\b\s*/gi, '')
+    .replace(/(?:^|\s)[-*•]?\s*Reviewer\s*:\s*[\w.-]*/gi, ' ')
+    .replace(/[（(]\s*[，,、;；:：.\-]*\s*[)）]/g, '')
+    .replace(/`+/g, '')
+    .replace(/：\s*$/g, '')
+    .replace(/^[，,、;；\s]+/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 function formatKernelContext(cur) {
   const rawSummary = String(cur.summary || '').trim();
   if (cur.source !== 'kernel') return { summary: rawSummary, tech: null };
   if (cur.techDetails && cur.techDetails.raw) return { summary: rawSummary, tech: cur.techDetails };
-  if (!rawSummary) return { summary: '', tech: null };
-  const branchMatch = rawSummary.match(/(?:分支\s*)?`?((?:ak|kernel)[/-][0-9a-z._/-]{4,})`?/i);
-  const commitMatch = rawSummary.match(/(?:提交|commit)\s*`?([0-9a-f]{7,40})`?\b/i);
+  if (!rawSummary) return { summary: cur.backgroundRepairEscalated ? '后台已自动尝试排障仍未通过，建议暂停排查或结案。' : '', tech: null };
+  const branchMatch =
+    rawSummary.match(/(?:分支|branch)\s*[:：]?\s*`([^`\r\n]+)`/i) ||
+    rawSummary.match(/(?:分支|branch)\s*[:：]?\s*([a-z0-9._-]+\/[a-z0-9._/-]+|(?:ak|kernel)[/-][0-9a-z._/-]{4,})/i) ||
+    rawSummary.match(/`?((?:[a-z0-9._-]+\/)?(?:ak|kernel)[/-][0-9a-z._/-]{4,})`?/i);
+  const commitMatch =
+    rawSummary.match(/(?:提交|commit)\s*[:：]?\s*`?([0-9a-f]{7,40}(?:\.{2,3}[0-9a-f]{7,40})?)`?\b/i) ||
+    rawSummary.match(/`?\b([0-9a-f]{7,40}\.{2,3}[0-9a-f]{7,40})\b`?/i);
   const branch = branchMatch ? branchMatch[1] : '';
   const commit = commitMatch ? commitMatch[1] : '';
-  let stripped = Boolean(branch || commit);
-  const out = [];
+  let stripped = Boolean(branch || commit || cur.backgroundRepairEscalated);
+  const reasonLines = [];
+  let pendingGatePrefix = '';
+  let statusLine = '';
+  let hasSpecificEnvReason = false;
+  let genericEnvReason = '';
+  const pushReason = (text) => {
+    const clean = text.trim();
+    if (!clean || clean === '·') return;
+    if (!reasonLines.includes(clean)) reasonLines.push(clean);
+  };
   for (const rawLine of rawSummary.split(/\r?\n/)) {
     let line = rawLine.trim();
     if (!line) continue;
     const before = line;
-    if (/^(?:[-*•]\s*)?REVIEW_DECISION\s*=\s*(?:REJECT|APPROVE)\b.*$/i.test(line)) { stripped = true; continue; }
-    if (/^(?:[-*•]\s*)?Reviewer\s*:\s*[\w.-]+\s*$/i.test(line)) { stripped = true; continue; }
-    line = line
-      .replace(/^(?:[-*•]\s*)?分支\s*`?(?:ak|kernel)[/-][^\s`，,。`]+`?\s*[，,、]?\s*/gi, '')
-      .replace(/^(?:提交|commit)\s*`?[0-9a-f]{7,40}`?\s*[，,、]?\s*/gi, '')
-      .replace(/(?:分支\s*)?`?(?:ak|kernel)[/-][0-9a-f-]{8,}(?:-\d+)?`?\s*[，,、]?/gi, '')
-      .replace(/(?:提交|commit)\s*`?[0-9a-f]{12,40}`?\b\s*[，,、]?/gi, '')
-      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '')
-      .replace(/\b[0-9a-f]{24,40}\b/gi, '')
-      .replace(/^(?:[-*•]\s*)?cross_model_review\s*:\s*Cross-model reviewer rejected the candidate\.?\s*/i, '· 跨模型审查未通过：')
-      .replace(/^(?:[-*•]\s*)?cross_model_review\s*:\s*/i, '· 跨模型审查未通过：')
-      .replace(/^(?:[-*•]\s*)?source_test_refs\s*:\s*/i, '· 防作弊静态检查未通过：')
-      .replace(/^(?:[-*•]\s*)?clean_commands\s*:\s*/i, '· 离线构建或测试未通过：')
-      .replace(/^(?:[-*•]\s*)?protected_files\s*:\s*/i, '· 受保护测试或配置被改动：')
-      .replace(/^(?:[-*•]\s*)?sensitive_paths\s*:\s*/i, '· 敏感路径保护未通过：')
-      .replace(/^(?:[-*•]\s*)?new_commit\s*:\s*/i, '· 未检测到有效新提交：')
-      .replace(/\bREVIEW_DECISION\s*=\s*(?:REJECT|APPROVE)\b\s*/gi, '')
-      .replace(/(?:^|\s)[-*•]?\s*Reviewer\s*:\s*/gi, ' ')
-      .replace(/：\s*$/g, '')
-      .replace(/^[，,、;；\s]+/, '')
-      .replace(/\s{2,}/g, ' ')
-      .trim();
+    if (/^(?:[-*•·]\s*)?REVIEW_DECISION\s*=\s*(?:REJECT|APPROVE)\b.*$/i.test(line)) { stripped = true; continue; }
+    if (/^(?:[-*•·]\s*)?Reviewer\s*:\s*[\w.-]+\s*$/i.test(line)) { stripped = true; continue; }
+    const envTranslated = translateEnvErrorLine(line);
+    if (envTranslated) {
+      stripped = true;
+      if (envTranslated.specific) { hasSpecificEnvReason = true; pushReason(envTranslated.text); }
+      else if (!genericEnvReason) { genericEnvReason = envTranslated.text; }
+      continue;
+    }
+    let gatePrefix = '';
+    if (/^(?:[-*•·]\s*)?cross_model_review\s*:/i.test(line)) {
+      gatePrefix = '跨模型审查未通过';
+      line = line
+        .replace(/^(?:[-*•·]\s*)?cross_model_review\s*:\s*Cross-model reviewer rejected the candidate\.?\s*/i, '')
+        .replace(/^(?:[-*•·]\s*)?cross_model_review\s*:\s*/i, '');
+      stripped = true;
+    } else if (/^(?:[-*•·]\s*)?source_test_refs\s*:/i.test(line)) {
+      gatePrefix = '防作弊静态检查未通过';
+      line = line.replace(/^(?:[-*•·]\s*)?source_test_refs\s*:\s*/i, '');
+      stripped = true;
+    } else if (/^(?:[-*•·]\s*)?clean_commands\s*:/i.test(line)) {
+      gatePrefix = '离线构建或测试未通过';
+      line = line.replace(/^(?:[-*•·]\s*)?clean_commands\s*:\s*/i, '');
+      stripped = true;
+    } else if (/^(?:[-*•·]\s*)?protected_files\s*:/i.test(line)) {
+      gatePrefix = '受保护测试或配置被改动';
+      line = line.replace(/^(?:[-*•·]\s*)?protected_files\s*:\s*/i, '');
+      stripped = true;
+    } else if (/^(?:[-*•·]\s*)?sensitive_paths\s*:/i.test(line)) {
+      gatePrefix = '敏感路径保护未通过';
+      line = line.replace(/^(?:[-*•·]\s*)?sensitive_paths\s*:\s*/i, '');
+      stripped = true;
+    } else if (/^(?:[-*•·]\s*)?new_commit\s*:/i.test(line)) {
+      gatePrefix = '未检测到有效新提交';
+      line = line.replace(/^(?:[-*•·]\s*)?new_commit\s*:\s*/i, '');
+      stripped = true;
+    }
+    line = stripTechnicalArtifacts(line);
     if (line !== before) stripped = true;
-    if (line && line !== '·') out.push(line);
+    if (!gatePrefix && /^(?:已返工|返工次数保持|已重试)\s*\d+/.test(line)) {
+      statusLine = line;
+      continue;
+    }
+    if (line && !/[\u4e00-\u9fff]/.test(line)) {
+      stripped = true;
+      line = '';
+    }
+    if (gatePrefix) {
+      if (line) { pushReason(gatePrefix + '：' + line); pendingGatePrefix = ''; }
+      else { if (pendingGatePrefix) pushReason(pendingGatePrefix); pendingGatePrefix = gatePrefix; }
+      continue;
+    }
+    if (line) {
+      if (pendingGatePrefix) { pushReason(pendingGatePrefix + '：' + line); pendingGatePrefix = ''; }
+      else { pushReason(line); }
+    }
   }
-  if (!stripped) return { summary: rawSummary, tech: null };
+  if (pendingGatePrefix) pushReason(pendingGatePrefix);
+  if (!hasSpecificEnvReason && genericEnvReason) pushReason(genericEnvReason);
+  const rawLineCount = rawSummary.split(/\r?\n/).filter(l => l.trim()).length;
+  if (!stripped && rawLineCount <= 3) return { summary: rawSummary, tech: null };
+  const outLines = [];
+  const footerLine = cur.backgroundRepairEscalated
+    ? '后台已自动尝试排障仍未通过，建议暂停排查或结案。'
+    : statusLine;
+  const maxReasonLines = footerLine ? 2 : 3;
+  if (reasonLines.length <= maxReasonLines) {
+    for (const r of reasonLines) outLines.push(shortText(r, 160));
+  } else {
+    outLines.push(shortText(reasonLines[0], 160));
+    if (maxReasonLines >= 2) outLines.push(shortText(reasonLines.slice(1).join('；'), 220));
+  }
+  if (footerLine) outLines.push(footerLine);
   return {
-    summary: out.join('\n').trim() || '请结合下方技术细节确认下一步处理方式。',
+    summary: outLines.filter(Boolean).slice(0, 3).join('\n').trim() || '请结合下方技术细节确认下一步处理方式。',
     tech: { branch, commit, raw: rawSummary }
   };
 }
@@ -1696,6 +1919,7 @@ function renderQueueView(s) {
         <span class="dot ${dotCls}"></span>
         <span class="q-proj">${esc(cur.projectName)}</span>
         <span class="q-kind ${kindCls}">${kindText}</span>
+        ${cur.backgroundRepairEscalated ? '<span class="escalated-tag">自动排障已熔断</span>' : ''}
         ${sourceLabel(cur.source)}
         ${cur.source === 'bot' && cur.botName !== s.botName ? `<span class="meta-txt">${esc(cur.botName)} #${cur.number} · 前台接手</span>` : ''}
         <span class="meta-txt">${esc(relTime(cur.at))}</span>
@@ -2129,6 +2353,49 @@ async function updateModels(act, projectName) {
   });
 }
 
+function renderBackgroundRepairDrawer(s) {
+  const list = s && s.backgroundRepair || [];
+  if (!ui.showBgRepair || !list.length) return '';
+  const cardsHtml = list.map(c => {
+    const ctx = formatKernelContext(c);
+    const round = typeof c.reworkCount === 'number' ? c.reworkCount : 0;
+    const statusTxt = c.backgroundRepairDispatchedAt
+      ? `已交 UT 自动排障（第 ${round}/2 轮 · ${relTime(c.backgroundRepairDispatchedAt)}）`
+      : `已分流 UT 后台排障（第 ${round}/2 轮）`;
+    const techHtml = ctx.tech
+      ? `<details class="techDetails"><summary>查看技术细节</summary><div class="techDetails-body">
+          ${ctx.tech.branch ? `<div class="techDetails-kv"><span>分支：</span><code>${esc(ctx.tech.branch)}</code></div>` : ''}
+          ${ctx.tech.commit ? `<div class="techDetails-kv"><span>提交：</span><code>${esc(ctx.tech.commit)}</code></div>` : ''}
+          ${ctx.tech.raw ? `<pre class="techDetails-raw">${esc(ctx.tech.raw)}</pre>` : ''}
+        </div></details>`
+      : '';
+    return `<div class="bg-repair-card">
+      <div class="bg-repair-card-top">
+        <div class="bg-repair-card-meta">
+          <span class="dot blue"></span>
+          <span class="q-proj">${esc(c.projectName)}</span>
+          <span class="bg-repair-badge">${esc(c.envFaultLabel || '环境故障')}</span>
+          <span class="meta-txt">${esc(statusTxt)}</span>
+        </div>
+        <div class="bg-repair-card-acts">
+          <button type="button" class="btn xs" data-act="takeover-bg-repair" data-decision="${esc(c.decisionId)}" ${ui.busy ? 'disabled' : ''}>接管到待处理</button>
+          <button type="button" class="btn ghost xs" data-act="open-chat" data-source="kernel" ${ui.busy ? 'disabled' : ''}>对话 ↗</button>
+        </div>
+      </div>
+      <div class="bg-repair-card-title">${esc(cleanTitle(c.title))}</div>
+      ${ctx.summary ? `<div class="bg-repair-card-sum">${esc(ctx.summary)}</div>` : ''}
+      ${techHtml}
+    </div>`;
+  }).join('');
+  return `<section class="bg-repair-drawer" aria-label="后台排障中列表">
+    <div class="bg-repair-head">
+      <span class="bg-repair-title"><span class="dot blue"></span><span>后台排障中（已自动分流给 UT，超 2 轮将自动升回待处理）</span></span>
+      <button type="button" class="btn ghost xs" data-act="toggle-bg-repair">收起</button>
+    </div>
+    <div class="bg-repair-list">${cardsHtml}</div>
+  </section>`;
+}
+
 function render() {
   const root = document.getElementById('app');
   const prevScrollY = window.scrollY;
@@ -2165,6 +2432,13 @@ function render() {
   const patrol = s?.stallReport;
   const patrolStatus = patrol && (patrol.mode === 'off' ? '已关闭' :
     `${patrol.checkedAt ? '运行中' : '正在巡检'}${patrol.mode === 'dry-run' ? '（仅识别）' : ''}${patrol.errors ? ' · 部分检查未完成' : ''}`);
+  const bgCount = s ? (typeof s.backgroundRepairCount === 'number' ? s.backgroundRepairCount : (s.backgroundRepair ? s.backgroundRepair.length : 0)) : 0;
+  const bgPill = bgCount > 0
+    ? `<button type="button" class="bg-repair-pill" data-act="toggle-bg-repair" aria-expanded="${ui.showBgRepair}" ${ui.busy ? 'disabled' : ''}><span class="dot blue"></span><span>后台排障中 ${bgCount}</span></button>`
+    : '';
+  const statusBar = (patrolStatus || bgPill)
+    ? `<div class="stall-status"><div class="stall-status-l">${patrolStatus ? `<span>停工巡检：${patrolStatus}</span>` : ''}</div>${bgPill}</div>`
+    : '';
 
   root.innerHTML = `
     <header class="topbar">
@@ -2176,7 +2450,8 @@ function render() {
         <button type="button" class="btn icon-btn" data-act="refresh" title="刷新 (R)" aria-label="刷新" ${ui.busy ? 'disabled' : ''}>${REFRESH}</button>
       </div>
     </header>
-    ${patrolStatus ? `<div class="stall-status">停工巡检：${patrolStatus}</div>` : ''}
+    ${statusBar}
+    ${renderBackgroundRepairDrawer(s)}
     ${banners ? `<div class="banners">${banners}</div>` : ''}
     <div id="active-view">${body}</div>`;
 
@@ -2503,6 +2778,20 @@ document.addEventListener('click', (e) => {
     } else if (act === 'toggle-archived') {
       ui.showArchived = !ui.showArchived;
       render();
+    } else if (act === 'toggle-bg-repair') {
+      ui.showBgRepair = !ui.showBgRepair;
+      render();
+    } else if (act === 'takeover-bg-repair') {
+      const decisionId = actBtn.dataset.decision;
+      if (!decisionId) return;
+      void runAction(async () => {
+        const upd = await request('queue.takeoverRepair', { decisionId });
+        ui.showBgRepair = false;
+        ui.selectedTab = 'queue';
+        ui.returnTab = null;
+        await acceptUpdate(upd);
+        showNotice('已接管到待处理队列');
+      });
     }
     return;
   }
@@ -2612,6 +2901,7 @@ document.addEventListener('keydown', (e) => {
     if (ui.addingTaskFor) { ui.addingTaskFor = null; ui.taskDraft = ''; render(); return; }
     if (typing) { t.blur(); return; }
     if (ui.showFilter && !ui.query && ui.filter === 'all') { ui.showFilter = false; render(); return; }
+    if (ui.showBgRepair) { ui.showBgRepair = false; render(); return; }
     return;
   }
 
