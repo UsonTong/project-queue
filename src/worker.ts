@@ -563,7 +563,7 @@ export function createWorker(
           receipt.state = 'sent'
           receipt.at = clock()
           changed = true
-          orca.log('内核环境故障已自动分流 → ' + handoff.target + '（' + id + '）')
+          orca.log((card.backgroundKind ? '内核技术提问已分流代答 → ' : '内核环境故障已自动分流 → ') + handoff.target + '（' + id + '）')
         } catch (error) {
           const code = forwardErrorCode(error)
           if (!object(error).uncertain && !['runtime_timeout', 'runtime_unavailable', 'operation_unknown'].includes(code)) {

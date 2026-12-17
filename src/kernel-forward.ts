@@ -23,6 +23,7 @@ export function buildBackgroundRepairHandoff(card: QueueCard) {
   const rawParts = [card.techDetails?.rawQuestion, card.techDetails?.raw].filter((v): v is string => Boolean(v))
   const rawError = rawParts.filter((v, i) => !rawParts.some((other, j) => j !== i && other.includes(v))).join('\n\n')
     || card.summary || card.question || '内核未提供详细报错'
+  if (card.backgroundKind) return buildBackgroundAnswerHandoff(card, projectLabel, rawError)
   const subject = `[内核环境故障自动排障] ${short(card.projectName, 36)} · ${short(card.title, 64)}`
   const lines = [
     `项目：${projectLabel}`,
@@ -36,6 +37,30 @@ export function buildBackgroundRepairHandoff(card: QueueCard) {
     `问题：${card.question}`,
     `原始技术报错：\n${short(rawError, 1800)}`,
     '请 bot:UT 在后台自动定位并修复该内核环境/派单故障，完成后通过内核接口重跑验收或推进任务；无需打扰主人。'
+  ]
+  return { target: UT_REPAIR_TARGET, sender: PLUGIN_SENDER, subject, body: lines.join('\n') }
+}
+
+/** v1.0.3: worker questions and cards not fit for the owner queue are answered by bot:UT via the kernel API. */
+function buildBackgroundAnswerHandoff(card: QueueCard, projectLabel: string, rawError: string) {
+  const decisionId = card.decisionId || card.eventId
+  const reason = card.backgroundLabel || 'Worker 技术提问'
+  const subject = `[内核技术提问代答] ${short(card.projectName, 36)} · ${short(card.title, 64)}`
+  const options = card.replies.map((r, i) => `${i + 1}. ${r.label}`)
+  const lines = [
+    `项目：${projectLabel}`,
+    `projectId：${card.projectId || '未知'}`,
+    `taskId：${card.taskId || '无'}`,
+    `decisionId：${decisionId}`,
+    ...(card.techDetails?.dispatchId ? [`dispatchId：${card.techDetails.dispatchId}`] : []),
+    `任务标题：${card.title}`,
+    `分流原因：${reason}（不进主人待处理队列）`,
+    `问题：${card.techDetails?.rawQuestion || card.question}`,
+    options.length ? `可选项：\n${options.join('\n')}` : '可选项：无（直接写答复文本）',
+    `原始上下文：\n${short(rawError, 1800)}`,
+    `请 bot:UT 在后台判断并作答：POST /api/decisions/${encodeURIComponent(decisionId)}/answer，body 为 {"answer":"..."}` +
+      '（有选项时回复选项原文或编号）。作答后这张卡会自动结案。',
+    '如果这其实是需要主人拍板的业务取舍或安全红线，不要自行决定：请在 bot:项目 主聊天里用一句人话加至少 2 个选项向主人提问。'
   ]
   return { target: UT_REPAIR_TARGET, sender: PLUGIN_SENDER, subject, body: lines.join('\n') }
 }

@@ -222,3 +222,51 @@ export function reviewGoal(cleanTitle: string, specGoal = ''): string {
   const body = specFirst && CJK.test(specFirst) ? specFirst : title
   return body ? cap(`这个任务要做的是：${body.replace(/[。.]$/, '')}`, 90) : ''
 }
+
+// v1.0.3 addendum: owner-queue readiness. Cards whose headline/blocker still look technical go to bot:UT.
+const TECH_KEYWORD_RE = /(?<![A-Za-z])(?:protected_files|sensitive_paths|source_test_refs|clean_commands|unverified|npm|npx|pnpm|yarn|build|gradlew?|tsc|node_modules|stack ?trace|exit code|stderr|stdout)(?![A-Za-z])/i
+const TECH_IDENT_RE = /(?<![\w])(?:[a-z]+[A-Z]\w*|[A-Z][a-z0-9]+[A-Z]\w*|[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*){2,})(?![\w])/
+const DOTFILE_RE = /(?:^|[\s、，,（(“"'`])\.(?:npmrc|env|gitignore|gitattributes|editorconfig|prettierrc|eslintrc|nvmrc|yarnrc)\b/i
+const ABS_PATH_RE = /[A-Za-z]:[\\/]|(?:^|\s)\/(?:Users|home|srv|var|tmp|opt|etc|mnt|root|app|workspace)\//
+
+export const OWNER_TITLE_MAX = 60
+
+export function technicalFeatures(text: string): string[] {
+  const s = String(text || '')
+  const hits: string[] = []
+  FILE_RE.lastIndex = 0
+  if (FILE_RE.test(s)) hits.push('文件路径或扩展名')
+  FILE_RE.lastIndex = 0
+  if (DOTFILE_RE.test(s) || ABS_PATH_RE.test(s)) hits.push('文件路径或扩展名')
+  if (TECH_IDENT_RE.test(s)) hits.push('代码标识符')
+  if (TECH_KEYWORD_RE.test(s)) hits.push('技术关键词')
+  return [...new Set(hits)]
+}
+
+export type OwnerTriage = { divert: boolean; kind: '' | 'worker_question' | 'no_options' | 'technical'; label: string; reasons: string[] }
+
+/**
+ * Deterministic gate for kernel cards that are not environment faults.
+ * Owner-reserved: verification_failed with ≥2 options (already rewritten into plain language), plan_clarification,
+ * and red-line / hard-deny safety decisions with ≥2 options (their text is cleaned with stripCodeNames instead).
+ */
+export function triageOwnerCard(input: { kind: string; options: number; headline: string; blocker: string; ownerReserved?: boolean }): OwnerTriage {
+  const kind = String(input.kind || '')
+  if (kind === 'worker_question') return { divert: true, kind: 'worker_question', label: 'Worker 技术提问', reasons: ['worker 提问'] }
+  if (kind === 'plan_clarification') return { divert: false, kind: '', label: '', reasons: [] }
+  // Safety red lines / hard-deny are the owner's call; never let a background bot decide them.
+  if (input.ownerReserved && input.options >= 2) return { divert: false, kind: '', label: '', reasons: [] }
+  if (kind === 'verification_failed' && input.options >= 2) return { divert: false, kind: '', label: '', reasons: [] }
+  if (input.options < 2) return { divert: true, kind: 'no_options', label: '缺少可点选项', reasons: [`只有 ${input.options} 个选项`] }
+  const reasons = [...technicalFeatures(input.headline), ...technicalFeatures(input.blocker)]
+  if ([...String(input.headline || '')].length > OWNER_TITLE_MAX) reasons.push(`标题超过 ${OWNER_TITLE_MAX} 字`)
+  if (reasons.length) return { divert: true, kind: 'technical', label: '含技术细节', reasons: [...new Set(reasons)] }
+  return { divert: false, kind: '', label: '', reasons: [] }
+}
+
+export const OWNER_RESERVED_RE = /AGENTS\.md|红线|hard_?deny|安全审查/i
+
+/** Line-preserving code-name cleanup for owner-reserved cards. */
+export function humanizeLines(text: string): string {
+  return String(text || '').split('\n').map(line => stripCodeNames(line) || line).join('\n')
+}

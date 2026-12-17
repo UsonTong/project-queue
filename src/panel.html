@@ -2651,9 +2651,13 @@ function renderBackgroundRepairDrawer(s) {
     const qInfo = formatKernelQuestion(c);
     const ctx = formatKernelContext(c, qInfo);
     const round = typeof c.reworkCount === 'number' ? c.reworkCount : 0;
-    const statusTxt = c.backgroundRepairDispatchedAt
-      ? `已交 UT 自动排障（第 ${round}/2 轮 · ${relTime(c.backgroundRepairDispatchedAt)}）`
-      : `已分流 UT 后台排障（第 ${round}/2 轮）`;
+    const statusTxt = c.backgroundKind
+      ? (c.backgroundRepairDispatchedAt
+        ? `后台处理中 · 已交 UT 代答（${relTime(c.backgroundRepairDispatchedAt)}）`
+        : '后台处理中 · 正在交给 UT')
+      : c.backgroundRepairDispatchedAt
+        ? `已交 UT 自动排障（第 ${round}/2 轮 · ${relTime(c.backgroundRepairDispatchedAt)}）`
+        : `已分流 UT 后台排障（第 ${round}/2 轮）`;
     const techHtml = renderTechDetails(ctx.tech);
     const bodySum = ctx.summary || (qInfo.translated ? qInfo.question : '');
     return `<div class="bg-repair-card">
@@ -2661,7 +2665,7 @@ function renderBackgroundRepairDrawer(s) {
         <div class="bg-repair-card-meta">
           <span class="dot blue"></span>
           <span class="q-proj">${esc(c.projectName)}</span>
-          <span class="bg-repair-badge">${esc(c.envFaultLabel || '环境故障')}</span>
+          <span class="bg-repair-badge">${esc(c.backgroundLabel || c.envFaultLabel || '环境故障')}</span>
           <span class="meta-txt">${esc(statusTxt)}</span>
         </div>
         <div class="bg-repair-card-acts">

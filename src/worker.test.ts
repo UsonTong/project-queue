@@ -2734,3 +2734,68 @@ test('v1.0.2 增补：三段式前因后果卡（内核卡 + Bot 待办卡 goal/
   assert.equal(bareBot.contextSummary.goal, '裸 Bot 待办无历史节点')
   assert.deepEqual(bareBot.contextSummary.timeline, [])
 })
+
+test('v1.0.3 增补：worker_question 走后台分流交给 bot:UT（去重、不刷 bot:项目），UT 经内核作答后自动结案', async () => {
+  const kernel = fakeKernel()
+  const game1 = JSON.parse(readFileSync(new URL('./fixtures/game1-worker-question.json', import.meta.url), 'utf8'))
+  kernel.decisions.splice(0, kernel.decisions.length,
+    { ...game1, projectId: 'k-alpha', taskId: '正在施工', createdAt: 400 },
+    {
+      id: 'dec-owner-plain', projectId: 'k-alpha', taskId: null, kind: 'decide', title: '发布窗口',
+      question: '今晚还是明早发布？', contextMd: '测试已经通过。', options: ['今晚发布', '明早发布'],
+      recommendedOption: '今晚发布', status: 'open', answerText: null, answeredAt: null, createdAt: 410
+    }
+  )
+  const utHandoffs: string[][] = []
+  const toFrontBot: string[][] = []
+  const host = mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } })
+  const runCli = async (args: string[]): Promise<Row> => {
+    if (args[0] === 'orchestration' && args[1] === 'send' && args.includes('bot:UT') && args.includes('handoff')) {
+      utHandoffs.push(args)
+      return { messageId: 'msg_ut_' + utHandoffs.length }
+    }
+    if ((args[0] === 'agent' && args[1] === 'send') || (args[0] === 'orchestration' && args.includes('bot:项目'))) toFrontBot.push(args)
+    if (args[0] === 'repo') return { repos: [] }
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    if (args[1] === 'item') return { items: [] }
+    return { messageId: 'msg_check' }
+  }
+  let worker = await mountWorker(createTestWorker(runCli, { kernelFetch: kernel.fetcher }), { host })
+  try {
+    const view = await worker.request('queue.getState', { tab: 'queue' })
+    assert.deepEqual(view.activeQueue.map(c => c.decisionId), ['dec-owner-plain'])
+    assert.equal(view.backgroundRepairCount, 1)
+    assert.equal(view.backgroundRepair[0].decisionId, game1.id)
+    assert.equal(view.backgroundRepair[0].backgroundKind, 'worker_question')
+
+    assert.equal(utHandoffs.length, 1)
+    const subject = utHandoffs[0][utHandoffs[0].indexOf('--subject') + 1]
+    const body = utHandoffs[0][utHandoffs[0].indexOf('--body') + 1]
+    assert.match(subject, /^\[内核技术提问代答\]/)
+    assert.match(body, new RegExp('decisionId：' + game1.id))
+    assert.match(body, new RegExp('POST /api/decisions/' + game1.id + '/answer'))
+    assert.match(body, /分流原因：Worker 技术提问（不进主人待处理队列）/)
+    assert.match(body, /可选项：无/)
+    assert.match(body, /protected_files/)
+    assert.deepEqual(toFrontBot, [])
+
+    // 去重：反复刷新与重启都不重发
+    await worker.request('queue.refresh')
+    await worker.deactivate()
+    worker = await mountWorker(createTestWorker(runCli, { kernelFetch: kernel.fetcher }), { host })
+    await worker.request('queue.refresh')
+    assert.equal(utHandoffs.length, 1)
+
+    // UT 通过内核作答后，卡片从后台列表消失（自动结案）
+    kernel.decisions[0].status = 'answered'
+    await worker.request('queue.refresh')
+    const after = await worker.request('queue.getState', { tab: 'queue' })
+    assert.equal(after.backgroundRepairCount, 0)
+    assert.deepEqual(after.activeQueue.map(c => c.decisionId), ['dec-owner-plain'])
+    assert.deepEqual(toFrontBot, [])
+  } finally {
+    await worker.deactivate()
+    kernel.cleanup()
+  }
+})

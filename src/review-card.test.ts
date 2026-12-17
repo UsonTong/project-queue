@@ -179,3 +179,67 @@ test('v1.0.3 面板：H2 卡展示推荐标签与后果，点「再派一轮返�
   assert.equal(sent?.responseText, card.replies[reworkIndex].answer)
   assert.match(String(sent?.responseText), /^再派一轮返工：[\s\S]*1\. 抢单超载风险[\s\S]*2\. 真实执行路径没有测试/)
 })
+
+// ---------------------------------------------------------------------------
+// v1.0.3 addendum: worker 技术提问与不合格卡一律分流给 bot:UT，不进主人队列
+// ---------------------------------------------------------------------------
+const game1 = JSON.parse(readFileSync(join(here, 'fixtures', 'game1-worker-question.json'), 'utf8')) as KernelDecision
+
+function snapshotFor(decisions: KernelDecision[]) {
+  const projectIds = [...new Set(decisions.map(d => d.projectId))]
+  return aggregate(
+    { repos: [], worktrees: [], chats: [{ id: 'home', home: true }], items: [] },
+    localState(), Math.max(...decisions.map(d => d.createdAt)) + 60_000, () => true, '项目', true, DEFAULT_GROUPS, {}, 2, [],
+    { useBots: false, kernel: { complete: true, numberFor: () => -1, ledger: {
+      projects: projectIds.map(id => ({ id, name: id, repoPath: '/repos/' + id, status: 'active', createdAt: 1, updatedAt: 1 })),
+      tasks: [], decisions } } }
+  ).snapshot
+}
+
+const noOptions: KernelDecision = {
+  ...h2, id: 'decide-no-options', kind: 'decide', title: '[halo-sfc] 待决策：发布窗口', question: '今晚要发布吗？',
+  contextMd: '运营希望今晚发版。', options: [], recommendedOption: null, createdAt: h2.createdAt + 1
+}
+const filePathTitle: KernelDecision = {
+  ...h2, id: 'decide-file-path', kind: 'decide', title: '[game1] 待决策：构建脚本',
+  question: '要不要把 scripts/run.ts 的入口改成 build.mjs？', contextMd: '两种方案都能跑。',
+  options: ['改', '不改'], recommendedOption: null, createdAt: h2.createdAt + 2
+}
+const haloWorkerQuestion: KernelDecision = {
+  id: 'ask-msg_494df2d6cab0', projectId: 'halo-sfc', taskId: 'task-halo-q', kind: 'worker_question',
+  title: '[halo-sfc] worker 提问：修复：本地中控版断开中控后，一打开 App 就被试用开关关掉（表现为「顺路识别」闪退）',
+  contextMd: '任务 task-halo-q 的 worker（codex，dispatch ctx_9fc6df9adfaa）提问。',
+  question: '验收要求新增单测，但固定规则禁止改动测试目录及同次交付生产与测试文件。是否按固定规则仅交付生产修复，由独立测试任务补回环覆盖？当前 Linux 环境没有 PowerShell、JDK、Gradle 缓存或挂载的 Windows 工具链，Android 构建需由内核复验。',
+  options: [], recommendedOption: null, status: 'open', answerText: null, answeredAt: null, createdAt: h2.createdAt + 3
+}
+const plainDecide: KernelDecision = {
+  ...h2, id: 'decide-plain', kind: 'decide', title: '[halo-sfc] 待决策：发布窗口', question: '今晚还是明早发布？',
+  contextMd: '运营希望尽快上线，测试已经通过。', options: ['今晚发布', '明早发布'], recommendedOption: '今晚发布', createdAt: h2.createdAt + 4
+}
+
+test('v1.0.3 增补：game1 worker 提问、无选项卡、标题含文件路径卡都分流给 UT；H2 返工满上限卡仍进主人队列且是人话加推荐', () => {
+  const s = snapshotFor([game1, haloWorkerQuestion, noOptions, filePathTitle, h2, plainDecide])
+  const queued = s.activeQueue.map(c => c.decisionId).sort()
+  const background = (s.backgroundRepair ?? []).map(c => c.decisionId).sort()
+  assert.deepEqual(queued, [h2.id, 'decide-plain'].sort())
+  assert.deepEqual(background, [game1.id, haloWorkerQuestion.id, 'decide-file-path', 'decide-no-options'].sort())
+
+  const bg = new Map((s.backgroundRepair ?? []).map(c => [c.decisionId, c]))
+  assert.equal(bg.get(game1.id)?.backgroundKind, 'worker_question')
+  assert.equal(bg.get(game1.id)?.backgroundLabel, 'Worker 技术提问')
+  assert.equal(bg.get(haloWorkerQuestion.id)?.backgroundKind, 'worker_question')
+  assert.equal(bg.get('decide-no-options')?.backgroundKind, 'no_options')
+  assert.equal(bg.get('decide-file-path')?.backgroundKind, 'technical')
+
+  // 进主人队列的卡：标题 ≤60 字、无代码名、至少 2 个选项
+  for (const card of s.activeQueue) {
+    assert.ok([...card.question].length <= 60, card.question)
+    assert.ok(card.replies.length >= 2)
+    assert.doesNotMatch(card.question + '\n' + card.contextSummary!.blocker, CODE_NAME_RE)
+  }
+  const h2Card = s.activeQueue.find(c => c.decisionId === h2.id)!
+  assert.match(h2Card.contextSummary!.blocker, /^审查驳回：代码有 2 处必须修/)
+  assert.equal(h2Card.replies.find(r => r.recommended)?.label, '再派一轮返工')
+  // 项目卡片计数只算主人队列
+  assert.ok(s.projects.every(p => p.activeNeedsYouCount <= 2))
+})

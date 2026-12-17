@@ -1,6 +1,6 @@
 import type { BackgroundRepairReceipt, BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueContextSummary, QueueLocalState, QueueTechDetails, QueueTimelineStep, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
 import type { KernelDecision, KernelLedger, KernelTask } from './kernel-client'
-import { applyReviewRecommendation, buildReviewBlocker, extractReviewFindings, reviewGoal } from './review-card'
+import { applyReviewRecommendation, buildReviewBlocker, extractReviewFindings, reviewGoal, humanizeLines, OWNER_RESERVED_RE, triageOwnerCard } from './review-card'
 
 export type Row = Record<string, unknown>
 export type Sources = { repos: Row[]; items: Row[]; chats: Row[]; worktrees: Row[] }
@@ -1102,7 +1102,23 @@ function mergeKernel(
       ...(dispatched?.state === 'sent' ? { backgroundRepairDispatchedAt: dispatched.at } : {}),
       ...kernelQuestion(decision, env, linkedTask, typeof decision.taskId === 'string' ? taskEvents?.get(decision.taskId) : undefined, now)
     }
-    if (env.shouldDivert && !takenOver) {
+    // v1.0.3 addendum: env faults keep their own round/circuit rules; every other kernel card must be
+    // plain language with ≥2 options to reach the owner, otherwise it goes to bot:UT in the background.
+    const ownerReserved = OWNER_RESERVED_RE.test([decision.title, decision.question, decision.contextMd].map(str).join('\n'))
+    const triage = env.isEnvFault ? undefined : triageOwnerCard({
+      kind: str(decision.kind), options: card.replies.length, ownerReserved,
+      headline: card.question, blocker: card.contextSummary?.blocker || card.summary || ''
+    })
+    if (triage && !triage.divert && ownerReserved && str(decision.kind) !== 'verification_failed') {
+      card.question = humanizeLines(card.question)
+      card.summary = humanizeLines(card.summary)
+      if (card.contextSummary) card.contextSummary.blocker = humanizeLines(card.contextSummary.blocker)
+    }
+    if (triage?.divert) {
+      card.backgroundKind = triage.kind as NonNullable<QueueCard['backgroundKind']>
+      card.backgroundLabel = triage.label
+    }
+    if ((env.shouldDivert || triage?.divert) && !takenOver) {
       backgroundRepair.push(card)
     } else {
       project.activeNeedsYouCount++

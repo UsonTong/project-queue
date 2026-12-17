@@ -80,6 +80,9 @@ export type QueueCard = ItemSummary & {
   reworkCount?: number
   backgroundRepairEscalated?: boolean
   backgroundRepairDispatchedAt?: number
+  /** v1.0.3: non-env cards diverted to bot:UT (worker_question / no options / technical text). */
+  backgroundKind?: 'worker_question' | 'no_options' | 'technical'
+  backgroundLabel?: string
 }
 
 export type Project = {

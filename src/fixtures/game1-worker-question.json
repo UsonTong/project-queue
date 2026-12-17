@@ -1,0 +1,16 @@
+{
+  "_note": "Hand-written from the v1.0.3 addendum description (the original game1 card is not in the kernel event log): kernel worker_question, raw technical text as title, no options.",
+  "id": "ask-msg_game1a7c3e91",
+  "projectId": "game1",
+  "taskId": "task-game1-build-7",
+  "kind": "worker_question",
+  "title": "[game1] worker 提问：受保护文件 scripts/run.ts、build.mjs 与 .npmrc 被验收要求改动，但 protected_files 规则禁止修改；npm run build 在 unverified 状态下无法通过，是否允许放开保护或改走其他方案？",
+  "contextMd": "任务 task-game1-build-7 的 worker（codex，dispatch ctx_5b0e7d2c41aa）提问。\n\nprotected_files 冲突：scripts/run.ts、build.mjs、.npmrc",
+  "question": "验收命令要求改 scripts/run.ts 的启动参数并在 build.mjs 里加 --minify，同时 .npmrc 里的 registry 需要换源才能装依赖。但 protected_files 覆盖了这三个文件，npm run build 现在是 unverified。要放开保护吗？",
+  "options": [],
+  "recommendedOption": null,
+  "status": "open",
+  "answerText": null,
+  "answeredAt": null,
+  "createdAt": 1797480000000
+}
