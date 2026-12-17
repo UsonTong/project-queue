@@ -7,7 +7,7 @@ import { join } from 'node:path'
 // @ts-ignore Node built-in
 import { randomUUID } from 'node:crypto'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { aggregate, classifyKernelEnvFault, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources, formatKernelDecisionContext, localState, parseProjectConfig, parseProjectGroups, parseQuestion } from './queue-core'
+import { aggregate, classifyKernelEnvFault, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources, formatKernelDecisionContext, formatKernelDecisionQuestion, localState, parseProjectConfig, parseProjectGroups, parseQuestion } from './queue-core'
 import type { Row } from './queue-core'
 import { createWorker, loadBotMeta, loadModelConfig, loadProjectConfig, loadProjectGroups, resolveOrcaCli, saveModelConfig, saveProjectArchived, saveProjectStage } from './worker'
 import { fixture, scenarios } from './test-fixture'
@@ -2471,4 +2471,149 @@ test('v1.0.1 真实脏样本清洗：根治分支截断乱码、零反引号/路
   assert.equal(halo.techDetails?.branch, 'UsonTong/ak-halo-9012')
   assert.equal(halo.techDetails?.commit, 'a7fef90..164216b')
   assert.equal(halo.techDetails?.raw, haloRaw)
+})
+
+test('v1.0.2 真实漏网样本 worker_escalation 运行时告警自动分流给 bot:UT 并去重、标题转中文、零留空与 dispatch ctx_ 外泄、不误拦中文业务提问', async () => {
+  const realSample = {
+    id: 'ask-msg_stop_6f631759f81ae6d8e845b79e',
+    projectId: 'aigc-canvas-studio',
+    taskId: '59413254-6c29-4e96-a2d9-ced97a401e79',
+    kind: 'worker_escalation',
+    title: '[aigc-canvas-studio] worker 提问：T1: AI 对话「闲聊/咨询秒回快路径」（2~4 秒直回，创作任务无缝切完整工具链）',
+    contextMd: '任务 59413254-6c29-4e96-a2d9-ced97a401e79 的 worker（antigravity，dispatch ctx_74d9e791365a）请求处理。\n\nWorker has made no progress',
+    question: 'Worker structworker_700e61c6-eaff-4884-995f-fb80af0bad9e has made no progress on task "T1: AI 对话「闲聊/咨询秒回快路径」（2~4 秒直回，创作任务无缝切完整工具链） [59413254-6c29-4e96-a2d9-ced97a40..." (task_64b74b0567dc) for 10 min. It may be waiting on a slow reply, stuck on a tool, or the machine may be busy. It is still running; nothing was stopped.',
+    options: [] as string[],
+    recommendedOption: null,
+    status: 'open',
+    answerText: null,
+    answeredAt: null,
+    createdAt: 200
+  }
+  const bizEscalation = {
+    id: 'ask-msg_biz_chinese_001',
+    projectId: 'aigc-canvas-studio',
+    taskId: '59413254-6c29-4e96-a2d9-ced97a401e79',
+    kind: 'worker_escalation',
+    title: '[aigc-canvas-studio] worker 提问：T1: AI 对话快路径',
+    contextMd: '任务 59413254-6c29-4e96-a2d9-ced97a401e79 的 worker（antigravity，dispatch ctx_74d9e791365a）请求处理。\n\n需要在闲聊快路径与历史落库策略之间拍板。',
+    question: '闲聊秒回快路径是否允许异步写入对话历史表，避免阻塞首字输出？',
+    options: ['允许异步写库', '保持同步写库'],
+    recommendedOption: '允许异步写库',
+    status: 'open',
+    answerText: null,
+    answeredAt: null,
+    createdAt: 210
+  }
+
+  // 1. Pure classifier checks: real runtime sample diverts (rework 0/1/2), circuit-trips at >=3; Chinese business question never diverts
+  const clsNoTask = classifyKernelEnvFault(realSample)
+  assert.equal(clsNoTask.isEnvFault, true)
+  assert.equal(clsNoTask.shouldDivert, true)
+  assert.equal(clsNoTask.circuitTripped, false)
+  assert.equal(clsNoTask.reworkCount, 0)
+
+  const clsTripped = classifyKernelEnvFault(realSample, {
+    id: realSample.taskId, projectId: 'aigc-canvas-studio', title: 'T1',
+    status: 'needs_decision', priority: 1, queueOrder: 1, createdAt: 1, updatedAt: 2, reworkCount: 3
+  })
+  assert.equal(clsTripped.isEnvFault, true)
+  assert.equal(clsTripped.shouldDivert, false)
+  assert.equal(clsTripped.circuitTripped, true)
+
+  const clsBiz = classifyKernelEnvFault(bizEscalation)
+  assert.equal(clsBiz.isEnvFault, false)
+  assert.equal(clsBiz.shouldDivert, false)
+
+  // Verify other Orca runtime alert variants and question translator
+  assert.equal(classifyKernelEnvFault({ ...realSample, question: "Worker structworker_abc couldn't start: ENOENT", contextMd: 'startFailed' }).shouldDivert, true)
+  assert.equal(classifyKernelEnvFault({ ...realSample, question: 'Worker structworker_abc stopped on an error', contextMd: '' }).shouldDivert, true)
+  assert.equal(classifyKernelEnvFault({ ...realSample, question: 'The dispatch preamble was not delivered to the worker', contextMd: '' }).shouldDivert, true)
+  assert.equal(classifyKernelEnvFault({ ...realSample, question: 'Worker lost track of its models', contextMd: '' }).shouldDivert, true)
+
+  const qNoProgress = formatKernelDecisionQuestion(realSample.question)
+  assert.equal(qNoProgress.translated, true)
+  assert.equal(qNoProgress.question, '后台执行超过 10 分钟暂无新输出，正在核查是否卡住')
+  assert.equal(qNoProgress.rawQuestion, realSample.question)
+  assert.equal(formatKernelDecisionQuestion("Worker structworker_1 couldn't start (startFailed)").question, '后台 Worker 启动失败，需重试拉起')
+  assert.equal(formatKernelDecisionQuestion('Worker structworker_1 stopped on an error: exit code 1').question, '后台 Worker 运行中断，需排查原因')
+  assert.equal(
+    formatKernelDecisionQuestion('Worker structworker_999 failed during dispatch on task_deadbeef: Error: ECONNREFUSED').question,
+    '后台任务触发系统运行异常，详情见技术细节'
+  )
+  assert.equal(formatKernelDecisionQuestion(bizEscalation.question).translated, false)
+
+  // 2. End-to-end worker test with real sample + genuine Chinese business escalation
+  const kernel = fakeKernel()
+  kernel.projects.splice(0, kernel.projects.length, kernel.project('aigc-canvas-studio', 'aigc-canvas-studio', '/repos/aigc-canvas-studio'))
+  kernel.tasks.splice(0, kernel.tasks.length, {
+    id: realSample.taskId, projectId: 'aigc-canvas-studio',
+    title: 'T1: AI 对话「闲聊/咨询秒回快路径」（2~4 秒直回，创作任务无缝切完整工具链）',
+    status: 'needs_decision', priority: 1, queueOrder: 1, createdAt: 100, updatedAt: 200
+  })
+  kernel.decisions.splice(0, kernel.decisions.length, realSample as unknown as typeof kernel.decisions[number], bizEscalation)
+
+  const utHandoffs: string[][] = []
+  const host = mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } })
+  const runCli = async (args: string[]): Promise<Row> => {
+    if (args[0] === 'orchestration' && args[1] === 'send' && args.includes('bot:UT') && args.includes('handoff')) {
+      utHandoffs.push(args)
+      return { messageId: 'msg_ut_v102_' + utHandoffs.length }
+    }
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    return { messageId: 'msg_check' }
+  }
+
+  let worker = await mountWorker(createTestWorker(runCli, { kernelFetch: kernel.fetcher }), { host })
+  try {
+    const view = await worker.request('queue.getState', { tab: 'queue' })
+    // Only the genuine Chinese business question enters the main active queue
+    assert.equal(view.activeCount, 1)
+    assert.equal(view.activeQueue[0].decisionId, 'ask-msg_biz_chinese_001')
+    assert.equal(view.activeQueue[0].question, bizEscalation.question)
+    assert.match(view.activeQueue[0].summary, /需要在闲聊快路径与历史落库策略之间拍板/)
+    assert.ok(!/任务\s*的\s*worker|dispatch\s*ctx_|ctx_74d9e791365a/i.test(view.activeQueue[0].summary))
+    assert.equal(view.activeQueue[0].techDetails?.dispatchId, 'ctx_74d9e791365a')
+    assert.equal(view.activeQueue[0].techDetails?.agent, 'antigravity')
+    assert.equal(view.activeQueue[0].techDetails?.taskId, '59413254-6c29-4e96-a2d9-ced97a401e79')
+
+    // Real sample is diverted into backgroundRepair and NOT in activeQueue
+    assert.equal(view.backgroundRepairCount, 1)
+    assert.equal(view.backgroundRepair.length, 1)
+    const diverted = view.backgroundRepair[0]
+    assert.equal(diverted.decisionId, 'ask-msg_stop_6f631759f81ae6d8e845b79e')
+    assert.ok(view.activeQueue.every(c => c.decisionId !== realSample.id))
+
+    // Card headline is pure Chinese without structworker_ / task_ / has made no progress
+    assert.equal(diverted.question, '后台执行超过 10 分钟暂无新输出，正在核查是否卡住')
+    assert.ok(!/structworker_|task_|has made no progress/i.test(diverted.question))
+
+    // Card body has NO "任务 的 worker" and NO "dispatch ctx_"
+    assert.ok(!/任务\s*的\s*worker|dispatch\s*ctx_|ctx_74d9e791365a/i.test(diverted.summary))
+    assert.match(diverted.summary, /后台 Worker 长时间暂无新输出，正在核查是否卡住/)
+
+    // Full original English question & dispatch ctx_74d9e791365a preserved in techDetails
+    assert.equal(diverted.techDetails?.rawQuestion, realSample.question)
+    assert.equal(diverted.techDetails?.dispatchId, 'ctx_74d9e791365a')
+    assert.equal(diverted.techDetails?.agent, 'antigravity')
+    assert.equal(diverted.techDetails?.taskId, '59413254-6c29-4e96-a2d9-ced97a401e79')
+    assert.ok(diverted.techDetails?.raw.includes(realSample.question))
+    assert.ok(diverted.techDetails?.raw.includes('dispatch ctx_74d9e791365a'))
+
+    // Deduplicated handoff sent exactly once to bot:UT with full technical details
+    assert.equal(utHandoffs.length, 1)
+    const handoffBody = utHandoffs[0][utHandoffs[0].indexOf('--body') + 1]
+    assert.match(handoffBody, /decisionId：ask-msg_stop_6f631759f81ae6d8e845b79e/)
+    assert.match(handoffBody, /dispatchId：ctx_74d9e791365a/)
+    assert.ok(handoffBody.includes('structworker_700e61c6-eaff-4884-995f-fb80af0bad9e'))
+
+    // Refresh & worker restart must NOT duplicate bot:UT notifications
+    await worker.request('queue.refresh')
+    await worker.deactivate()
+    worker = await mountWorker(createTestWorker(runCli, { kernelFetch: kernel.fetcher }), { host })
+    await worker.request('queue.refresh')
+    assert.equal(utHandoffs.length, 1)
+  } finally {
+    await worker.deactivate()
+    kernel.cleanup()
+  }
 })

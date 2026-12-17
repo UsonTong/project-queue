@@ -771,3 +771,58 @@ test('v1.0.1 顶部次要状态条展示后台排障中入口、展开排障列�
   await panel.loadView()
   assert.doesNotMatch(root.innerHTML, /后台排障中/)
 })
+
+test('v1.0.2 真实漏网样本 worker_escalation 前端渲染：粗体标题纯中文、正文无留空无 dispatch ctx_、原文收进技术细节', async () => {
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  const rawQuestion = 'Worker structworker_700e61c6-eaff-4884-995f-fb80af0bad9e has made no progress on task "T1: AI 对话「闲聊/咨询秒回快路径」（2~4 秒直回，创作任务无缝切完整工具链） [59413254-6c29-4e96-a2d9-ced97a40..." (task_64b74b0567dc) for 10 min. It may be waiting on a slow reply, stuck on a tool, or the machine may be busy. It is still running; nothing was stopped.'
+  const rawContext = '任务 59413254-6c29-4e96-a2d9-ced97a401e79 的 worker（antigravity，dispatch ctx_74d9e791365a）请求处理。\n\nWorker has made no progress'
+
+  const state = {
+    tab: 'queue', activeCount: 1, backgroundRepairCount: 0, page: 0, projects: [],
+    activeQueue: [{
+      source: 'kernel',
+      decisionId: 'ask-msg_stop_6f631759f81ae6d8e845b79e',
+      taskId: '59413254-6c29-4e96-a2d9-ced97a401e79',
+      number: -1,
+      title: '[aigc-canvas-studio] worker 提问：T1: AI 对话「闲聊/咨询秒回快路径」（2~4 秒直回，创作任务无缝切完整工具链）',
+      question: rawQuestion,
+      summary: rawContext,
+      projectName: 'aigc-canvas-studio',
+      kind: 'decide',
+      backgroundRepairEscalated: true,
+      at: 0,
+      grillWaiting: false,
+      replies: [{ label: '重试拉起', recommended: true }],
+      decisionCount: 1
+    }]
+  }
+
+  const panel = runInNewContext(script + '\n({ loadView, ui });', {
+    document: { addEventListener() {}, getElementById: (id: string) => id === 'app' ? root : null },
+    window: { orca: { on() {}, plugin: { on() {}, request: () => Promise.resolve(state) } } },
+    setInterval() {}
+  })
+
+  await panel.loadView()
+  const headline = root.innerHTML.match(/<div class="q-headline">([\s\S]*?)<\/div>/)?.[1] ?? ''
+  const desc = root.innerHTML.match(/<div class="q-desc kernel-context">([\s\S]*?)<\/div>/)?.[1] ?? ''
+  const details = root.innerHTML.match(/<details class="techDetails">([\s\S]*?)<\/details>/)?.[1] ?? ''
+
+  // Bold headline is pure Chinese
+  assert.equal(headline, '后台执行超过 10 分钟暂无新输出，正在核查是否卡住')
+  assert.doesNotMatch(headline, /structworker_|task_|has made no progress/i)
+
+  // Main body has no "任务 的 worker" and no "dispatch ctx_"
+  assert.match(desc, /后台 Worker 长时间暂无新输出，正在核查是否卡住/)
+  assert.doesNotMatch(desc, /任务\s*的\s*worker|dispatch\s*ctx_|ctx_74d9e791365a/i)
+
+  // Technical details preserves full original English question + dispatch ctx_74d9e791365a + agent + taskId
+  assert.match(details, /ctx_74d9e791365a/)
+  assert.match(details, /antigravity/)
+  assert.match(details, /59413254-6c29-4e96-a2d9-ced97a401e79/)
+  assert.match(details, /structworker_700e61c6-eaff-4884-995f-fb80af0bad9e/)
+  assert.match(details, /has made no progress/)
+  assert.match(details, /task_64b74b0567dc/)
+})

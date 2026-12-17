@@ -20,13 +20,16 @@ export function buildBackgroundRepairHandoff(card: QueueCard) {
   const faultLabel = card.envFaultLabel || '环境故障'
   const faultKind = card.envFaultKind || 'environment_failed'
   const round = card.reworkCount ?? 0
-  const rawError = card.techDetails?.raw || card.summary || card.question || '内核未提供详细报错'
+  const rawParts = [card.techDetails?.rawQuestion, card.techDetails?.raw].filter((v): v is string => Boolean(v))
+  const rawError = rawParts.filter((v, i) => !rawParts.some((other, j) => j !== i && other.includes(v))).join('\n\n')
+    || card.summary || card.question || '内核未提供详细报错'
   const subject = `[内核环境故障自动排障] ${short(card.projectName, 36)} · ${short(card.title, 64)}`
   const lines = [
     `项目：${projectLabel}`,
     `projectId：${card.projectId || '未知'}`,
     `taskId：${card.taskId || '无'}`,
     `decisionId：${card.decisionId || card.eventId}`,
+    ...(card.techDetails?.dispatchId ? [`dispatchId：${card.techDetails.dispatchId}`] : []),
     `任务标题：${card.title}`,
     `故障类型：${faultLabel}（${faultKind}）`,
     `当前轮次：第 ${round} 轮（自动排障上限 2 轮，达第 3 轮将熔断升级给主人）`,

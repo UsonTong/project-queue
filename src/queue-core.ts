@@ -257,10 +257,29 @@ const ENV_FAULT_KIND_LABELS: Record<string, string> = {
   env_init_failed: '环境初始化失败',
   workspace_failed: '工作区创建失败',
   workspace_create_failed: '工作区创建失败',
-  worktree_failed: '工作区创建失败'
+  worktree_failed: '工作区创建失败',
+  worker_no_progress: '后台执行停滞',
+  worker_start_failed: 'Worker 启动失败',
+  worker_runtime_error: 'Worker 运行中断',
+  worker_runtime_alert: '系统运行告警'
 }
 
 const NON_ENV_REVIEW_OR_BUSINESS_RE = /(?:cross_model_review|AGENTS\.md|红线|跨模型审查|代码审查|安全审查|hard_deny|protected_files|sensitive_paths|source_test_refs|业务决策|方案选型|需求确认)/i
+
+const ORCA_RUNTIME_NO_PROGRESS_RE = /\bhas made no progress\b|\bstuck on a tool\b|It is still running;\s*nothing was stopped/i
+const ORCA_RUNTIME_START_FAILED_RE = /\bcouldn't start\b|\bcould not start\b|\bstartFailed\b|dispatch preamble was not delivered/i
+const ORCA_RUNTIME_ERROR_RE = /\bstopped on an error\b|lost track of its models/i
+const ORCA_RUNTIME_GENERIC_RE = /\bWorker\s+structworker_[a-z0-9_-]+|\bstructworker_[a-z0-9_-]+/i
+const SYSTEM_ENGLISH_MARKER_RE = /\b(?:structworker_[a-z0-9_-]*|task_[0-9a-f]{6,}|ctx_[0-9a-f]{6,}|dispatch\b|ENOENT|EACCES|EPERM|ETIMEDOUT|ECONNREFUSED|spawn\b|exit code|exited (?:with|without)|has made no progress|stopped on an error|couldn't start|could not start|startFailed|stuck on a tool|nothing was stopped|preamble was not delivered|lost track of its models)\b|Error:|Exception:/i
+
+function detectOrcaRuntimeAlert(text: string): string {
+  if (!text) return ''
+  if (ORCA_RUNTIME_NO_PROGRESS_RE.test(text)) return 'worker_no_progress'
+  if (ORCA_RUNTIME_START_FAILED_RE.test(text)) return 'worker_start_failed'
+  if (ORCA_RUNTIME_ERROR_RE.test(text)) return 'worker_runtime_error'
+  if (ORCA_RUNTIME_GENERIC_RE.test(text)) return 'worker_runtime_alert'
+  return ''
+}
 
 export function extractDecisionReworkCount(decision: KernelDecision, task?: KernelTask): number {
   if (typeof task?.reworkCount === 'number' && Number.isFinite(task.reworkCount) && task.reworkCount >= 0) {
@@ -272,8 +291,8 @@ export function extractDecisionReworkCount(decision: KernelDecision, task?: Kern
     if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return Math.floor(val)
   }
   const probe = [str(decision.contextMd), str(decision.title), str(decision.question)].join('\n')
-  const zhMatch = probe.match(/(?:返工次数保持|已返工|已重试|第)\s*(\d+)\s*(?:轮|次|[，,。.\s（(]|$)/)
-  if (zhMatch) return Math.max(0, parseInt(zhMatch[1], 10) || 0)
+  const zhMatch = probe.match(/(?:返工次数保持|已返工|已重试)\s*(\d+)|第\s*(\d+)\s*(?:轮|次)/)
+  if (zhMatch) return Math.max(0, parseInt(zhMatch[1] || zhMatch[2], 10) || 0)
   const enMatch = probe.match(/\b(?:reworkCount|rework_count|retryCount|retry_count|attempts)\s*[:=]\s*(\d+)\b/i)
   if (enMatch) return Math.max(0, parseInt(enMatch[1], 10) || 0)
   return 0
@@ -299,6 +318,23 @@ export function classifyKernelEnvFault(decision: KernelDecision, task?: KernelTa
     }
   }
 
+  const runtimeProbe = [str(decision.question), str(decision.contextMd)].join('\n')
+  const runtimeFaultKind = detectOrcaRuntimeAlert(runtimeProbe)
+  const isWorkerEscalation = rawTokens.includes('worker_escalation')
+  if (isWorkerEscalation) {
+    if (runtimeFaultKind) {
+      return {
+        isEnvFault: true,
+        faultKind: runtimeFaultKind,
+        faultLabel: ENV_FAULT_KIND_LABELS[runtimeFaultKind] || '系统运行告警',
+        reworkCount,
+        shouldDivert: reworkCount <= 2,
+        circuitTripped: reworkCount >= 3
+      }
+    }
+    return { isEnvFault: false, faultKind: '', faultLabel: '', reworkCount, shouldDivert: false, circuitTripped: false }
+  }
+
   const titleAndQ = [str(decision.title), str(decision.question)].join('\n')
   const fullText = [titleAndQ, str(decision.contextMd)].join('\n')
 
@@ -306,18 +342,20 @@ export function classifyKernelEnvFault(decision: KernelDecision, task?: KernelTa
     return { isEnvFault: false, faultKind: '', faultLabel: '', reworkCount, shouldDivert: false, circuitTripped: false }
   }
 
-  let faultKind = ''
-  if (/验收环境失败|验收环境异常|离线验收环境失败|\bverification_environment_failed\b|\bverification_env_failed\b/i.test(fullText)) {
-    faultKind = 'verification_environment_failed'
-  } else if (/派单启动失败|派单失败|启动执行端失败|\bdispatch_failed\b|\bstart_failed\b/i.test(fullText)) {
-    faultKind = 'dispatch_failed'
-  } else if (/工作区创建失败|工作区初始化失败|\bworkspace_failed\b|\bworkspace_create_failed\b|\bworktree_failed\b/i.test(fullText)) {
-    faultKind = 'workspace_failed'
-  } else if (/环境初始化失败|\benvironment_failed\b|\benv_init_failed\b/i.test(fullText)) {
-    faultKind = 'environment_failed'
-  } else if (/Acceptance command could not complete/i.test(fullText) &&
-    /(?:ENOENT|EACCES|EPERM|realpath|spawn|not recognized|command not found)/i.test(fullText)) {
-    faultKind = 'verification_environment_failed'
+  let faultKind = runtimeFaultKind
+  if (!faultKind) {
+    if (/验收环境失败|验收环境异常|离线验收环境失败|\bverification_environment_failed\b|\bverification_env_failed\b/i.test(fullText)) {
+      faultKind = 'verification_environment_failed'
+    } else if (/派单启动失败|派单失败|启动执行端失败|\bdispatch_failed\b|\bstart_failed\b/i.test(fullText)) {
+      faultKind = 'dispatch_failed'
+    } else if (/工作区创建失败|工作区初始化失败|\bworkspace_failed\b|\bworkspace_create_failed\b|\bworktree_failed\b/i.test(fullText)) {
+      faultKind = 'workspace_failed'
+    } else if (/环境初始化失败|\benvironment_failed\b|\benv_init_failed\b/i.test(fullText)) {
+      faultKind = 'environment_failed'
+    } else if (/Acceptance command could not complete/i.test(fullText) &&
+      /(?:ENOENT|EACCES|EPERM|realpath|spawn|not recognized|command not found)/i.test(fullText)) {
+      faultKind = 'verification_environment_failed'
+    }
   }
 
   if (!faultKind) {
@@ -331,6 +369,93 @@ export function classifyKernelEnvFault(decision: KernelDecision, task?: KernelTa
     reworkCount,
     shouldDivert: reworkCount <= 2,
     circuitTripped: reworkCount >= 3
+  }
+}
+
+export function formatKernelDecisionQuestion(raw: string): { question: string; rawQuestion?: string; translated: boolean } {
+  const trimmed = str(raw)
+  if (!trimmed) return { question: '', translated: false }
+
+  if (/\bhas made no progress\b/i.test(trimmed)) {
+    const mins = trimmed.match(/\bfor\s+(\d+)\s*(?:min|mins|minute|minutes)\b/i)?.[1]
+    return {
+      question: `后台执行超过 ${mins || '10'} 分钟暂无新输出，正在核查是否卡住`,
+      rawQuestion: trimmed,
+      translated: true
+    }
+  }
+  if (ORCA_RUNTIME_START_FAILED_RE.test(trimmed)) {
+    return {
+      question: '后台 Worker 启动失败，需重试拉起',
+      rawQuestion: trimmed,
+      translated: true
+    }
+  }
+  if (ORCA_RUNTIME_ERROR_RE.test(trimmed)) {
+    return {
+      question: '后台 Worker 运行中断，需排查原因',
+      rawQuestion: trimmed,
+      translated: true
+    }
+  }
+  if (/\bstuck on a tool\b|It is still running;\s*nothing was stopped/i.test(trimmed)) {
+    return {
+      question: '后台执行疑似卡住，正在核查运行状态',
+      rawQuestion: trimmed,
+      translated: true
+    }
+  }
+  const withoutQuoted = trimmed.replace(/"[^"\r\n]*"/g, ' ')
+  const latinCount = (withoutQuoted.match(/[A-Za-z]/g) || []).length
+  const zhCount = (withoutQuoted.match(/[\u4e00-\u9fff]/g) || []).length
+  const isPureEnglishAlert = latinCount >= 24 && zhCount <= 2 && latinCount > zhCount * 6
+  if (isPureEnglishAlert && SYSTEM_ENGLISH_MARKER_RE.test(trimmed)) {
+    return {
+      question: '后台任务触发系统运行异常，详情见技术细节',
+      rawQuestion: trimmed,
+      translated: true
+    }
+  }
+  return { question: trimmed, translated: false }
+}
+
+const WORKER_BOILERPLATE_RE = /任务\s*(?:`?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|task_[a-z0-9_-]+|[a-z0-9][a-z0-9._-]{3,})`?\s*)?的\s*worker(?:\s*[（(]([^）)\r\n]*)[)）])?\s*(?:请求(?:人工)?(?:处理|协助|介入|确认)|提问|上报(?:异常|告警))?[。！!：:，,]?\s*/gi
+
+function extractWorkerDispatchMeta(text: string): { taskId?: string; agent?: string; dispatchId?: string; matchedBoilerplate: boolean } {
+  let taskId = ''
+  let agent = ''
+  let dispatchId = ''
+  let matchedBoilerplate = false
+  WORKER_BOILERPLATE_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = WORKER_BOILERPLATE_RE.exec(text)) !== null) {
+    matchedBoilerplate = true
+    if (!taskId && match[1]) taskId = match[1].trim()
+    const paren = str(match[2])
+    if (paren) {
+      const ctxMatch = paren.match(/\bdispatch\s*[:：]?\s*`?(ctx_[a-z0-9_-]+)`?\b/i) || paren.match(/\b(ctx_[a-z0-9_-]{6,})\b/i)
+      if (!dispatchId && ctxMatch) dispatchId = ctxMatch[1]
+      if (!agent) {
+        for (const part of paren.split(/[，,;；]/)) {
+          const token = part.trim()
+          if (token && !/dispatch|\bctx_/i.test(token) && /^[a-z0-9._-]{2,32}$/i.test(token)) {
+            agent = token
+            break
+          }
+        }
+      }
+    }
+  }
+  WORKER_BOILERPLATE_RE.lastIndex = 0
+  if (!dispatchId) {
+    const fallbackCtx = text.match(/\bdispatch\s*[:：]?\s*`?(ctx_[a-z0-9_-]+)`?\b/i) || text.match(/\b(ctx_[a-z0-9_-]{6,})\b/i)
+    if (fallbackCtx) dispatchId = fallbackCtx[1]
+  }
+  return {
+    ...(taskId ? { taskId } : {}),
+    ...(agent ? { agent } : {}),
+    ...(dispatchId ? { dispatchId } : {}),
+    matchedBoilerplate
   }
 }
 
@@ -369,6 +494,24 @@ function translateEnvErrorLine(line: string): { text: string; specific: boolean 
     if (/exited without a code/i.test(line)) return { text: '离线构建或验收命令异常中断，未能正常完成。', specific: false }
     return { text: '离线构建或验收命令执行失败，未通过验收。', specific: false }
   }
+  if (/\bhas made no progress\b/i.test(line)) {
+    const mins = line.match(/\bfor\s+(\d+)\s*(?:min|mins|minute|minutes)\b/i)?.[1]
+    return {
+      text: mins
+        ? `后台执行超过 ${mins} 分钟暂无新输出，正在核查是否卡住。`
+        : '后台 Worker 长时间暂无新输出，正在核查是否卡住。',
+      specific: true
+    }
+  }
+  if (ORCA_RUNTIME_START_FAILED_RE.test(line)) {
+    return { text: '后台 Worker 启动失败，需重试拉起。', specific: true }
+  }
+  if (ORCA_RUNTIME_ERROR_RE.test(line)) {
+    return { text: '后台 Worker 运行中断，需排查原因。', specific: true }
+  }
+  if (/\bstuck on a tool\b|It is still running;\s*nothing was stopped/i.test(line)) {
+    return { text: '后台执行疑似卡住，正在核查运行状态。', specific: true }
+  }
   if (/\b(?:dispatch_failed|start_failed)\b|failed to spawn|unable to start worker/i.test(line)) {
     return { text: '执行端派单启动失败，后台环境未能拉起任务。', specific: true }
   }
@@ -383,6 +526,12 @@ function translateEnvErrorLine(line: string): { text: string; specific: boolean 
 
 function stripTechnicalArtifacts(line: string): string {
   return line
+    // Remove internal worker dispatch boilerplate BEFORE UUID stripping so "任务 的 worker" can never appear
+    .replace(WORKER_BOILERPLATE_RE, '')
+    .replace(/[（(]?\s*\bdispatch\s*[:：]?\s*`?ctx_[a-z0-9_-]+`?\s*[)）]?[，,、;；]?/gi, '')
+    .replace(/`?\bctx_[a-z0-9_-]{6,}\b`?[，,、;；]?/gi, '')
+    .replace(/`?\bstructworker_[a-z0-9_-]+\b`?[，,、;；]?/gi, '')
+    .replace(/`?\btask_[0-9a-f]{6,}\b`?[，,、;；]?/gi, '')
     // Remove full branch clauses first (including owner/branch like `UsonTong/ak-xxx` or pre-truncated `分支 \`UsonTong/`)
     .replace(/^(?:[-*•·]\s*)?(?:分支|branch)\s*[:：]?\s*`[^`\r\n]*`?\s*[，,、。;；]?\s*/gi, '')
     .replace(/(?:分支|branch)\s*[:：]?\s*`[^`\r\n]+`\s*[，,、;；]?/gi, '')
@@ -417,7 +566,7 @@ function stripTechnicalArtifacts(line: string): string {
 
 export function formatKernelDecisionContext(
   raw: string,
-  opts: { circuitTripped?: boolean; envFaultLabel?: string; reworkCount?: number } = {}
+  opts: { circuitTripped?: boolean; envFaultLabel?: string; reworkCount?: number; taskId?: string } = {}
 ): { summary: string; techDetails?: QueueTechDetails } {
   const trimmed = str(raw)
   if (!trimmed) {
@@ -436,13 +585,17 @@ export function formatKernelDecisionContext(
     trimmed.match(/`?\b([0-9a-f]{7,40}\.{2,3}[0-9a-f]{7,40})\b`?/i)
   const branch = branchMatch?.[1]
   const commit = commitMatch?.[1]
+  const dispatchMeta = extractWorkerDispatchMeta(trimmed)
+  const dispatchId = dispatchMeta.dispatchId
+  const agent = dispatchMeta.agent
+  const taskId = dispatchMeta.taskId || (dispatchMeta.matchedBoilerplate || dispatchId ? str(opts.taskId) : '')
 
   const reasonLines: string[] = []
   let pendingGatePrefix = ''
   let statusLine = ''
   let hasSpecificEnvReason = false
   let genericEnvReason = ''
-  let strippedAny = Boolean(branch || commit || opts.circuitTripped)
+  let strippedAny = Boolean(branch || commit || dispatchId || agent || dispatchMeta.matchedBoilerplate || opts.circuitTripped)
 
   const pushReason = (text: string) => {
     const clean = text.trim()
@@ -575,6 +728,9 @@ export function formatKernelDecisionContext(
   const techDetails: QueueTechDetails = {
     ...(branch ? { branch } : {}),
     ...(commit ? { commit } : {}),
+    ...(dispatchId ? { dispatchId } : {}),
+    ...(agent ? { agent } : {}),
+    ...(taskId ? { taskId } : {}),
     raw: trimmed
   }
   return { summary: summary || '请结合下方技术细节确认下一步处理方式。', techDetails }
@@ -583,15 +739,30 @@ export function formatKernelDecisionContext(
 function kernelQuestion(decision: KernelDecision, env?: KernelEnvFaultClassification) {
   const replies = kernelReplies(decision.options, decision.recommendedOption)
   const kind = Object.hasOwn(kernelKinds, decision.kind) ? decision.kind as CardKind : 'decide'
+  const formattedQ = formatKernelDecisionQuestion(decision.question)
   const formatted = formatKernelDecisionContext(decision.contextMd, {
     circuitTripped: env?.circuitTripped,
     envFaultLabel: env?.faultLabel,
-    reworkCount: env?.reworkCount
+    reworkCount: env?.reworkCount,
+    taskId: typeof decision.taskId === 'string' ? decision.taskId : undefined
   })
+  let techDetails = formatted.techDetails
+  if (formattedQ.rawQuestion) {
+    const existingRaw = techDetails?.raw || str(decision.contextMd)
+    const combinedRaw = existingRaw
+      ? (existingRaw.includes(formattedQ.rawQuestion) ? existingRaw : `${formattedQ.rawQuestion}\n\n${existingRaw}`)
+      : formattedQ.rawQuestion
+    techDetails = {
+      ...(techDetails ?? { raw: combinedRaw }),
+      ...(typeof decision.taskId === 'string' && decision.taskId && !techDetails?.taskId ? { taskId: decision.taskId } : {}),
+      rawQuestion: formattedQ.rawQuestion,
+      raw: combinedRaw
+    }
+  }
   return {
-    kind, kindLabel: kernelKinds[kind], replies, question: decision.question,
+    kind, kindLabel: kernelKinds[kind], replies, question: formattedQ.question,
     summary: formatted.summary,
-    ...(formatted.techDetails ? { techDetails: formatted.techDetails } : {})
+    ...(techDetails ? { techDetails } : {})
   }
 }
 

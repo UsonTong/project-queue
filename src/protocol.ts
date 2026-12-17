@@ -38,6 +38,10 @@ export type ItemSummary = { number: number; title: string; at: number; source?: 
 export type QueueTechDetails = {
   branch?: string
   commit?: string
+  dispatchId?: string
+  agent?: string
+  taskId?: string
+  rawQuestion?: string
   raw: string
 }
 

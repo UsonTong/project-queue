@@ -338,3 +338,29 @@ test('纯环境故障决策在 <=2 轮时不转发打扰 bot:项目，>=3 轮熔
   assert.ok(escalated)
   assert.match(escalated.body, /卡片：d1/)
 })
+
+test('v1.0.2 worker_escalation 运行时系统告警自动分流不打扰 bot:项目，真正中文业务提问正常转发', () => {
+  const data = ledger()
+  data.decisions[0] = {
+    ...data.decisions[0],
+    id: 'ask-msg_stop_6f631759f81ae6d8e845b79e',
+    kind: 'worker_escalation',
+    title: '[aigc-canvas-studio] worker 提问：T1: AI 对话快路径',
+    contextMd: '任务 59413254-6c29-4e96-a2d9-ced97a401e79 的 worker（antigravity，dispatch ctx_74d9e791365a）请求处理。\n\nWorker has made no progress',
+    question: 'Worker structworker_700e61c6-eaff-4884-995f-fb80af0bad9e has made no progress on task "T1" (task_64b74b0567dc) for 10 min. It is still running; nothing was stopped.',
+    options: []
+  }
+  assert.equal(kernelHandoff({ ...event(1, 'decision.opened'), entityId: 'ask-msg_stop_6f631759f81ae6d8e845b79e' }, data), undefined)
+
+  data.decisions[0] = {
+    ...data.decisions[0],
+    id: 'ask-msg_biz_zh',
+    kind: 'worker_escalation',
+    contextMd: '任务 59413254-6c29-4e96-a2d9-ced97a401e79 的 worker（antigravity，dispatch ctx_74d9e791365a）请求处理。\n\n需要拍板缓存策略。',
+    question: '是否开启秒回快路径的本地缓存？',
+    options: ['开启', '关闭']
+  }
+  const forwarded = kernelHandoff({ ...event(2, 'decision.opened'), entityId: 'ask-msg_biz_zh' }, data)
+  assert.ok(forwarded)
+  assert.match(forwarded.body, /是否开启秒回快路径的本地缓存？/)
+})

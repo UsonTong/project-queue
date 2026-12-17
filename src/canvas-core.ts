@@ -4,7 +4,7 @@ import type {
   CanvasProject, CanvasReviewInfo, CanvasReworkGuide, CanvasSource, CanvasStageItem, CanvasState, CanvasTask,
   CanvasTaskSpec, CanvasWorkerSummary, Project, VerifyProfile, WorkflowMode
 } from './protocol'
-import { belongsTo, kernelReplies, object, parseQuestion, rows, short, str, type Row } from './queue-core.ts'
+import { belongsTo, formatKernelDecisionQuestion, kernelReplies, object, parseQuestion, rows, short, str, type Row } from './queue-core.ts'
 
 export const STALL_THRESHOLD_MS = 180_000
 export const ADHOC_LANE_ID = 'lane/adhoc'
@@ -398,7 +398,11 @@ function stripNoise(raw: string): string {
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/(?:\*\*|__|~~|`+)/g, '')
     .replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+)/g, '')
-    // Strip branch / commit hashes / UUIDs / file paths
+    // Strip internal worker dispatch boilerplate, branch / commit hashes / UUIDs / file paths
+    .replace(/任务\s*(?:`?(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|task_[a-z0-9_-]+|[a-z0-9][a-z0-9._-]{3,})`?\s*)?的\s*worker(?:\s*[（(][^）)\r\n]*[)）])?\s*(?:请求(?:人工)?(?:处理|协助|介入|确认)|提问|上报(?:异常|告警))?[。！!：:，,]?\s*/gi, '')
+    .replace(/[（(]?\s*\bdispatch\s*[:：]?\s*`?ctx_[a-z0-9_-]+`?\s*[)）]?[，,、;；]?/gi, '')
+    .replace(/\bctx_[a-z0-9_-]{6,}\b/gi, '')
+    .replace(/\bstructworker_[a-z0-9_-]+\b/gi, '')
     .replace(/(?:分支|branch)\s*[:：]?\s*[a-z0-9._-]+\/[a-z0-9._/-]*\s*[，,、;；]?/gi, '')
     .replace(/(?:分支\s*)?(?:ak|kernel)[/-][0-9a-z._/-]{4,}\s*[，,、]?/gi, '')
     .replace(/(?:提交|commit)\s*[0-9a-f]{7,40}(?:\.{2,3}[0-9a-f]{7,40})?\b\s*[，,、]?/gi, '')
@@ -419,7 +423,9 @@ function stripNoise(raw: string): string {
 const hasChinese = (text: string) => /[\u4e00-\u9fff]/.test(text)
 
 export function summarizeDecisionReason(decision: Pick<KernelDecision, 'title' | 'question' | 'contextMd'>): string {
-  const question = stripNoise(str(decision.question))
+  const formattedQ = formatKernelDecisionQuestion(str(decision.question))
+  if (formattedQ.translated && formattedQ.question) return short(formattedQ.question, 60)
+  const question = stripNoise(formattedQ.question)
   const title = stripNoise(str(decision.title))
   const titlePrefix = title.split(/[：:]/)[0]?.trim() || title
   if (question && hasChinese(question) && [...question].length >= 6) {
@@ -452,10 +458,11 @@ export function summarizeWaitingNote(raw: string): string {
 
 function decisionSummary(decision: KernelDecision): CanvasDecisionInfo {
   const options = kernelReplies(decision.options, decision.recommendedOption).map(r => r.label)
+  const formattedQ = formatKernelDecisionQuestion(decision.question)
   return {
     id: decision.id,
     title: stripNoise(decision.title) || decision.title,
-    question: str(decision.question),
+    question: formattedQ.question,
     reason: summarizeDecisionReason(decision),
     ...(str(decision.contextMd) ? { contextMd: str(decision.contextMd) } : {}),
     options
