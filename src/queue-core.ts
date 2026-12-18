@@ -1,7 +1,7 @@
 import type { BackgroundRepairReceipt, BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueContextSummary, QueueLocalState, QueueTechDetails, QueueTimelineStep, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
 import type { KernelDecision, KernelLedger, KernelTask } from './kernel-client'
 import { zhSystemTerms } from './display-zh'
-import { applyReviewRecommendation, buildReviewBlocker, extractReviewFindings, reviewGoal, humanizeLines, OWNER_RESERVED_RE, triageOwnerCard } from './review-card'
+import { applyReviewRecommendation, buildReviewBlocker, extractReviewFindings, reviewGoal, humanizeLines, OWNER_RESERVED_RE, triageBotCard, triageOwnerCard } from './review-card'
 
 export type Row = Record<string, unknown>
 export type Sources = { repos: Row[]; items: Row[]; chats: Row[]; worktrees: Row[] }
@@ -1002,25 +1002,17 @@ function kernelQuestion(
   }
 }
 
-/**
- * v1.0.4: display-layer Chinese for leftover English system words, tags and ISO dates on kernel cards.
- * Runs after owner triage. Raw kernel text stays in techDetails; translated option labels keep the
- * original kernel label in `answer` so the kernel still parses the reply.
- */
-function localizeKernelCard(card: QueueCard, decision: KernelDecision, now: number) {
+/** Translate only the display fields. Keep the original option label for the reply channel. */
+function localizeCard(card: QueueCard, now: number, decision?: KernelDecision) {
   const refYear = now > 0 ? new Date(now).getFullYear() : undefined
-  const zh = (text: string) => zhSystemTerms(text, refYear)
-  const question = zh(card.question)
-  if (question !== card.question) {
-    const rawQuestion = card.techDetails?.rawQuestion || str(decision.question) || card.question
-    const raw = card.techDetails?.raw || str(decision.contextMd)
-    card.techDetails = {
-      ...(card.techDetails ?? { raw }),
-      rawQuestion,
-      raw: raw.includes(rawQuestion) ? raw : `${rawQuestion}\n\n${raw}`.trim()
-    }
-    card.question = question
+  const originals = new Set<string>()
+  const zh = (text: string) => {
+    const translated = zhSystemTerms(text, refYear)
+    if (translated !== text) originals.add(text)
+    return translated
   }
+  const rawQuestion = card.question
+  card.question = zh(card.question)
   card.summary = zh(card.summary)
   if (card.contextSummary) {
     card.contextSummary.goal = zh(card.contextSummary.goal)
@@ -1033,6 +1025,29 @@ function localizeKernelCard(card: QueueCard, decision: KernelDecision, now: numb
     if (label === reply.label) return detail === reply.detail ? reply : { ...reply, detail }
     return { ...reply, label, detail, answer: reply.answer || reply.label }
   })
+  if (decision && card.question !== rawQuestion) {
+    const original = card.techDetails?.rawQuestion || str(decision.question) || rawQuestion
+    const raw = card.techDetails?.raw || str(decision.contextMd)
+    card.techDetails = {
+      ...card.techDetails, rawQuestion: original,
+      raw: raw.includes(original) ? raw : `${original}\n\n${raw}`.trim()
+    }
+  } else if (!decision && originals.size && !card.techDetails) {
+    card.techDetails = { ...(card.question !== rawQuestion ? { rawQuestion } : {}), raw: [...originals].join('\n') }
+  }
+}
+
+const BOT_CARD_PREFIX = 'botcard:'
+const sortBackground = (cards: QueueCard[]) => cards.sort((a, b) =>
+  b.at - a.at || (a.decisionId ?? a.backgroundKey ?? '').localeCompare(b.decisionId ?? b.backgroundKey ?? ''))
+export const BOT_UT_TARGET = 'bot:UT'
+export const botHandoffTargets = (owner: string) => owner === 'UT' ? [BOT_UT_TARGET] : ['bot:' + owner, BOT_UT_TARGET]
+export const botHandoffKey = (backgroundKey: string, target: string) => `${backgroundKey}|${target}`
+
+function botCardKey(item: Row, card: QueueCard) {
+  const version = typeof item.version === 'number' ? String(item.version) :
+    str(item.version) || card.eventId || String(time(item.updatedAt) || card.at)
+  return BOT_CARD_PREFIX + JSON.stringify([card.botName, card.number, version])
 }
 
 type KernelSource = {
@@ -1152,7 +1167,7 @@ function mergeKernel(
       card.backgroundKind = triage.kind as NonNullable<QueueCard['backgroundKind']>
       card.backgroundLabel = triage.label
     }
-    localizeKernelCard(card, decision, now)
+    localizeCard(card, now, decision)
     if ((env.shouldDivert || triage?.divert) && !takenOver) {
       backgroundRepair.push(card)
     } else {
@@ -1160,14 +1175,14 @@ function mergeKernel(
       snapshot.activeQueue.push(card)
     }
   }
-  snapshot.backgroundRepair = backgroundRepair.sort((a, b) => b.at - a.at || (a.decisionId ?? '').localeCompare(b.decisionId ?? ''))
+  snapshot.backgroundRepair = sortBackground([...(snapshot.backgroundRepair ?? []), ...backgroundRepair])
   if (complete) {
     for (const id of Object.keys(state.tailOrder)) {
       if (id.startsWith('kernel/') && !decisionIds.has(id.slice(7))) delete state.tailOrder[id]
     }
     if (state.takenOverDecisions) {
       for (const id of Object.keys(state.takenOverDecisions)) {
-        if (!decisionIds.has(id)) delete state.takenOverDecisions[id]
+        if (!id.startsWith(BOT_CARD_PREFIX) && !decisionIds.has(id)) delete state.takenOverDecisions[id]
       }
     }
   }
@@ -1296,6 +1311,8 @@ export function aggregate(
   }
 
   const activeQueue: QueueCard[] = []
+  const botBackground: QueueCard[] = []
+  const liveTakeovers = new Set<string>()
   const live = new Set<string>(), waiting = new Set<Project>(), hasNeeds = new Set<Project>()
   for (const item of data.items) {
     const chat = object(item.chat)
@@ -1325,11 +1342,10 @@ export function aggregate(
     const key = itemKey(number, owner, botName)
     live.add(key)
     if (ledgerDecisions.has(str(item.decisionId))) continue
-    hasNeeds.add(p)
     const eventId = str(item.lastEventId)
 
     const pending = state.pendingHandled[key]
-    if (pending && pending.eventId === eventId && now - pending.at < 600000) continue
+    if (pending && pending.eventId === eventId && now - pending.at < 600000) { hasNeeds.add(p); continue }
     delete state.pendingHandled[key]
 
     const grill = state.grilling[key]
@@ -1354,12 +1370,48 @@ export function aggregate(
       ...parsed,
       contextSummary
     }
+    // Classify before translating or shortening the original question and context.
+    const q = object(item.question)
+    const rawQuestion = str(item.question) || str(q.text) || str(q.question) || card.question
+    const goal = str(item.doneMeans) || contextSummary.goal
+    const blocker = str(q.gist) || card.summary || str(item.description)
+    const triage = triageBotCard(title, card.question, [
+      rawQuestion, goal, blocker, ...card.replies.flatMap(r => [r.label, r.detail])
+    ])
+    if (triage.divert) {
+      const backgroundKey = botCardKey(item, card)
+      liveTakeovers.add(backgroundKey)
+      card.techDetails = {
+        rawQuestion: card.question,
+        raw: [`标题：${title}`, `问题：${rawQuestion}`, goal && goal !== title && `前因：${goal}`,
+          blocker && `卡点：${blocker}`,
+          ...card.replies.filter(r => !rawQuestion.includes(r.label) || r.detail)
+            .map(r => `选项：${r.label}${r.detail ? '（' + r.detail + '）' : ''}`)].filter(Boolean).join('\n')
+      }
+      if (!state.takenOverDecisions?.[backgroundKey]) {
+        const receipts = botHandoffTargets(owner).map(target => state.bgRepairDispatched?.[botHandoffKey(backgroundKey, target)])
+        card.backgroundKind = 'bot_technical'
+        card.backgroundLabel = triage.label
+        card.backgroundKey = backgroundKey
+        if (receipts.every(r => r?.state === 'sent')) card.backgroundRepairDispatchedAt = Math.max(...receipts.map(r => r!.at))
+        botBackground.push(card)
+        continue
+      }
+    }
+    localizeCard(card, now)
+    hasNeeds.add(p)
     activeQueue.push(card)
     p.activeNeedsYouCount++
   }
 
-  if (itemsComplete && layers.useBots !== false) for (const map of [state.pendingHandled, state.tailOrder, state.grilling]) {
-    for (const id of Object.keys(map)) if (!id.startsWith('kernel/') && !live.has(id)) delete map[id]
+  if (itemsComplete && layers.useBots !== false) {
+    for (const map of [state.pendingHandled, state.tailOrder, state.grilling]) {
+      for (const id of Object.keys(map)) if (!id.startsWith('kernel/') && !live.has(id)) delete map[id]
+    }
+    // A takeover applies only to this version. Keep recent send receipts through temporary disappearance.
+    for (const id of Object.keys(state.takenOverDecisions ?? {})) {
+      if (id.startsWith(BOT_CARD_PREFIX) && !liveTakeovers.has(id)) delete state.takenOverDecisions![id]
+    }
   }
 
   const threshold = Math.max(1, Math.min(30, Math.floor(staleThresholdDays) || 2))
@@ -1392,7 +1444,7 @@ export function aggregate(
     }
   }
   const snapshot: Snapshot = {
-    botName, managerBotName, managerBotExists, managerHomeChatId, botLayers, activeQueue, backgroundRepair: [], homeChatId,
+    botName, managerBotName, managerBotExists, managerHomeChatId, botLayers, activeQueue, backgroundRepair: sortBackground(botBackground), homeChatId,
     modelConfig: layers.modelConfig ?? defaultModelConfig(),
     watchdogStats: { running: layers.watchdogRunning === true, triggeredCount: state.watchdogTriggeredCount ?? 0 },
     projects: [...projects.values()],

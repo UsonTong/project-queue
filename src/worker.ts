@@ -25,7 +25,7 @@ import { CanvasHistory, canvasState, isBotHomeWorktree, stripAnsi } from './canv
 import type { CanvasCollision, CanvasReworkGuide, CanvasState, VerifyProfile, WorkflowMode, WorkspaceKind } from './protocol'
 import type { KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
-import { buildBackgroundRepairHandoff, checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
+import { buildBackgroundRepairHandoff, buildBotCardHandoffs, checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
 import { emptyStallReport, STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
 
 type Execute = (args: string[]) => Promise<Row>
@@ -530,15 +530,18 @@ export function createWorker(
       if (simulated || stopped || !cards.length) return
       state.bgRepairDispatched ??= {}
       let changed = false
-      for (const card of cards) {
+      // Kernel cards send one handoff to bot:UT; v1.0.6 Bot cards send one per target (own Bot + bot:UT copy),
+      // each deduplicated by card identity + item version + target.
+      const jobs = cards.flatMap(card => card.source === 'bot'
+        ? buildBotCardHandoffs(card).map(handoff => ({ card, id: handoff.key, handoff }))
+        : card.decisionId ? [{ card, id: card.decisionId, handoff: buildBackgroundRepairHandoff(card) }] : [])
+      for (const { card, id, handoff } of jobs) {
         if (stopped) break
-        const id = card.decisionId
-        if (!id || bgRepairInFlight.has(id)) continue
+        if (bgRepairInFlight.has(id)) continue
         const existing = state.bgRepairDispatched[id]
         if (existing && (existing.state === 'sent' || existing.state === 'reserved' || existing.attempts >= 3)) {
           continue
         }
-        const handoff = buildBackgroundRepairHandoff(card)
         const now = clock()
         const receipt = {
           decisionId: id,
@@ -563,14 +566,14 @@ export function createWorker(
           receipt.state = 'sent'
           receipt.at = clock()
           changed = true
-          orca.log((card.backgroundKind ? '内核技术提问已分流代答 → ' : '内核环境故障已自动分流 → ') + handoff.target + '（' + id + '）')
+          orca.log((card.source === 'bot' ? 'Bot 待办技术提问已退回改人话 → ' : card.backgroundKind ? '内核技术提问已分流代答 → ' : '内核环境故障已自动分流 → ') + handoff.target + '（' + id + '）')
         } catch (error) {
           const code = forwardErrorCode(error)
           if (!object(error).uncertain && !['runtime_timeout', 'runtime_unavailable', 'operation_unknown'].includes(code)) {
             receipt.state = 'failed'
           }
           state.bgRepairDispatched[id] = { ...receipt, errorCode: code }
-          orca.log('内核环境故障分流发送失败（' + id + '）：' + code)
+          orca.log((card.source === 'bot' ? 'Bot 待办技术提问分流发送失败（' : '内核环境故障分流发送失败（') + id + '）：' + code)
         } finally {
           bgRepairInFlight.delete(id)
         }
@@ -579,7 +582,7 @@ export function createWorker(
       // Keep dedup journal bounded while preserving all open cards and recent 200 entries.
       const entries = Object.entries(state.bgRepairDispatched)
       if (entries.length > 200) {
-        const activeIds = new Set(cards.map(c => c.decisionId).filter(Boolean))
+        const activeIds = new Set(jobs.map(j => j.id))
         const kept = entries
           .sort((a, b) => b[1].at - a[1].at)
           .filter(([id], idx) => activeIds.has(id) || idx < 200)
@@ -1045,7 +1048,7 @@ export function createWorker(
                 : '请按这条回复处理当前问题，若还有其他问题请继续请主人选择。'
 
         await sendCard(card,
-          '项目「' + card.projectName + '」的待办 #' + card.number + '「' + card.title + '」。问题：' + card.question +
+          '项目「' + card.projectName + '」的待办 #' + card.number + '「' + card.title + '」。问题：' + (card.techDetails?.rawQuestion || card.question) +
           '\n主人的回复：' + response + '\n' + action +
           (isGrillStep ? '' : '当前任务完成后，请检查本项目排队列表，自动开始下一条明确任务。') +
           (!input.isNotDone && (complete || isGrillConfirm) ? reportReminder() : ''))
@@ -1080,7 +1083,7 @@ export function createWorker(
         }
         await sendCard(card,
           '【决策卡 Grill me 盘清】项目「' + card.projectName + '」的待办 #' + card.number + '「' + card.title + '」。' +
-          '原问题：' + card.question + '\n' +
+          '原问题：' + (card.techDetails?.rawQuestion || card.question) + '\n' +
           '主人对这道题目前拿不准怎么选，请你**保持待办 #' + card.number + ' 开启、不要关闭**，立刻切进 grill-me 逐题引导模式：' +
           '结合仓库现状与业务利弊，把这道大题拆成 1 个最容易回答的小选择题，原地更新待办 #' + card.number + '（status=needs-you，问题开头带「【盘一盘】」，附 2~3 个带简短理由的推荐选项，每次只问 1 题）。' +
           '2~3 轮盘清主人的真实意图后，原地推 1 张开头带「【盘清确认】」的一句话最终方案确认卡，主人点确认后立刻执行。')
@@ -2283,13 +2286,20 @@ export function createWorker(
       })),
       handlePanel('queue.takeoverRepair', ({ decisionId }) => serialize(async () => {
         const id = str(decisionId)
-        if (!id || !snapshot.backgroundRepair?.some(c => c.decisionId === id)) {
+        const hit = id ? snapshot.backgroundRepair?.find(c => (c.decisionId ?? c.backgroundKey) === id) : undefined
+        if (!hit) {
           throw new Error('该后台排障项已更新或已结案，请刷新查看')
         }
         state.takenOverDecisions ??= {}
         state.takenOverDecisions[id] = clock()
-        focusedDecisionId = id
-        delete state.tailOrder['kernel/' + id]
+        if (hit.decisionId !== undefined) {
+          focusedDecisionId = id
+          delete state.tailOrder['kernel/' + id]
+        } else {
+          // v1.0.6: Bot card — the owner may still answer it through the normal channel.
+          focusedDecisionId = 'bot:' + hit.botName + ':' + hit.number
+          delete state.tailOrder[itemKey(hit.number, hit.botName, bot)]
+        }
         return publishAction()
       })),
       handlePanel('canvas.openChat', ({ projectId, botName: targetBot, chatId: targetChatId }) => interact('canvas/chat', async () => {

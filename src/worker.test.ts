@@ -7,6 +7,7 @@ import { join } from 'node:path'
 // @ts-ignore Node built-in
 import { randomUUID } from 'node:crypto'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { technicalFeatures } from './review-card'
 import { aggregate, classifyKernelEnvFault, cleanGoalTitle, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources, formatKernelDecisionContext, formatKernelDecisionQuestion, inferOptionConsequence, localState, parseProjectConfig, parseProjectGroups, parseQuestion } from './queue-core'
 import type { Row } from './queue-core'
 import { createWorker, loadBotMeta, loadModelConfig, loadProjectConfig, loadProjectGroups, resolveOrcaCli, saveModelConfig, saveProjectArchived, saveProjectStage } from './worker'
@@ -2798,4 +2799,145 @@ test('v1.0.3 增补：worker_question 走后台分流交给 bot:UT（去重、�
     await worker.deactivate()
     kernel.cleanup()
   }
+})
+
+// ---------------------------------------------------------------------------
+// v1.0.6: Bot 待办卡也套用技术分流与展示层中文化
+// ---------------------------------------------------------------------------
+const botCard295: Row = {
+  number: 295, status: 'needs-you', __botName: '项目经理', createdAt: 1000, lastEventId: 'ev-295-a',
+  title: '要不要允许返工时在受保护的测试入口 run.ts 只追加接入新测试（不改任何现有断言）？',
+  question: {
+    gist: '上一轮 cross_model_review 被驳回，审查器认为 run.ts 里的接入点没有覆盖新增用例。',
+    text: '要不要允许返工时在受保护的测试入口 run.ts 只追加接入新测试（不改任何现有断言）？\n- 允许只追加\n- 不允许，继续按原样返工'
+  },
+  description: '上一轮 cross_model_review 被驳回，审查器认为 run.ts 里的接入点没有覆盖新增用例。',
+  doneMeans: '新测试接入并通过 cross_model_review'
+}
+const botCardPlain: Row = {
+  number: 301, status: 'needs-you', __botName: '项目经理', createdAt: 1100, lastEventId: 'ev-301-a',
+  title: '登录页要不要加微信快捷登录？',
+  question: { gist: '运营希望提高新用户转化。', text: '登录页要不要加微信快捷登录？\n- 加上\n- 先不加' }
+}
+
+test('v1.0.6 项目经理 #295 技术卡不进主人队列：折叠为后台处理、不计待处理数、给项目经理和 UT 各一条 handoff、同版本只发一次', async () => {
+  const items: Row[] = [{ ...botCard295, version: 1 }, botCardPlain]
+  const replies: string[][] = []
+  const sends: string[][] = []
+  const run = async (args: string[]): Promise<Row> => {
+    if (args[0] === 'orchestration' && args[1] === 'send') { sends.push(args); return { messageId: 'msg_' + sends.length } }
+    if (args[0] === 'agent' && args[1] === 'send') replies.push(args)
+    if (args[0] === 'repo') return { repos: [] }
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    if (args[1] === 'item') return args.includes('项目经理') ? { items } : { items: [] }
+    return {}
+  }
+  const host = mockHost({ settings: { dataSourceMode: 'bots' } })
+  let worker = await mountWorker(createTestWorker(run, { botMetaLoader: dualBotMeta }), { host })
+  try {
+    const view = await worker.request('queue.getState', { tab: 'queue' })
+    assert.equal(view.activeCount, 1)
+    assert.deepEqual(view.activeQueue.map(c => c.number), [301])
+    assert.equal(view.activeQueue[0].question, '登录页要不要加微信快捷登录？')
+    assert.equal(view.backgroundRepairCount, 1)
+    const folded = view.backgroundRepair[0]
+    assert.equal(folded.number, 295)
+    assert.equal(folded.source, 'bot')
+    assert.equal(folded.backgroundKind, 'bot_technical')
+    assert.match(folded.techDetails!.raw, /run\.ts/)
+    assert.match(folded.techDetails!.raw, /cross_model_review/)
+    // 技术项目数不再把项目标成「等你」
+    const projects = await worker.request('queue.getState', { tab: 'projects' })
+    assert.equal(projects.projects.reduce((n, p) => n + p.activeNeedsYouCount, 0), 1)
+
+    const bySubject = sends.filter(a => a[a.indexOf('--subject') + 1].startsWith('[技术提问改人话]'))
+    assert.equal(bySubject.length, 2)
+    const targets = bySubject.map(a => a[a.indexOf('--to') + 1]).sort()
+    assert.deepEqual(targets, ['bot:UT', 'bot:项目经理'])
+    for (const args of bySubject) assert.equal(args[args.indexOf('--type') + 1], 'handoff')
+    const pm = bySubject.find(a => a[a.indexOf('--to') + 1] === 'bot:项目经理')!
+    const body = pm[pm.indexOf('--body') + 1]
+    assert.match(body, /你挂给主人的问题含技术细节，主人要求技术问题由你和 UT 自行决定/)
+    assert.match(body, /能自己定的直接定并取消提问；确实需要主人拍板的业务取舍，请改成一句人话 \+ 至少 2 个选项重新挂/)
+    assert.match(body, /原问题：[\s\S]*受保护的测试入口 run\.ts/)
+    assert.match(bySubject.find(a => a[a.indexOf('--to') + 1] === 'bot:UT')![bySubject[0].indexOf('--body') + 1], /UT 兜底/)
+
+    // 同一版本：无关事件、刷新与重启都不再发
+    items[0] = { ...items[0], lastEventId: 'ev-295-b' }
+    await worker.request('queue.refresh')
+    await worker.request('queue.refresh')
+    await worker.deactivate()
+    worker = await mountWorker(createTestWorker(run, { botMetaLoader: dualBotMeta }), { host })
+    await worker.request('queue.refresh')
+    assert.equal(sends.filter(a => a[a.indexOf('--subject') + 1].startsWith('[技术提问改人话]')).length, 2)
+
+    // 项目经理改了问题（新版本）仍含技术词，则再发一次
+    items[0] = { ...items[0], version: 2 }
+    await worker.request('queue.refresh')
+    assert.equal(sends.filter(a => a[a.indexOf('--subject') + 1].startsWith('[技术提问改人话]')).length, 4)
+
+    // 作答通道不变：主人接管后，卡回到待处理队列，选项原样可答
+    const updated = await worker.request('queue.getState', { tab: 'queue' })
+    await worker.request('queue.takeoverRepair', { decisionId: updated.backgroundRepair[0].backgroundKey! })
+    const taken = await worker.request('queue.getState', { tab: 'queue' })
+    assert.equal(taken.backgroundRepairCount, 0)
+    assert.equal(taken.activeCount, 2)
+    assert.equal(taken.activeQueue[0].number, 295)
+    const c = taken.activeQueue[0]
+    assert.deepEqual(c.replies.map(r => r.label), ['允许只追加', '不允许，继续按原样返工'])
+    await worker.request('queue.respond', {
+      itemNumber: c.number, botName: c.botName, eventId: c.eventId, projectName: c.projectName,
+      itemTitle: c.title, chatId: c.chatId, responseText: c.replies[0].label
+    })
+    assert.equal(replies.length, 1)
+    assert.equal(replies[0][2], 'orca_session_id:home')
+    assert.match(replies[0][3], /待办 #295[\s\S]*主人的回复：允许只追加/)
+  } finally { await worker.deactivate() }
+})
+
+test('v1.0.6 人话 Bot 卡照常展示，英文系统词只在展示层转中文，原文进技术细节，选项回传原文', () => {
+  const plain = aggregate({ repos: [], worktrees: [], chats: [], items: [botCardPlain] }, localState(), 5000, () => true, '项目').snapshot
+  assert.equal(plain.activeQueue.length, 1)
+  assert.equal((plain.backgroundRepair ?? []).length, 0)
+  assert.equal(plain.activeQueue[0].question, '登录页要不要加微信快捷登录？')
+  assert.equal(plain.activeQueue[0].techDetails, undefined)
+
+  const english: Row = {
+    ...botCardPlain, number: 302, title: '是否等 review 结束后再发布？',
+    question: { gist: '运营说 review 还在进行。', text: '要等 review 结束吗？', options: [
+      { label: '等 review 结束', detail: '等到 approved 再发布' }, { label: '先暂停' }
+    ] }
+  }
+  const { snapshot } = aggregate({ repos: [], worktrees: [], chats: [], items: [english] }, localState(), 5000, () => true, '项目')
+  assert.equal((snapshot.backgroundRepair ?? []).length, 0)
+  const card = snapshot.activeQueue[0]
+  assert.equal(card.question, '要等审查结束吗？')
+  assert.equal(card.replies[0].label, '等审查结束')
+  assert.equal(card.replies[0].answer, '等 review 结束')
+  assert.equal(card.techDetails?.rawQuestion, '要等 review 结束吗？')
+  assert.match(card.techDetails!.raw, /等到 approved 再发布/)
+  assert.ok(!/review|approved/i.test([card.question, card.summary, card.contextSummary!.goal,
+    ...card.replies.flatMap(r => [r.label, r.detail])].join('\n')))
+})
+
+test('v1.0.6 仅标题过长、仅卡点或选项含技术词也分流，纯后台项目没有待处理标记', () => {
+  const items = [
+    { ...botCardPlain, title: '长'.repeat(61) },
+    { ...botCardPlain, number: 302, question: { gist: '需要 dispatch', text: '要继续吗？' } },
+    { ...botCardPlain, number: 303, question: '要继续吗？\n- 让 worker 继续\n- 暂停' }
+  ]
+  const { snapshot } = aggregate({ ...emptySources(), items }, localState(), 5000, () => true, '项目')
+  const view = currentView(snapshot, { tab: 'projects' })
+  assert.equal(view.activeCount, 0)
+  assert.equal(view.backgroundRepairCount, 3)
+  assert.equal(view.projectCounts.needsYou, 0)
+  assert.equal(view.projects[0].activeNeedsYouCount, 0)
+})
+
+test('v1.0.6 技术词表：run.ts / .ts / 审查器 / 受保护 / 断言 / 入口 / 内核任务 / 交叉审查 / cross_model_review 都算技术细节，人话不算', () => {
+  for (const text of ['改 run.ts', '.ts', '见 index.ts', 'worker', 'dispatch', 'fooBar', '审查器不认', '受保护目录', '不改任何现有断言', '测试入口', '这个内核任务', '交叉审查没过', 'cross_model_review 驳回', 'protected paths'])
+    assert.ok(technicalFeatures(text).length > 0, text)
+  for (const text of ['登录页要不要加微信快捷登录？', '今晚还是明早发布？', '先暂停还是继续返工？'])
+    assert.equal(technicalFeatures(text).length, 0, text)
 })

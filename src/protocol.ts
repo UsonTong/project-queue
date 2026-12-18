@@ -81,8 +81,10 @@ export type QueueCard = ItemSummary & {
   backgroundRepairEscalated?: boolean
   backgroundRepairDispatchedAt?: number
   /** v1.0.3: non-env cards diverted to bot:UT (worker_question / no options / technical text). */
-  backgroundKind?: 'worker_question' | 'no_options' | 'technical'
+  backgroundKind?: 'worker_question' | 'no_options' | 'technical' | 'bot_technical'
   backgroundLabel?: string
+  /** Bot name, item number and version for handoff deduplication and manual takeover. */
+  backgroundKey?: string
 }
 
 export type Project = {

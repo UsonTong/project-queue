@@ -319,26 +319,39 @@ export function reviewGoal(cleanTitle: string, specGoal = ''): string {
 }
 
 // v1.0.3 addendum: owner-queue readiness. Cards whose headline/blocker still look technical go to bot:UT.
-const TECH_KEYWORD_RE = /(?<![A-Za-z])(?:protected_files|sensitive_paths|source_test_refs|clean_commands|unverified|npm|npx|pnpm|yarn|build|gradlew?|tsc|node_modules|stack ?trace|exit code|stderr|stdout)(?![A-Za-z])/i
+const TECH_KEYWORD_RE = /(?<![A-Za-z])(?:protected_files|sensitive_paths|source_test_refs|clean_commands|unverified|npm|npx|pnpm|yarn|build|gradlew?|tsc|node_modules|stack ?trace|exit code|stderr|stdout|protected)(?![A-Za-z])/i
+// v1.0.6: Chinese technical words that the owner cannot act on either (also applied to Bot queue cards).
+const TECH_CN_RE = /审查器|受保护|断言|入口|内核任务|交叉审查|跨模型审查/
 const TECH_IDENT_RE = /(?<![\w])(?:[a-z]+[A-Z]\w*|[A-Z][a-z0-9]+[A-Z]\w*|[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*){2,})(?![\w])/
+const EXTENSION_RE = new RegExp(String.raw`\.(?:${FILE_EXT})(?![\w])`, 'i')
+const BOT_SYSTEM_RE = /(?<![A-Za-z])(?:workers?|dispatch(?:es|ed)?)(?![A-Za-z])/i
 const DOTFILE_RE = /(?:^|[\s、，,（(“"'`])\.(?:npmrc|env|gitignore|gitattributes|editorconfig|prettierrc|eslintrc|nvmrc|yarnrc)\b/i
 const ABS_PATH_RE = /[A-Za-z]:[\\/]|(?:^|\s)\/(?:Users|home|srv|var|tmp|opt|etc|mnt|root|app|workspace)\//
 
 export const OWNER_TITLE_MAX = 60
 
-export function technicalFeatures(text: string): string[] {
+export function technicalFeatures(text: string, source: 'bot' | 'kernel' = 'bot'): string[] {
   const s = String(text || '')
   const hits: string[] = []
   FILE_RE.lastIndex = 0
   if (FILE_RE.test(s)) hits.push('文件路径或扩展名')
   FILE_RE.lastIndex = 0
-  if (DOTFILE_RE.test(s) || ABS_PATH_RE.test(s)) hits.push('文件路径或扩展名')
+  if (DOTFILE_RE.test(s) || ABS_PATH_RE.test(s) || EXTENSION_RE.test(s)) hits.push('文件路径或扩展名')
   if (TECH_IDENT_RE.test(s)) hits.push('代码标识符')
-  if (TECH_KEYWORD_RE.test(s)) hits.push('技术关键词')
+  if (TECH_KEYWORD_RE.test(s) || (source === 'bot' && BOT_SYSTEM_RE.test(s))) hits.push('技术关键词')
+  if (TECH_CN_RE.test(s)) hits.push('中文技术词')
   return [...new Set(hits)]
 }
 
-export type OwnerTriage = { divert: boolean; kind: '' | 'worker_question' | 'no_options' | 'technical'; label: string; reasons: string[] }
+export type OwnerTriage = { divert: boolean; kind: '' | 'worker_question' | 'no_options' | 'technical' | 'bot_technical'; label: string; reasons: string[] }
+
+/** Bot cards are checked before display translation, including both the item title and the question. */
+export function triageBotCard(title: string, headline: string, texts: string[]): OwnerTriage {
+  const reasons = [title, headline, ...texts].flatMap(text => technicalFeatures(text))
+  if ([title, headline].some(text => [...text].length > OWNER_TITLE_MAX)) reasons.push(`标题超过 ${OWNER_TITLE_MAX} 字`)
+  if (!reasons.length) return { divert: false, kind: '', label: '', reasons: [] }
+  return { divert: true, kind: 'bot_technical', label: '含技术细节', reasons: [...new Set(reasons)] }
+}
 
 /**
  * Deterministic gate for kernel cards that are not environment faults.
@@ -353,7 +366,8 @@ export function triageOwnerCard(input: { kind: string; options: number; headline
   if (input.ownerReserved && input.options >= 2) return { divert: false, kind: '', label: '', reasons: [] }
   if (kind === 'verification_failed' && input.options >= 2) return { divert: false, kind: '', label: '', reasons: [] }
   if (input.options < 2) return { divert: true, kind: 'no_options', label: '缺少可点选项', reasons: [`只有 ${input.options} 个选项`] }
-  const reasons = [...technicalFeatures(input.headline), ...technicalFeatures(input.blocker)]
+  // Kernel cards already translate ordinary worker/dispatch references in place.
+  const reasons = [...technicalFeatures(input.headline, 'kernel'), ...technicalFeatures(input.blocker, 'kernel')]
   if ([...String(input.headline || '')].length > OWNER_TITLE_MAX) reasons.push(`标题超过 ${OWNER_TITLE_MAX} 字`)
   if (reasons.length) return { divert: true, kind: 'technical', label: '含技术细节', reasons: [...new Set(reasons)] }
   return { divert: false, kind: '', label: '', reasons: [] }
