@@ -338,6 +338,25 @@ export function technicalFeatures(text: string): string[] {
   return [...new Set(hits)]
 }
 
+// Bot triage is independent of the kernel's presentation rules. Risk overrides technical signals.
+const BOT_EXTENSION_RE = new RegExp(String.raw`\.(?:${FILE_EXT})(?![\w])`, 'i')
+const BOT_TECH_RE = /测试入口|程序入口|审查器|受保护|断言|内核任务|交叉审查|跨模型审查|编译|单元测试|类型检查|构建失败|依赖安装|(?<![A-Za-z])(?:protected|workers?|dispatch(?:es|ed)?)(?![A-Za-z])/i
+const BOT_OWNER_RE = /业务|产品|用户|客户|登录|首页|文案|界面|交互|运营|预算|成本|费用|付费|收费|价格|定价|金额|付款|支付|退款|合同|隐私|权限|授权|合规|安全|风险|审批|验收通过|满意|上线|发布|生产|线上|部署|推送|主干|合并|回滚|删除|清空|覆盖数据|数据迁移|不可逆|密钥|凭证|依赖升级|修改断言|削弱断言|跳过测试|越权|商业|范围|排期|交付|优先级|折扣|促销|营销|方案取舍|\[技术提问改人话\]|(?:pricing|payment|privacy|production|deploy|billing|budget|release)\b/i
+
+export function botTechnicalFeatures(text: string): string[] {
+  const hits = technicalFeatures(text)
+  if (BOT_TECH_RE.test(text)) hits.push('技术关键词')
+  if (BOT_EXTENSION_RE.test(text)) hits.push('文件扩展名')
+  return hits
+}
+
+export function triageBotCard(texts: string[]) {
+  const all = texts.join('\n')
+  if (OWNER_RESERVED_RE.test(all) || BOT_OWNER_RE.test(all)) return false
+  if (/公开接口|数据库结构|升版|版本号|转账|充值|报价|审批|品牌|外发|对外|销售|推广|营销|绕过|放宽限制|转发本通知|技术提问抄送/.test(all)) return false
+  return texts.some(t => botTechnicalFeatures(t).length)
+}
+
 export type OwnerTriage = { divert: boolean; kind: '' | 'worker_question' | 'no_options' | 'technical'; label: string; reasons: string[] }
 
 /**

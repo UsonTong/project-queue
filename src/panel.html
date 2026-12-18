@@ -1260,6 +1260,9 @@ html.light {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.bg-repair-bot { display: block }
+.bg-repair-bot summary { cursor: pointer; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.bg-repair-bot[open] > * + * { margin-top: 8px }
 .bg-repair-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap }
 .bg-repair-card-meta { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0 }
 .bg-repair-badge {
@@ -1552,7 +1555,8 @@ function mergeRawQuestionIntoTech(tech, rawQuestion, rawSummary, taskId) {
 function formatKernelContext(cur, qInfo) {
   const rawSummary = String(cur.summary || '').trim();
   const rawQuestion = qInfo && qInfo.translated ? qInfo.rawQuestion : '';
-  if (cur.source !== 'kernel') return { summary: rawSummary, tech: null };
+  // Bot cards keep the original wording in techDetails when the display layer translated it.
+  if (cur.source !== 'kernel') return { summary: rawSummary, tech: cur.techDetails && cur.techDetails.raw ? cur.techDetails : null };
   if (cur.techDetails && cur.techDetails.raw) {
     return {
       summary: rawSummary,
@@ -2186,6 +2190,7 @@ function renderQueueView(s) {
     mainBody = `
       <div class="q-titles">
         ${cur.source !== 'kernel' && cur.number > 0 ? `<div class="q-ctx">#${cur.number}</div>` : ''}
+        ${cur.source === 'bot' && cur.backgroundLabel ? `<div class="banner warn">${esc(cur.backgroundLabel)}</div>` : ''}
         <div class="q-headline">${esc(qInfo.question)}</div>
         ${ctxCardHtml}
         ${cur.decisionCount > 1 ? `<div class="q-ctx">共 ${cur.decisionCount} 问，先答第 1 问</div>` : ''}
@@ -2648,6 +2653,19 @@ function renderBackgroundRepairDrawer(s) {
   const list = s && s.backgroundRepair || [];
   if (!ui.showBgRepair || !list.length) return '';
   const cardsHtml = list.map(c => {
+    if (c.source === 'bot') {
+      const status = c.backgroundRepairDispatchedAt
+        ? `已交给 ${c.botName} 处理${c.botName === 'UT' ? '' : '，并抄送 UT'}（${relTime(c.backgroundRepairDispatchedAt)}）`
+        : '正在确认后台是否收到提问';
+      return `<details class="bg-repair-card bg-repair-bot">
+        <summary class="bg-repair-card-title">后台处理中 · ${esc(c.projectName)}</summary>
+        <div class="bg-repair-card-sum">${esc(status)}</div>
+        <pre class="techDetails-raw">${esc(c.techDetails?.raw || c.question)}</pre>
+        <div class="bg-repair-card-acts">
+          <button type="button" class="btn xs" data-act="takeover-bg-repair" data-decision="${esc(c.decisionId)}" ${ui.busy ? 'disabled' : ''}>接管到待处理并作答</button>
+        </div>
+      </details>`;
+    }
     const qInfo = formatKernelQuestion(c);
     const ctx = formatKernelContext(c, qInfo);
     const round = typeof c.reworkCount === 'number' ? c.reworkCount : 0;
@@ -2678,9 +2696,10 @@ function renderBackgroundRepairDrawer(s) {
       ${techHtml}
     </div>`;
   }).join('');
-  return `<section class="bg-repair-drawer" aria-label="后台排障中列表">
+  const heading = list.some(c => c.source === 'bot') ? '后台处理中（展开查看技术细节或接管作答）' : '后台排障中（已自动分流给 UT，超 2 轮将自动升回待处理）';
+  return `<section class="bg-repair-drawer" aria-label="后台处理列表">
     <div class="bg-repair-head">
-      <span class="bg-repair-title"><span class="dot blue"></span><span>后台排障中（已自动分流给 UT，超 2 轮将自动升回待处理）</span></span>
+      <span class="bg-repair-title"><span class="dot blue"></span><span>${heading}</span></span>
       <button type="button" class="btn ghost xs" data-act="toggle-bg-repair">收起</button>
     </div>
     <div class="bg-repair-list">${cardsHtml}</div>
@@ -2725,7 +2744,7 @@ function render() {
     `${patrol.checkedAt ? '运行中' : '正在巡检'}${patrol.mode === 'dry-run' ? '（仅识别）' : ''}${patrol.errors ? ' · 部分检查未完成' : ''}`);
   const bgCount = s ? (typeof s.backgroundRepairCount === 'number' ? s.backgroundRepairCount : (s.backgroundRepair ? s.backgroundRepair.length : 0)) : 0;
   const bgPill = bgCount > 0
-    ? `<button type="button" class="bg-repair-pill" data-act="toggle-bg-repair" aria-expanded="${ui.showBgRepair}" ${ui.busy ? 'disabled' : ''}><span class="dot blue"></span><span>后台排障中 ${bgCount}</span></button>`
+    ? `<button type="button" class="bg-repair-pill" data-act="toggle-bg-repair" aria-expanded="${ui.showBgRepair}" ${ui.busy ? 'disabled' : ''}><span class="dot blue"></span><span>${s.backgroundRepair?.some(c => c.source === 'bot') ? '后台处理中' : '后台排障中'} ${bgCount}</span></button>`
     : '';
   const statusBar = (patrolStatus || bgPill)
     ? `<div class="stall-status"><div class="stall-status-l">${patrolStatus ? `<span>停工巡检：${patrolStatus}</span>` : ''}</div>${bgPill}</div>`
@@ -2930,11 +2949,11 @@ document.addEventListener('click', (e) => {
       const opt = c && c.replies[Number(actBtn.dataset.opt)];
       if (!c || !opt) return;
       const isApprove = c.kind === 'review' && c.decisionCount === 1 &&
-        /^(?:满意(?:[，,、 ]*(?:标为完成|确认完成))?|确认满意|验收通过|通过验收|标为完成|确认完成)[。！!]?$/.test(opt.label);
+        /^(?:满意(?:[，,、 ]*(?:标为完成|确认完成))?|确认满意|验收通过|通过验收|标为完成|确认完成)[。！!]?$/.test(opt.answer || opt.label);
       void runAction(async () => {
         const upd = await request('queue.respond', {
           itemNumber: c.number, botName: c.botName, decisionId: c.decisionId, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
-          chatId: c.chatId, responseText: (c.source === 'kernel' && opt.answer) ? opt.answer : opt.label, isApproveComplete: isApprove
+          chatId: c.chatId, responseText: opt.answer || opt.label, isApproveComplete: isApprove
         });
         await acceptUpdate(upd);
         showNotice(c.source === 'kernel' ? (opt.answer ? '已答复内核决策卡，并附上必修项清单' : '已答复内核决策卡') : c.kind === 'grill' ? '已回复，正在梳理下一问…' : '已发给负责人');

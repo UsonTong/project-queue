@@ -1,7 +1,7 @@
 import type { KernelClient, KernelEvent, KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
 import type { Row } from './queue-core'
-import { object, rows, short, str } from './queue-core.ts'
+import { botHandoffKey, botHandoffTargets, object, rows, short, str } from './queue-core.ts'
 import type { QueueCard } from './protocol'
 
 const PAGE_SIZE = 1000
@@ -39,6 +39,41 @@ export function buildBackgroundRepairHandoff(card: QueueCard) {
     '请 bot:UT 在后台自动定位并修复该内核环境/派单故障，完成后通过内核接口重跑验收或推进任务；无需打扰主人。'
   ]
   return { target: UT_REPAIR_TARGET, sender: PLUGIN_SENDER, subject, body: lines.join('\n') }
+}
+
+/**
+ * A technical Bot question is kept out of the owner queue. Its own Bot is told to decide
+ * it (or rewrite it in plain language with ≥2 options); bot:UT gets a copy and decides if nobody else does.
+ * Returns one handoff per target; `key` is the dedup receipt key (card identity + item version + target).
+ */
+export function buildBotCardHandoffs(card: QueueCard) {
+  const owner = card.botName
+  const original = card.techDetails?.raw || card.question
+  const base = card.decisionId
+  if (!base) return []
+  const subjectTail = `${short(card.projectName, 36)} · ${owner} #${card.number}`
+  return botHandoffTargets(owner).map(target => {
+    const primary = target === `bot:${owner}`
+    const lines = primary
+      ? [
+        '你挂给主人的问题含技术细节，主人要求技术问题由你和 UT 自行决定。',
+        '能自己定的直接定并取消提问；确实需要主人拍板的业务取舍，请改成一句人话 + 至少 2 个选项重新挂。',
+        `待办：${owner} #${card.number}（项目：${card.projectName}）`,
+        '请勿转发本通知或重复创建技术提问。以下原文仅供参考。',
+        `原问题：${short(original, 1800)}`
+      ]
+      : [
+        `技术提问抄送。请先核对 ${owner} 是否已处理待办 #${card.number}，避免重复操作。`,
+        `请 UT 兜底：若 ${owner} 没有处理，由你判断并决定；确实需要主人拍板的业务取舍，请改成一句人话 + 至少 2 个选项再挂给主人。`,
+        `待办：${owner} #${card.number}（项目：${card.projectName}）`,
+        '请勿转发本通知或重复创建技术提问。以下原文仅供参考。',
+        `原问题：${short(original, 1800)}`
+      ]
+    return {
+      key: botHandoffKey(base, target), target, sender: PLUGIN_SENDER,
+      subject: `[技术提问改人话] ${subjectTail}`, body: lines.join('\n')
+    }
+  })
 }
 
 /** v1.0.3: worker questions and cards not fit for the owner queue are answered by bot:UT via the kernel API. */
