@@ -5,6 +5,7 @@ import { join } from 'node:path'
 // @ts-ignore Node built-in
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
+import { health, reportingFault } from './canvas-health'
 import { connections, deliveredId, overflowId, swimlaneConnections, taskId } from './canvas-edges'
 import { arrange, CARD_GAP_X, CARD_H, CARD_W, COMPACT_H, computeSafeViewport, FOCUS_H, groupId, LANE_PAD_Y, ZONE_GAP, type FlowNode } from './canvas-layout'
 import { aggregate, emptySources, localState } from './queue-core'
@@ -31,6 +32,56 @@ function merge(repos: ReturnType<typeof repo>[], projects: KernelProject[], task
     { kernel: { ledger, numberFor: () => -1, complete: true } })
   return result.snapshot.projects
 }
+
+test('慧印万家跟进模型 401 不代表执行退出，保持原进度时间并遮盖凭据', () => {
+  const history = new CanvasHistory()
+  const item = { title: '慧印万家', number: 308, __botName: 'UT', status: 'in_progress', createdAt: now - 600000 }
+  const read = (text: string, at: number, state = '') => canvasState(
+    { tasks: [], decisions: [], projects: [] }, history, now, [], {
+      botItems: [{ ...item, wait: { text, at, model: 'model-a' }, links: state ? [{ kind: 'dispatch', state, settledAt: now }] : [] }]
+    }).projects[0].tasks[0]
+  assert.equal(health(read('完成 1/6', now - 90000)), undefined)
+  const fault = '跟进模型 HTTP 401 Authorization: Bearer private-value https://private.invalid'
+  const card = read(fault, now - 5000)
+  assert.equal(health(card)?.execution, '未知')
+  assert.equal(health(card)?.bot, 'UT')
+  assert.equal(health(card)?.model, 'model-a')
+  assert.equal(health(card)?.at, now - 5000)
+  assert.equal(health(card)?.reason, '鉴权失败（401）')
+  assert.deepEqual(health(card)?.progress, { text: '完成 1/6', at: now - 90000 })
+  assert.ok(!JSON.stringify(card).includes('private'))
+  assert.equal(partitionCockpitTasks([card]).healthyRunning.length, 0)
+  assert.equal(health(read(fault, now - 5000, 'exited'))?.execution, '已退出')
+  const resumed = read('完成 2/6', now)
+  assert.equal(reportingFault(resumed), false)
+  assert.equal(health(resumed)?.recoveredAt, now)
+  assert.equal(health(resumed)?.progress?.text, '完成 2/6')
+})
+
+test('旧内核长任务和业务接口 401 不判模型故障，心跳不能代替回报恢复', () => {
+  const history = new CanvasHistory()
+  const t = task('abcdef12-task', 'running')
+  const read = () => canvasState({ projects: [project(t.projectId)], tasks: [t], decisions: [] }, history, now, []).projects[0].tasks[0]
+  const emit = (seq: number, eventType: string, payload: unknown) => history.append([{
+    seq, eventId: String(seq), eventType, entityId: t.id, taskId: t.id, ts: now - 600000 + seq, payload
+  }])
+  assert.equal(health(read()), undefined)
+  emit(1, 'execution.progress', { message: '订单接口 401 测试通过' })
+  assert.equal(health(read()), undefined)
+  emit(2, 'execution.progress', { message: '完成 1/6' })
+  emit(3, 'autopilot.message_received', { botName: '项目', model: 'model-b', message: '跟进模型 401 sk-secret-value' })
+  emit(4, 'lease.heartbeat', {})
+  const card = read()
+  assert.ok(reportingFault(card))
+  assert.equal(health(card)?.execution, '未知')
+  assert.equal(health(card)?.progress?.at, now - 599998)
+  assert.ok(!JSON.stringify(card).includes('secret-value'))
+  emit(5, 'execution.exited', {})
+  assert.equal(health(read())?.execution, '已退出')
+  emit(6, 'autopilot.message_received', { message: '已完成 2/6' })
+  assert.equal(reportingFault(read()), false)
+  assert.equal(health(read())?.execution, '已退出')
+})
 
 test('WSL 镜像和 Windows 单仓只显示一行，验收优先于旧排队', () => {
   const rows = merge([repo('halo-sfc')], [project('halo-sfc')], [task('验收', 'verifying')])

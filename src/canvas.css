@@ -1,4 +1,11 @@
 * { box-sizing: border-box }
+.reportList { flex: none; max-height: 24vh; overflow: auto; background: var(--surface); border-bottom: 1px solid var(--line) }
+.reportList button { display: grid; grid-template-columns: minmax(130px, 23%) 1fr; width: 100%; text-align: left; white-space: normal; align-items: center; padding: 8px 16px; gap: 12px; overflow-wrap: anywhere }
+.reportStatus { display: flex; flex-wrap: wrap; gap: 3px 14px; font-size: 12px; color: var(--ink-soft); border: 1px solid color-mix(in srgb, var(--gold) 38%, var(--line)); border-radius: var(--round); padding: 6px 12px; background: color-mix(in srgb, var(--gold) 6%, transparent); overflow-wrap: anywhere }
+.reportStatus strong { color: var(--gold) }
+.reportStatus span:last-child { flex-basis: 100% }
+.reportStatus.recovered { border-color: var(--green); background: var(--soft) }
+.reportStatus.recovered strong { color: var(--green) }
 body {
   margin: 0;
   --base: var(--background, var(--orca-background, #101215));
