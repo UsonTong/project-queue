@@ -83,6 +83,60 @@ test('旧内核长任务和业务接口 401 不判模型故障，心跳不能代
   assert.equal(health(read())?.execution, '已退出')
 })
 
+test('工作区 worker 原始余额告警保留进度，等待、旧消息、退出和再次告警均不恢复', () => {
+  const history = new CanvasHistory()
+  const warning = '⚠ Insufficient account balance'
+  const read = (message: string, offset: number, status = 'working') => canvasState(
+    { projects: [], tasks: [], decisions: [] }, history, now, [], {
+      worktrees: [{ worktreeId: 'wt308', workspaceKind: 'git', repo: 'design', status, bot: 'UT',
+        agents: [{ agentType: 'codex', model: 'model-a', taskTitle: '慧印万家', state: status,
+          lastAssistantMessage: message, updatedAt: now + offset }] }]
+    }).projects[0].tasks[0]
+  read('完成 1/6', -9000)
+  const failed = read(warning, -7000)
+  assert.equal(health(failed)?.reason, '额度不足')
+  assert.equal(health(failed)?.model, 'model-a')
+  assert.equal(health(failed)?.bot, 'UT')
+  for (const card of [
+    read('等待进度更新', -6000), read('正在查看日志', -5000), read('完成 2/6', -8000),
+    read('完成 1/6', -4000), read('已完成 1/6', -3500), read('已完成 3/6', -3000, 'exited'), read(warning, -2000)
+  ]) {
+    assert.ok(reportingFault(card))
+    assert.deepEqual(health(card)?.progress, { text: '完成 1/6', at: now - 9000 })
+  }
+  const recovered = read('完成 2/6', -1000)
+  assert.equal(health(recovered)?.recoveredAt, now - 1000)
+  assert.equal(health(recovered)?.progress?.text, '完成 2/6')
+  assert.ok(reportingFault(read(warning, 0)))
+})
+
+test('dispatch 和模型错误事件识别余额告警，普通支付和无上下文等待不判模型故障', () => {
+  const warning = '⚠ Insufficient account balance'
+  const item = { number: 308, title: '支付测试', status: 'in_progress', __botName: '项目' }
+  const read = (text: string, last = '') => canvasState({ projects: [], tasks: [], decisions: [] },
+    new CanvasHistory(), now, [], { botItems: [{ ...item, wait: { text, at: now },
+      links: [{ kind: 'dispatch', lastSaid: last, lastSaidAt: now, model: 'model-a' }] }] }).projects[0].tasks[0]
+  assert.equal(health(read(warning)), undefined)
+  assert.equal(health(read('跟进模型调用失败 ' + warning))?.reason, '额度不足')
+  assert.equal(health(read('', warning))?.reason, '额度不足')
+  assert.equal(health(read('订单支付余额不足', '支付模型测试 ' + warning)), undefined)
+  const history = new CanvasHistory()
+  const t = task('abcdef13-task', 'running')
+  const emit = (seq: number, eventType: string, message: string) => {
+    history.append([{ seq, eventId: String(seq), eventType, entityId: t.id, taskId: t.id, ts: now - 100 + seq,
+      payload: { message, model: 'model-b', botName: 'UT' } }])
+    return canvasState({ projects: [project(t.projectId)], tasks: [t], decisions: [] }, history, now, []).projects[0].tasks[0]
+  }
+  assert.equal(health(emit(1, 'execution.progress', 'checkout payment: ' + warning)), undefined)
+  emit(2, 'execution.progress', '完成 1/6')
+  assert.equal(health(emit(3, 'model.error', warning))?.reason, '额度不足')
+  assert.ok(reportingFault(emit(4, 'autopilot.message_received', '等待完成')))
+  assert.ok(reportingFault(emit(5, 'execution.progress', '普通提示')))
+  assert.ok(reportingFault(emit(6, 'execution.exited', '已退出')))
+  assert.ok(reportingFault(emit(7, 'model.error', warning)))
+  assert.equal(health(emit(8, 'autopilot.message_received', '回报成功'))?.recoveredAt, now - 92)
+})
+
 test('WSL 镜像和 Windows 单仓只显示一行，验收优先于旧排队', () => {
   const rows = merge([repo('halo-sfc')], [project('halo-sfc')], [task('验收', 'verifying')])
   assert.equal(rows.length, 1)

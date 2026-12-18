@@ -19,11 +19,19 @@ export function safeText(text: string) {
     .replace(/(?:\b(?:authorization|bearer|api[-_ ]?key|[\w-]*token|password|secret|cookie)\b["']?\s*[:=]?\s*|(?:sk|ghp)[-_])[^\n，。]*/gi, '[已隐藏]')
 }
 
+// The worker emits this warning without a provider or model prefix.
+export const workerBalanceWarning = (text: string) => /^⚠\uFE0F?\s*insufficient account balance[.!]?$/i.test(text.trim())
+
 function modelFailure(text: string, modelContext: boolean) {
+  if (/insufficient account balance|余额不足/i.test(text)) {
+    if (/支付|订单|钱包|付款|退款|银行|\b(?:payment|wallet|checkout|refund|order)\b/i.test(text)) return ''
+    return modelContext || /模型(?:调用|请求|服务|报错|错误)|跟进模型|调用模型|\b(?:model|llm)[ ._-]+(?:call|request|error|api)|\b(?:openai|anthropic)\b/i.test(text)
+      ? '额度不足' : ''
+  }
   if (!modelContext && !/模型|大语言模型|\b(?:llm|model|openai|anthropic|codex|claude|invalid_api_key)\b/i.test(text)) return ''
   if (/\b401\b|unauthorized|invalid_api_key|鉴权失败|认证失败/i.test(text)) return /\b401\b/.test(text) ? '鉴权失败（401）' : '鉴权失败'
   if (/\b403\b|forbidden/i.test(text)) return '访问被拒绝（403）'
-  if (/insufficient_quota|额度耗尽|余额不足/i.test(text)) return '额度不足'
+  if (/insufficient_quota|额度耗尽/i.test(text)) return '额度不足'
   if (/\b429\b|rate.limit|限流/i.test(text)) return '请求受限'
   if (/\b50[0234]\b|服务不可用|overloaded/i.test(text)) return '服务不可用'
   if (/超时|timed? ?out/i.test(text)) return '请求超时'
@@ -40,13 +48,24 @@ export function observe(h: ReportHistory, raw: string, at: number, bot = '', mod
     h.fault = { reason, at, bot: safeText(bot) || '未知', model: /^[\w./-]{1,100}$/.test(name) ? safeText(name) : '未知' }
     if (!at || !h.recoveredAt || at >= h.recoveredAt) delete h.recoveredAt
   }
-  if (!reason && !trusted) return
-  if (reason && (!progress || h.progress?.at)) return
-  if (!reason && /失败|错误|异常|error|failed|退出|中断|\b(?:401|403|429)\b/i.test(text)) return
-  if (!h.progress || (at && at > h.progress.at)) {
-    h.progress = { text: reason ? progress! : safeText(text).slice(0, 130), at: reason ? 0 : at }
+  if (reason) {
+    if (!h.progress && progress) h.progress = { text: progress, at: 0 }
+    return
   }
-  if (!reason && h.fault?.at && at > h.fault.at && at > (h.recoveredAt || 0)) h.recoveredAt = at
+
+  // Activity timestamps can advance while the same old assistant text is replayed.
+  if (!trusted || /等待|等候|待完成|未完成|失败|错误|异常|退出|中断|不足|⚠|\b(?:waiting|pending|failed|error|exited|insufficient|401|403|429)\b/i.test(text)) return
+  if (!progress && !/已(?:完成|验证|通过|交付|修复)|(?:回报|上报|验证|测试|构建)(?:成功|通过|已恢复)|\b(?:completed|succeeded|passed)\b/i.test(text)) return
+  const summary = safeText(text).slice(0, 130)
+  if (h.progress && (at <= h.progress.at || h.progress.text === summary)) return
+  if (h.fault && (!h.fault.at || at <= h.fault.at)) return
+  if (h.fault && !h.recoveredAt && progress) {
+    const previous = h.progress?.text.match(/(\d+)\s*\/\s*(\d+)/)
+    const current = progress.match(/(\d+)\s*\/\s*(\d+)/)
+    if (previous && current && previous[2] === current[2] && Number(current[1]) <= Number(previous[1])) return
+  }
+  h.progress = { text: summary, at }
+  if (h.fault && !h.recoveredAt) h.recoveredAt = at
 }
 
 export const executionLabel = (value?: string) => value === '执行中' ? value : '执行' + (value || '未知')

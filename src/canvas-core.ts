@@ -6,7 +6,7 @@ import type {
 } from './protocol'
 import { belongsTo, formatKernelDecisionQuestion, kernelReplies, object, parseQuestion, rows, short, str, type Row } from './queue-core.ts'
 
-import { health, observe, presentHealth, reportingFault, safeText, type ReportHistory } from './canvas-health.ts'
+import { health, observe, presentHealth, reportingFault, safeText, workerBalanceWarning, type ReportHistory } from './canvas-health.ts'
 
 export const STALL_THRESHOLD_MS = 180_000
 export const ADHOC_LANE_ID = 'lane/adhoc'
@@ -298,9 +298,10 @@ export class CanvasHistory {
       const error = str(data.error) || str(object(data.error).message) || str(data.reason)
       if (kind === 'task.dispatched') t.reports = {}
       if (kind === 'execution.exited') t.reports.exitedAt = at
-      if (report || error || kind.includes('model')) {
+      const workerWarning = workerBalanceWarning(error || raw) && (report || /^(?:worker|execution)\./.test(kind))
+      if (report || error || workerWarning || kind.includes('model')) {
         observe(t.reports, error || raw, at, str(data.botName) || str(data.bot), str(data.model),
-          kind.includes('model') || !!(error && data.model), report && !error)
+          workerWarning || kind.includes('model') || !!(error && data.model), report && !error)
       }
       const to = str(data.toStatus)
       if (at > t.lastEventAt) t.lastEventAt = at
@@ -1367,23 +1368,29 @@ function readBotReports(h: ReportHistory, item: Row, owner: string) {
   const dispatches = rows(item.links).filter(l => l.kind === 'dispatch')
   for (const link of dispatches) {
     const report = object(link.report)
-    observe(h, str(link.lastSaid), num(link.lastSaidAt), owner, str(link.model))
-    observe(h, str(report.body) || str(report.subject), num(report.at) || num(link.settledAt), owner, str(report.model))
+    const last = str(link.lastSaid)
+    const message = str(report.body) || str(report.subject)
+    const canReport = !['exited', 'failed', 'stopped'].includes(str(link.state))
+    observe(h, last, num(link.lastSaidAt), owner, str(link.model), workerBalanceWarning(last), canReport)
+    observe(h, message, num(report.at) || num(link.settledAt), owner, str(report.model) || str(link.model),
+      workerBalanceWarning(message), canReport)
   }
   const latest = dispatches.sort((a, b) => num(b.startedAt) - num(a.startedAt))[0]
   if (latest && ['exited', 'failed', 'stopped'].includes(str(latest.state))) h.exitedAt = num(latest.settledAt) || -1
   else if (latest) delete h.exitedAt
   const note = botItemWaitText(item)
   observe(h, note, num(wait.at) || num(item.noteAt), owner, str(wait.model) || str(item.model),
-    false, /进度|完成|回报恢复/.test(note))
+    !!wait.model && workerBalanceWarning(note), /进度|完成|回报|上报/.test(note))
 }
 
 function readWorktreeReports(h: ReportHistory, wt: ParsedWorktree) {
   for (const a of rows(wt.raw.agents)) {
-    observe(h, str(a.lastAssistantMessage), num(a.updatedAt), wt.bot, str(a.model))
+    const message = str(a.lastAssistantMessage)
+    observe(h, message, num(a.updatedAt), wt.bot, str(a.model), workerBalanceWarning(message),
+      wt.status !== 'exited' && !['exited', 'failed'].includes(str(a.state)))
   }
   const line = stripAnsi(str(wt.raw.preview)).trim().split('\n').at(-1)
-  if (line) observe(h, line, num(wt.raw.lastOutputAt), wt.bot, '', false, false)
+  if (line) observe(h, line, num(wt.raw.lastOutputAt), wt.bot, '', workerBalanceWarning(line) && rows(wt.raw.agents).length > 0, false)
   if (wt.status === 'exited') h.exitedAt = wt.lastActivityAt || -1
   else if (wt.isWorking) delete h.exitedAt
 }
