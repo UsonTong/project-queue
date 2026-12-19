@@ -13,7 +13,7 @@ export function tokenReader(file: string, optionsFile: string, source?: SessionS
   let last = -Infinity, reset = -Infinity, cursor = 0, partial = false
   let events: RecordRow[] = []
   let cached: Usage | undefined
-  return async (projects: CanvasProject[], trees: Row[], now: number, dispatches?: Map<string, Set<string>>) => {
+  return async (projects: CanvasProject[], trees: Row[], now: number, dispatches?: Map<string, Set<string>>, repos: Row[] = []) => {
     if (now >= last && now - last < 60000 && new Date(now).getDate() === new Date(last).getDate()) return cached
     last = now
     try {
@@ -55,12 +55,17 @@ export function tokenReader(file: string, optionsFile: string, source?: SessionS
       const bindings = agentBindings(trees)
       let degraded = false
       if (source) {
-        const workers = trees.length && events.length
+        if (events.length && !repos.length && source.repos) {
+          repos = await source.repos().catch(() => { degraded = true; return [] })
+        }
+        const workers = events.length
           ? await source.workers().catch(() => { degraded = true; return [] }) : []
-        try { if (events.length) bindings.push(...await sessionBindings(source.file, trees, workers)) }
+        try { if (events.length) bindings.push(...await sessionBindings(source.file, trees, workers, events.map(e => e.session), repos)) }
         catch { degraded = true }
       }
-      cached = summarize(projects, [...bindings, ...(options.bindings ?? [])], events, now, options, partial, dispatches)
+      cached = summarize(projects, [...bindings, ...(options.bindings ?? [])], events, now, options, partial, dispatches, repos)
+      // Never serialize session, path or dispatch keys to the panel.
+      for (const group of cached.projects) group.tasks.forEach((t, i) => { t.id = String(i) })
       if (degraded) cached.mappingLimited = true
     } catch {
       cached = undefined

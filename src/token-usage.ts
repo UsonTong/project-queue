@@ -7,7 +7,8 @@ export type RequestUsage = {
 }
 export type Binding = {
   session: string; task?: string; dispatch?: string; address?: string; fastSetting?: boolean
-  from?: number; until?: number; origin?: string
+  from?: number; until?: number; origin?: string; workspace?: string; project?: number
+  official?: boolean; reused?: boolean
 }
 export type Limits = { budget?: number; context?: number; growth?: number }
 function counters() {
@@ -15,9 +16,10 @@ function counters() {
     fast: 0, setting: 0, unknown: 0, long: 0, alerts: [] as string[] }
 }
 type Stats = ReturnType<typeof counters>
+type Group = { id: string; label?: string; stats: Stats; tasks: { id: string; label?: string; stats: Stats }[] }
 export type Usage = {
   at: number; partial: boolean; mappingLimited?: boolean; total: Stats; unassigned: Stats
-  projects: { id: string; stats: Stats; tasks: { id: string; stats: Stats }[] }[]
+  matched: Stats; projectOnly: Stats; workspaceOnly: Stats; projects: Group[]
 }
 export type UsageState = { usage?: Usage }
 
@@ -30,33 +32,73 @@ export function agentBindings(trees: Row[]): Binding[] {
   })).filter(b => b.session))
 }
 
-export function summarize(projects: CanvasProject[], bindings: Binding[], requests: RequestUsage[],
-  now: number, limits: Limits = {}, partial = false, dispatches?: Map<string, Set<string>>): Usage {
-  const midnight = new Date(now).setHours(0, 0, 0, 0)
-  const total = counters(), unassigned = counters()
-  const groups = projects.map(p => ({ id: p.id, stats: counters(),
-    tasks: p.tasks.map(t => ({ id: t.id, stats: counters() })) }))
-  type Owner = { project: Stats; task: Stats }
+type Owner = { id: string; lane?: number }
+function taskIndex(projects: CanvasProject[], dispatches?: Map<string, Set<string>>) {
   const index = new Map<string, Owner | null>()
-  projects.forEach((p, i) => p.tasks.forEach((t, j) => {
-    const owner = { project: groups[i].stats, task: groups[i].tasks[j].stats }
-    function add(prefix: string, id?: string) {
-      if (!id) return
-      const key = prefix + id
-      index.set(key, index.has(key) && index.get(key) !== owner ? null : owner)
-    }
-    add('t', t.id)
-    add('d', t.dispatchId)
-    if (t.source === 'kernel') dispatches?.get(t.id)?.forEach(id => add('d', id))
-    t.workers?.forEach(w => add('d', w.dispatchId))
-    // Kernel worktree selection can use prompt fragments. Require task or dispatch evidence there.
-    if (t.source === 'session' || !t.source) add('a', t.sessionAddress)
+  function add(key: string, owner: Owner) {
+    const existing = index.get(key)
+    index.set(key, existing === undefined || existing?.id === owner.id && existing.lane === owner.lane ? owner : null)
+  }
+  projects.forEach((p, lane) => p.tasks.forEach(t => {
+    const owner = { id: t.id, lane }
+    add('t' + t.id, owner)
+    if (t.dispatchId) add('d' + t.dispatchId, owner)
+    t.workers?.forEach(w => { if (w.dispatchId) add('d' + w.dispatchId, owner) })
+    if (t.sessionAddress && (t.source === 'session' || !t.source)) add('a' + t.sessionAddress, owner)
   }))
+  dispatches?.forEach((ids, id) => {
+    const owner = index.get('t' + id)
+    if (owner === null) return
+    const task = owner ?? { id }
+    ids.forEach(dispatch => add('d' + dispatch, task))
+  })
+  return index
+}
+
+function resolve(list: Binding[], at: number, index: Map<string, Owner | null>) {
+  const tasks = new Map<string, Owner>()
+  const direct = new Set<Owner | null>()
+  const origins = new Set<string>(), locations = new Set<string>()
+  let ambiguous = false, blocked = false, setting = false, project: number | undefined
+  for (const b of list) {
+    if (b.workspace) {
+      locations.add(b.workspace)
+      project = b.project
+    }
+    if (b.origin) origins.add(b.origin)
+    setting ||= b.fastSetting === true
+    if (at < (b.from ?? 0) || at >= (b.until ?? Infinity)) {
+      if (b.official) blocked = true
+      continue
+    }
+    if (b.reused && !(b.from && b.until)) ambiguous = true
+    const byTask = b.task ? index.get('t' + b.task) : undefined
+    const byDispatch = b.dispatch ? index.get('d' + b.dispatch) : undefined
+    if (byTask === null || byDispatch === null) ambiguous = true
+    for (const owner of [byTask, byDispatch]) if (owner) tasks.set(owner.id, owner)
+    if (!byTask && !byDispatch && b.task && b.official) tasks.set(b.task, { id: b.task })
+    if (b.address && index.has('a' + b.address)) direct.add(index.get('a' + b.address)!)
+  }
+  // Only explicit half-open intervals separate reused sessions. Never infer time from activity.
+  const conflict = origins.size > 1 || locations.size > 1
+  const selected = tasks.size === 1 ? tasks.values().next().value :
+    !tasks.size && !blocked && direct.size === 1 ? direct.values().next().value : undefined
+  return { owner: conflict || ambiguous ? undefined : selected, setting: setting && !conflict,
+    project: conflict ? undefined : project, workspace: !conflict && locations.size === 1 }
+}
+
+export function summarize(projects: CanvasProject[], bindings: Binding[], requests: RequestUsage[],
+  now: number, limits: Limits = {}, partial = false, dispatches?: Map<string, Set<string>>, repos: Row[] = []): Usage {
+  const midnight = new Date(now).setHours(0, 0, 0, 0)
+  const total = counters(), unassigned = counters(), matched = counters(), projectOnly = counters(), workspaceOnly = counters()
+  const groups = new Map<string, Group>()
+  const taskStats = new Map<string, Stats>()
+  const index = taskIndex(projects, dispatches)
   const links = new Map<string, Binding[]>()
+  const cache = new Map<string, ReturnType<typeof resolve>>()
   for (const b of bindings) {
     if (!b.session) continue
     const list = links.get(b.session) ?? []
-    // Bound pathological session reuse without choosing an arbitrary owner.
     if (list.length <= 32) list.push(b)
     links.set(b.session, list)
   }
@@ -69,34 +111,42 @@ export function summarize(projects: CanvasProject[], bindings: Binding[], reques
     if (![r.at, r.input, r.output, r.cached].every(n => Number.isSafeInteger(n) && n >= 0)
       || r.cached > r.input) { partial = true; continue }
     seen.add(r.id)
-    const candidates = new Set<Owner | null>()
-    const direct = new Set<Owner | null>()
-    const origins = new Set<string>()
-    const claims = new Set<string>()
-    let missingClaim = false, setting = false
-    const matches = links.get(r.session) ?? []
-    if (matches.length > 32) partial = true
-    for (const b of matches.length > 32 ? [] : matches) {
-      if (r.at < (b.from ?? 0) || r.at >= (b.until ?? Infinity)) continue
-      if (b.origin) origins.add(b.origin)
-      if (b.origin && (b.task || b.dispatch)) {
-        claims.add(b.task || b.dispatch!)
-        if (!index.has('t' + b.task) && !index.has('d' + b.dispatch)) missingClaim = true
+    let hit = cache.get(r.session)
+    if (!hit) {
+      const list = links.get(r.session) ?? []
+      if (list.length > 32) partial = true
+      hit = resolve(list.length > 32 ? [] : list, r.at, index)
+      if (!list.some(b => b.from != null || b.until != null)) cache.set(r.session, hit)
+    }
+    const { owner, project, workspace, setting } = hit
+    const buckets = [total, owner ? matched : project != null ? projectOnly : workspace ? workspaceOnly : unassigned]
+    if (owner || project != null) {
+      const key = project != null ? 'repo' + project : owner?.lane != null ? 'lane' + owner.lane : 'other'
+      let group = groups.get(key)
+      if (!group) {
+        const name = project != null ? str(repos[project]?.displayName) : ''
+        const safe = /^[\p{L}\p{N} ._-]{1,36}$/u.test(name) && !/[A-Za-z0-9_-]{28,}/.test(name)
+        const label = project != null ? safe ? name : '项目 ' + (project + 1) :
+          owner?.lane != null ? '画布项目 ' + (owner.lane + 1) : '派发任务 · 项目待确认'
+        group = { id: key, label, stats: counters(), tasks: [] }
+        groups.set(key, group)
       }
-      setting ||= b.fastSetting === true
-      for (const key of ['t' + (b.task || ''), 'd' + (b.dispatch || ''), 'a' + (b.address || '')]) {
-        if (index.has(key)) {
-          const matches = key.startsWith('a') && b.origin ? direct : candidates
-          matches.add(index.get(key)!)
+      buckets.push(group.stats)
+      if (owner) {
+        const taskKey = key + '/' + owner.id
+        let stats = taskStats.get(taskKey)
+        if (!stats) {
+          stats = counters()
+          taskStats.set(taskKey, stats)
+          const number = group.tasks.length + 1
+          const label = (owner.lane == null ? '派发任务 ' : '画布任务 ') + number
+          group.tasks.push({ id: owner.lane == null ? 'hidden' + number : owner.id, label, stats })
         }
+        buckets.push(stats)
       }
     }
-    // Exact task/dispatch evidence supersedes the workspace's direct-session mirror.
-    const resolved = candidates.size ? candidates : direct
-    const reused = origins.size > 1 || (claims.size > 1 && missingClaim)
-    const owner = !reused && resolved.size === 1 ? resolved.values().next().value : null
     const tokens = r.input + r.output
-    for (const c of owner ? [total, owner.project, owner.task] : [total, unassigned]) {
+    for (const c of buckets) {
       if (r.at >= midnight) c.today += tokens
       if (r.at < now - day) continue
       c.rolling += tokens
@@ -114,10 +164,12 @@ export function summarize(projects: CanvasProject[], bindings: Binding[], reques
     if (c.today >= positive(limits.budget, Infinity)) c.alerts.push('达今日软预算')
     if (c.recent >= positive(limits.growth, 50000) && c.recent >= c.previous * 2) c.alerts.push('近一小时激增')
     if (c.long) c.alerts.push('长上下文 ×' + c.long)
-    return c.today || c.rolling
   }
-  finish(total)
-  finish(unassigned)
-  for (const p of groups) p.tasks = p.tasks.filter(t => finish(t.stats))
-  return { at: now, partial, total, unassigned, projects: groups.filter(p => finish(p.stats)) }
+  for (const c of [total, matched, projectOnly, workspaceOnly, unassigned]) finish(c)
+  for (const p of groups.values()) {
+    finish(p.stats)
+    for (const t of p.tasks) finish(t.stats)
+  }
+  return { at: now, partial, total, matched, projectOnly, workspaceOnly, unassigned,
+    projects: [...groups.values()].sort((a, b) => b.stats.today - a.stats.today || b.stats.rolling - a.stats.rolling) }
 }

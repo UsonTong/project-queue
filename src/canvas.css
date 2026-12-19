@@ -2123,8 +2123,8 @@ main.withDrawer .singleCockpit {
   .running i, aside.detailDrawer, .react-flow .react-flow__edge.animated path { animation: none }
 }
 
-.usageMonitor summary { cursor: pointer; padding: 6px 9px; border: 1px solid var(--line); border-radius: var(--round); color: var(--ink-soft) }
-.usageMonitor[open] summary { color: var(--blue) }
+.usageMonitor > summary { cursor: pointer; padding: 6px 9px; border: 1px solid var(--line); border-radius: var(--round); color: var(--ink-soft) }
+.usageMonitor[open] > summary { color: var(--blue) }
 .usageMonitor section { position: fixed; right: 12px; top: 56px; z-index: 100; width: min(560px, 95vw); max-height: 75vh; overflow: auto; padding: 16px; color: var(--ink); background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--round); box-shadow: 0 12px 36px #0005; font-size: 12px; white-space: normal }
 .usageMonitor h3 { margin: 0 0 10px; display: flex; justify-content: space-between }
 .usageMonitor p, .usageMonitor small, .usageRow div, .usageRow span { color: var(--sub); font-weight: normal }
@@ -2134,3 +2134,8 @@ main.withDrawer .singleCockpit {
 .usageRow div { grid-column: 1 / -1; text-align: left; font-size: 11px }
 .usageTask { padding-left: 16px; color: var(--ink-soft) }
 .usageTask b, .usageTask strong { font-weight: 400 }
+.usageGroup > summary { cursor: pointer; display: block }
+.usageGroup > summary strong::before { content: '▸ '; color: var(--sub) }
+.usageGroup[open] > summary strong::before { content: '▾ ' }
+.usageGroup > summary:hover { background: var(--hover) }
+.usageMonitor section h3:not(:first-child) { padding-top: 12px }

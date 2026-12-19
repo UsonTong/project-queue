@@ -136,3 +136,68 @@ test('Token 真实结构投影、复用冲突、重派、旧计价字段与只�
     } finally { db.close() }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('Token 反查不可见工作区，四级互斥、匿名、软预算和缺清单回退', async () => {
+  // @ts-ignore Node built-in
+  const { DatabaseSync } = await import('node:sqlite')
+  const dir = mkdtempSync(join(tmpdir(), 'token-layers-'))
+  const file = join(dir, 'fixture.db')
+  const id = '11111111-1111-4111-8111-111111111111'
+  const workspace = id + '::/private/path'
+  const repos = [{ id, kind: 'git', displayName: '/private/path' }]
+  const worker = { taskId: 'private-task', dispatchId: 'private-dispatch',
+    resource: { endpointIncarnation: 'structured:private-session', worktreeId: workspace } }
+  try {
+    const db = new DatabaseSync(file)
+    try {
+      db.exec(`CREATE TABLE agent_session_records(session_id TEXT PRIMARY KEY,record_json TEXT);
+        CREATE TABLE proxy_request_logs(request_id TEXT, session_id TEXT, data_source TEXT, created_at INTEGER,
+          input_tokens INTEGER,output_tokens INTEGER,cache_read_tokens INTEGER,pricing_tier TEXT)`)
+      const save = db.prepare('INSERT INTO agent_session_records VALUES (?,?)')
+      const usage = db.prepare('INSERT INTO proxy_request_logs VALUES (?,?,?,?,100,20,80,NULL)')
+      for (const [session, location] of [['session', workspace], ['repo', workspace],
+        ['folder', 'folder:' + id], ['other', 'mystery'], ['outside', workspace]]) {
+        save.run('private-' + session, JSON.stringify({ location: { workspaceId: location },
+          providerHandleChain: [{ handle: { provider: 'codex', threadId: session } }] }))
+        usage.run(session, session, 'codex_session', (now - (session === 'outside' ? day + 1000 : 0)) / 1000)
+      }
+      usage.run('proxy', 'repo', 'proxy', now / 1000)
+      usage.run('prior', 'repo', 'codex_session', (now - 3600000) / 1000)
+      const options = join(dir, 'limits.json')
+      writeFileSync(options, JSON.stringify({ budget: 200 }))
+      const read = tokenReader(file, options, { file, workers: async () => [worker], repos: async () => repos })
+      const u = (await read([], [], now))!
+      assert.equal(u.total.today, 480)
+      assert.equal(u.total.rolling, 600)
+      assert.equal(u.matched.today, 120)
+      assert.equal(u.projectOnly.today, 120)
+      assert.equal(u.projectOnly.rolling, 240)
+      assert.equal(u.workspaceOnly.today, 120)
+      assert.equal(u.unassigned.today, 120)
+      assert.equal(u.projects[0].stats.today, 240)
+      assert.equal(u.projects[0].stats.alerts.includes('达今日软预算'), true)
+      assert.equal(JSON.stringify(u).includes('private'), false)
+      assert.equal(JSON.stringify(u).includes(id), false)
+      const fallback = tokenReader(file, options, { file, workers: async () => { throw Error() } })
+      const v = (await fallback([], [], now))!
+      assert.equal(v.workspaceOnly.today, 360)
+      assert.equal(v.mappingLimited, true)
+      assert.equal((await sessionBindings(file, [], [], ['repo'], repos)).length, 1)
+      assert.equal((await sessionBindings(file, [], [], ['repo'], [...repos, ...repos])).length, 0)
+    } finally { db.close() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('Token 不可见派发按有效区间切分，重用冲突只保留确定层级', () => {
+  const base = { session: 'thread', workspace: 'exact', project: 0, origin: 'origin', official: true }
+  const a = { ...base, task: 'first', until: now }
+  const b = { ...base, task: 'second', from: now }
+  const result = summarize([], [a, b], [r, { ...r, id: 'before', at: now - 1 }], now)
+  assert.equal(result.matched.today, 240)
+  assert.equal(result.projects[0].tasks.length, 2)
+  const overlap = summarize([], [{ ...a, until: now + 1 }, b], [r], now)
+  assert.equal(overlap.matched.today, 0)
+  assert.equal(overlap.projectOnly.today, 120)
+  assert.equal(summarize([], [{ ...b, reused: true }], [r], now).projectOnly.today, 120)
+  assert.equal(summarize([], [b, { ...b, origin: 'another' }], [r], now).unassigned.today, 120)
+})

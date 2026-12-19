@@ -1262,7 +1262,7 @@ export function createWorker(
       const state = await result
       if (!readUsage) return state
       const trees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
-      return { ...state, usage: await readUsage(state.projects, trees, clock(), history.dispatches) }
+      return { ...state, usage: await readUsage(state.projects, trees, clock(), history.dispatches, source.repos) }
     }
     function buildCanvas(data: KernelLedger, at: number, includeProbes: boolean, error?: string, collisions: CanvasCollision[] = canvasCollisions): CanvasState {
       const frontItems = source.items.filter(item => belongsTo(item, bot) === bot)
@@ -2453,12 +2453,14 @@ export function createWorker(
 
 let live: ReturnType<typeof createWorker> | undefined
 export default function activate(orca: OrcaWorkerApi) {
-  const workerList = executeWithin(2500)
-  const local: Execute = args => args[0] === 'orchestration' && args[1] === 'worker-list'
-    ? workerList(args) : execute(args)
+  const usageCommand = executeWithin(2500)
+  const usageRepos = ['repo', 'list', '--json']
+  const local: Execute = args => args === usageRepos || (args[0] === 'orchestration' && args[1] === 'worker-list')
+    ? usageCommand(args) : execute(args)
   live = createWorker(local, Date.now, loadProjectConfig, saveProjectStage, saveProjectArchived, {
     usageReader: run => tokenReader(join(homedir(), '.cc-switch', 'cc-switch.db'), join(homedir(), '.orca', 'project-queue-usage.json'), {
       file: join(orcaDataDir(), 'agent-session-domain.db'),
+      repos: async () => rows((await run(usageRepos)).repos),
       workers: async () => rows((await run([
         'orchestration', 'worker-list', '--limit', '100', '--full', '--json'
       ])).workers)
