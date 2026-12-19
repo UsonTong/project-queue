@@ -4,6 +4,7 @@ import { Background, Controls, Handle, MiniMap, Position, ReactFlow, useNodesSta
   type NodeChange, type NodeProps, type ReactFlowInstance } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import './canvas.css'
+import { executionLabel, health, reportingFault } from './canvas-health'
 import type {
   CanvasAction, CanvasCancelTaskResult, CanvasCheckItem, CanvasOpenQueueRequest, CanvasPolicy, CanvasPolicyPatch,
   CanvasPolicyResponse, CanvasProject, CanvasProjectRulesResult, CanvasSource, CanvasStageItem, CanvasState,
@@ -260,7 +261,19 @@ function SourceChip({ source }: { source?: CanvasSource }) {
   return <span className={'sourceChip src-' + s}>{sourceLabel[s]}</span>
 }
 
+function ReportStatus({ task }: { task: CanvasTask }) {
+  const info = health(task)
+  if (!info) return null
+  const stamp = (at: number) => at ? new Date(at).toLocaleString('zh-CN', { hour12: false }) : '时间未知'
+  return <div className={'reportStatus' + (info.recoveredAt ? ' recovered' : '')}>
+    <strong>{executionLabel(info.execution)} · 进度回报{info.recoveredAt ? '已恢复' : '异常'}</strong>
+    <span>Bot {info.bot} · 模型 {info.model} · {info.reason} · {stamp(info.at)}</span>
+    <span>最后可信进度　{info.progress ? info.progress.text + ' · ' + stamp(info.progress.at) : '未知'}</span>
+  </div>
+}
+
 function HeartbeatPill({ task, compact = false }: { task: CanvasTask; compact?: boolean }) {
+  if (reportingFault(task)) return <span className="pill pillWarn">{executionLabel(health(task)?.execution)}</span>
   if (task.tone !== 'running') return null
   const ago = formatAgo(task.stalledSec)
   if (task.stalled) {
@@ -419,8 +432,9 @@ function Task({ data: { task: t, tier, fullHeight, queueIndex, showRepo } }: Nod
   const isDecision = t.tone === 'decision'
   const isBackground = t.backgroundHandled === true
   const isBot = Boolean(t.source && t.source !== 'kernel')
-  const headline = liveActivityText(t)
-  const subNote = isBackground ? t.backgroundNote : (isBot && t.tone === 'running' ? (t.microActions?.[0]?.text || t.spec?.doneMeans || '') : '')
+  const headline = reportingFault(t) ? t.detail : liveActivityText(t)
+  const subNote = reportingFault(t) ? health(t)?.progress?.text : isBackground ? t.backgroundNote
+    : (isBot && t.tone === 'running' ? (t.microActions?.[0]?.text || t.spec?.doneMeans || '') : '')
   const rawModelText = t.model || t.provider || (isBot ? '' : isBackground ? '后台跟进中' : t.status === 'paused' ? '已暂挂' : '模型分配中')
   const modelText = rawModelText && rawModelText.trim().toLowerCase() !== srcText.trim().toLowerCase() ? rawModelText : ''
   return <article className={'card focus ' + t.tone + (t.stalled ? ' isStalled' : '') + (isBackground ? ' isBackground' : '') + (active ? ' isSelected' : '')}>
@@ -592,13 +606,14 @@ function Drawer({
       {typeof t.reworkCount === 'number' && t.reworkCount > 0 ? ` · 返工 ${t.reworkCount}${t.maxRework ? '/' + t.maxRework : ''} 轮` : ''}
     </p>
 
-    <div className="liveBox drawerLive multiline">
+    <ReportStatus task={t}/>
+    {!health(t) && <div className="liveBox drawerLive multiline">
       <i/>
       <div className="liveText">
         <span>{liveActivityText(t)}</span>
         {t.backgroundNote && <p className="liveSub">{t.backgroundNote}</p>}
       </div>
-    </div>
+    </div>}
 
     {cancelReceipt && (
       <div className="receiptBanner" role="status">
@@ -1518,8 +1533,8 @@ function SingleProjectCockpit({
 
   const buckets = useMemo(() => partitionProject(project, true), [project])
   const attentionDecisions = useMemo(() => project.tasks.filter(t => t.tone === 'decision'), [project.tasks])
-  const attentionStalled = useMemo(() => project.tasks.filter(t => t.tone === 'running' && t.stalled), [project.tasks])
-  const healthyRunningTasks = useMemo(() => project.tasks.filter(t => t.tone === 'running' && !t.stalled), [project.tasks])
+  const attentionStalled = useMemo(() => project.tasks.filter(t => t.tone === 'running' && (t.stalled || reportingFault(t))), [project.tasks])
+  const healthyRunningTasks = useMemo(() => project.tasks.filter(t => t.tone === 'running' && !t.stalled && !reportingFault(t)), [project.tasks])
   const queueTasks = useMemo(() => project.tasks.filter(t => t.tone === 'queued' || t.tone === 'paused'), [project.tasks])
   const doneTasks = useMemo(() => [...project.tasks.filter(t => t.tone === 'done' || t.tone === 'failed')].reverse(), [project.tasks])
 
@@ -1666,6 +1681,7 @@ function SingleProjectCockpit({
             <span>{receipt}</span>
           </div>
         )}
+        <ReportStatus task={t}/>
         {t.subWorkerTitle && (
           <div className="subWorkerLine">
             <span className="pill pillPurple">活跃子工作区</span>
@@ -2040,7 +2056,7 @@ function SingleProjectCockpit({
         {attentionCount > 0 && (
           <div className="layerBlock layerAttention">
             <div className="secBar secBarWarn">
-              <span>优先处理 · 等你拍板 / 异常卡顿（{attentionCount}）</span>
+              <span>优先处理 · 等你拍板 / 异常卡顿 / 回报异常（{attentionCount}）</span>
               <span>高优置顶 · 可直接拍板、纠偏或一键强停</span>
             </div>
             {attentionDecisions.map(t => {
@@ -2602,6 +2618,8 @@ function App() {
     void act('queue', { decisionReq })
   }, [act])
 
+  const faults = projects.filter(p => !activeProjId || p.id === activeProjId)
+    .flatMap(p => p.tasks.filter(reportingFault).map(t => ({ p, t })))
   const totals = state?.totals
   const decisionCount = totals?.decisions ?? 0
   const stalledTotal = totals?.stalled ?? 0
@@ -2670,6 +2688,16 @@ function App() {
         {!!state?.syncedAt && <time title="上次同步">{clock(state.syncedAt)}</time>}</div>
     </header>
 
+    {faults.length > 0 && (
+      <section className="reportList" aria-label="模型故障">
+        {faults.map(({ p, t }) =>
+          <button key={t.id} onClick={() => select(t.id)}>
+            <b>{taskTitle(t).includes(p.name) ? taskTitle(t) : p.name + ' · ' + taskTitle(t)}</b>
+            <ReportStatus task={t}/>
+          </button>
+        )}
+      </section>
+    )}
     <div className="cockpitShell">
       {/* Left Project Navigation Rail */}
       <nav className="projectRail" aria-label="项目导航">
@@ -2691,8 +2719,10 @@ function App() {
 
         <div className="railList">
           {railBusiness.map(p => {
-            const pulseCls = (p.stalledCount ?? 0) > 0 || p.decisions > 0 ? 'pWarn' : p.running > 0 ? 'pLive' : 'pIdle'
+            const faultCount = p.tasks.filter(reportingFault).length
+            const pulseCls = faultCount || (p.stalledCount ?? 0) > 0 || p.decisions > 0 ? 'pWarn' : p.running > 0 ? 'pLive' : 'pIdle'
             const metaParts = [
+              faultCount ? `回报异常 ${faultCount}` : '',
               p.running > 0 ? `运行 ${p.running}` : '',
               p.decisions > 0 ? `拍板 ${p.decisions}` : '',
               p.queued > 0 ? `排队 ${p.queued}` : ''

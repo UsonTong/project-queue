@@ -6,6 +6,8 @@ import type {
 } from './protocol'
 import { belongsTo, formatKernelDecisionQuestion, kernelReplies, object, parseQuestion, rows, short, str, type Row } from './queue-core.ts'
 
+import { health, observe, presentHealth, reportingFault, safeText, workerBalanceWarning, type ReportHistory } from './canvas-health.ts'
+
 export const STALL_THRESHOLD_MS = 180_000
 export const ADHOC_LANE_ID = 'lane/adhoc'
 export const ADHOC_LANE_NAME = '本机 / 临时任务'
@@ -122,7 +124,7 @@ function time(at: number, now: number) {
 const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : 0
 
 export function cleanMicroText(raw: string, maxLen = 140): string {
-  const cleaned = stripAnsi(raw)
+  const cleaned = safeText(stripAnsi(raw))
     .split(/\n/)
     .map(l => l.trim())
     .filter(Boolean)
@@ -225,7 +227,7 @@ export function partitionCockpitTasks(tasks: CanvasTask[]): {
   const queuedList: CanvasTask[] = []
   const delivered: CanvasTask[] = []
   for (const t of tasks) {
-    if (t.tone === 'decision' || (t.tone === 'running' && t.stalled)) {
+    if (t.tone === 'decision' || (t.tone === 'running' && (t.stalled || reportingFault(t)))) {
       attention.push(t)
     } else if (t.tone === 'running') {
       healthyRunning.push(t)
@@ -268,12 +270,14 @@ type Trace = Pick<CanvasTask, 'branch' | 'headCommit' | 'provider' | 'model' | '
   dispatchId: string
   timeline: { at: number; text: string }[]
   progressNotes: CanvasMicroAction[]
+  reports: ReportHistory
 }
 
 // Keep just the fields rendered by the panel. Raw events can contain whole logs and review reports.
 export class CanvasHistory {
   cursor = 0
   traces = new Map<string, Trace>()
+  reports = new Map<string, ReportHistory>()
 
   append(events: KernelEvent[]) {
     for (const event of events) {
@@ -283,12 +287,22 @@ export class CanvasHistory {
       const id = event.taskId || str(data.taskId) || (kind.startsWith('task.') ? event.entityId : '')
       if (!id) continue
       const t: Trace = this.traces.get(id) ?? {
-        provider: '', model: '', branch: '', baseCommit: '', headCommit: '', dispatchId: '',
+        reports: this.reports.get(id) ?? {}, provider: '', model: '', branch: '', baseCommit: '', headCommit: '', dispatchId: '',
         reviewer: '', reviewModel: '', claimedAt: 0, started: 0, verifying: 0, reviewing: 0, verdictAt: 0,
         lastEventAt: 0, heartbeat: 0, events: [], timeline: [], progressNotes: [], step: 1
       }
       this.traces.set(id, t)
       const delivery = object(data.delivery)
+      const report = kind === 'execution.progress' || kind === 'autopilot.message_received'
+      const raw = str(data.message) || str(data.summary) || str(data.detail) || str(data.note) || str(data.step) || str(data.text)
+      const error = str(data.error) || str(object(data.error).message) || str(data.reason)
+      if (kind === 'task.dispatched') t.reports = {}
+      if (kind === 'execution.exited') t.reports.exitedAt = at
+      const workerWarning = workerBalanceWarning(error || raw) && (report || /^(?:worker|execution)\./.test(kind))
+      if (report || error || workerWarning || kind.includes('model')) {
+        observe(t.reports, error || raw, at, str(data.botName) || str(data.bot), str(data.model),
+          workerWarning || kind.includes('model') || !!(error && data.model), report && !error)
+      }
       const to = str(data.toStatus)
       if (at > t.lastEventAt) t.lastEventAt = at
       if (kind === 'task.claimed' || to === 'claimed') {
@@ -313,7 +327,7 @@ export class CanvasHistory {
         t.reviewModel = str(data.model) || t.reviewModel
       } else {
         t.provider = providerName(str(data.provider)) || t.provider
-        t.model = str(data.model) || t.model
+        if (!report && !error && !kind.includes('model')) t.model = safeText(str(data.model)) || t.model
       }
       if (kind === 'task.verdict_recorded' || kind === 'task.completed' || kind === 'task.failed' ||
         to === 'ready_to_merge' || to === 'merging' || to === 'done') {
@@ -330,9 +344,7 @@ export class CanvasHistory {
       if (kind === 'task.dispatched') text += ' ' + (t.model || t.provider)
       if (kind === 'verify.review_dispatched') text += ' ' + (t.reviewModel || t.reviewer)
       // Capture rich micro-action detail when payload carries progress/summary text.
-      const richRaw = kind === 'execution.progress' || kind === 'autopilot.message_received'
-        ? str(data.message) || str(data.summary) || str(data.detail) || str(data.note) || str(data.step) || str(data.text)
-        : ''
+      const richRaw = report ? raw : ''
       if (kind !== 'lease.heartbeat') {
         const noteText = cleanMicroText(richRaw || text, 130)
         if (noteText) {
@@ -603,7 +615,7 @@ function parseTaskSpec(spec: KernelTask['spec']): CanvasTaskSpec | undefined {
 }
 
 function botItemWaitText(item: Row): string {
-  return str(item.waitingNote) || str(object(item.wait).text) || str(item.note)
+  return safeText(str(item.waitingNote) || str(object(item.wait).text) || str(item.note))
 }
 
 function mentionsTaskPrefix(haystack: string, taskId: string): boolean {
@@ -1021,7 +1033,7 @@ function extractBotWorkers(item: Row): CanvasWorkerSummary[] {
     const state = str(link.state) || 'working'
     const agent = providerName(str(link.agent) || 'Worker')
     const dispatchId = str(link.latest) || str(link.ref) || undefined
-    const title = str(link.title) || undefined
+    const title = safeText(str(link.title)) || undefined
     const workspace = str(object(link.pr).worktreeId) || str(link.worktreeId) || undefined
     workers.push({ agent, state, ...(dispatchId ? { dispatchId } : {}), ...(title ? { title } : {}), ...(workspace ? { workspace } : {}) })
   }
@@ -1039,14 +1051,14 @@ function describeBotItem(
   const status = botStatusOf(item)
   const number = Number(item.number)
   const validNum = Number.isSafeInteger(number) && number > 0 ? number : undefined
-  const title = str(item.title) || (validNum ? `${owner} #${validNum}` : '待办事项')
+  const title = safeText(str(item.title)) || (validNum ? `${owner} #${validNum}` : '待办事项')
   const id = `bot:${source}:${validNum ?? (str(item.uid) || title)}`
   const createdAt = num(item.createdAt) || botItemTimestamp(item) || now
   const updatedAt = botItemTimestamp(item) || createdAt
   const closedAt = num(item.closedAt) || updatedAt
   const doneMeans = str(item.doneMeans)
-  const description = str(item.description)
-  const closeNote = str(item.closeNote)
+  const description = safeText(str(item.description))
+  const closeNote = safeText(str(item.closeNote))
   const waitRaw = botItemWaitText(item)
   const waitSummary = summarizeWaitingNote(waitRaw)
   const workers = extractBotWorkers(item)
@@ -1061,7 +1073,7 @@ function describeBotItem(
     const at = num(link.settledAt) || num(link.startedAt) || updatedAt
     const agent = providerName(str(link.agent) || 'Worker')
     const stateText = str(link.state) === 'completed' ? '已完成' : str(link.state) === 'working' ? '执行中' : str(link.state) || '已派发'
-    const subject = str(object(link.report).subject)
+    const subject = safeText(str(object(link.report).subject))
     events.push({ at, text: `${agent} ${stateText}${subject ? '：' + short(subject, 48) : ''}` })
   }
   if (status === 'waiting' && waitSummary) {
@@ -1351,6 +1363,38 @@ function buildLaneMatcher(projects: Map<string, CanvasProject>, groups: Project[
   }
 }
 
+function readBotReports(h: ReportHistory, item: Row, owner: string) {
+  const wait = object(item.wait)
+  const dispatches = rows(item.links).filter(l => l.kind === 'dispatch')
+  for (const link of dispatches) {
+    const report = object(link.report)
+    const last = str(link.lastSaid)
+    const message = str(report.body) || str(report.subject)
+    const canReport = !['exited', 'failed', 'stopped'].includes(str(link.state))
+    observe(h, last, num(link.lastSaidAt), owner, str(link.model), workerBalanceWarning(last), canReport)
+    observe(h, message, num(report.at) || num(link.settledAt), owner, str(report.model) || str(link.model),
+      workerBalanceWarning(message), canReport)
+  }
+  const latest = dispatches.sort((a, b) => num(b.startedAt) - num(a.startedAt))[0]
+  if (latest && ['exited', 'failed', 'stopped'].includes(str(latest.state))) h.exitedAt = num(latest.settledAt) || -1
+  else if (latest) delete h.exitedAt
+  const note = botItemWaitText(item)
+  observe(h, note, num(wait.at) || num(item.noteAt), owner, str(wait.model) || str(item.model),
+    !!wait.model && workerBalanceWarning(note), /进度|完成|回报|上报/.test(note))
+}
+
+function readWorktreeReports(h: ReportHistory, wt: ParsedWorktree) {
+  for (const a of rows(wt.raw.agents)) {
+    const message = str(a.lastAssistantMessage)
+    observe(h, message, num(a.updatedAt), wt.bot, str(a.model), workerBalanceWarning(message),
+      wt.status !== 'exited' && !['exited', 'failed'].includes(str(a.state)))
+  }
+  const line = stripAnsi(str(wt.raw.preview)).trim().split('\n').at(-1)
+  if (line) observe(h, line, num(wt.raw.lastOutputAt), wt.bot, '', workerBalanceWarning(line) && rows(wt.raw.agents).length > 0, false)
+  if (wt.status === 'exited') h.exitedAt = wt.lastActivityAt || -1
+  else if (wt.isWorking) delete h.exitedAt
+}
+
 export function canvasState(
   ledger: KernelLedger,
   history: CanvasHistory,
@@ -1467,6 +1511,18 @@ export function canvasState(
         matchedWorktree: matchedWt,
         reworkGuide: reworkGuides[t.id]
       })
+      const trace = history.traces.get(t.id)
+      const reports = trace?.reports ?? history.reports.get(t.id) ?? {}
+      history.reports.set(t.id, reports)
+      if (matchedWt) readWorktreeReports(reports, matchedWt)
+      for (const item of waitingBotItems) {
+        if (mentionsTaskPrefix(botItemWaitText(item) + ' ' + str(item.title), t.id)) {
+          readBotReports(reports, item, belongsTo(item, frontBot))
+        }
+      }
+      const recentHeartbeat = !!(reports.fault?.at && trace?.heartbeat && trace.heartbeat > reports.fault.at &&
+        now - trace.heartbeat < STALL_THRESHOLD_MS)
+      presentHealth(described, reports, matchedWt?.isWorking || recentHeartbeat)
       if (described.tone === 'decision') {
         rowOwnerDecisions += Math.max(1, rowDecisions.filter(d => d.taskId === t.id).length)
         projectHasKernelDecision.add(project.id)
@@ -1567,6 +1623,14 @@ export function canvasState(
     }
     if (matchedWt) consumedWorktrees.add(matchedWt.worktreeId)
     const described = describeBotItem(item, owner, source, lane.members[0]?.id || lane.id, now, matchedWt)
+    const reports = history.reports.get(key) ?? {}
+    history.reports.set(key, reports)
+    const linked = matchedWt && linkedWs.includes(matchedWt.worktreeId) ? matchedWt : undefined
+    if (linked) readWorktreeReports(reports, linked)
+    readBotReports(reports, item, owner)
+    const resumedDispatch = rows(item.links).some(link => link.kind === 'dispatch' &&
+      ['working', 'running'].includes(str(link.state)) && reports.fault?.at && num(link.startedAt) > reports.fault.at)
+    presentHealth(described, reports, linked?.isWorking || resumedDispatch)
     lane.tasks.push(described)
     lane.active = true
     if (described.tone === 'running') lane.running++
@@ -1592,6 +1656,10 @@ export function canvasState(
     const lane = ensureLane(target)
     if (target.id === ADHOC_LANE_ID) lane.isAdhocGroup = true
     const described = describeSessionWorktree(wt, lane.members[0]?.id || lane.id, now)
+    const reports = history.reports.get(described.id) ?? {}
+    history.reports.set(described.id, reports)
+    readWorktreeReports(reports, wt)
+    presentHealth(described, reports, wt.isWorking)
     lane.tasks.push(described)
     lane.active = true
     if (described.tone === 'running') lane.running++
@@ -1614,6 +1682,8 @@ export function canvasState(
   const allCollisions = (options.collisions ?? []).filter(c => Boolean(c.file && c.taskIds.length >= 2))
   let totalStalled = 0
   for (const p of projects.values()) {
+    const uncertain = p.tasks.filter(t => t.tone === 'running' && reportingFault(t) && health(t)?.execution !== '执行中')
+    p.running = Math.max(0, p.running - uncertain.length)
     const stalledCount = p.tasks.filter(t => t.stalled).length
     if (stalledCount > 0) p.stalledCount = stalledCount
     const memberIds = new Set([p.id, p.kernelProjectId, ...p.members.map(m => m.id)].filter(Boolean))
