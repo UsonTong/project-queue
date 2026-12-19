@@ -8,10 +8,14 @@ import './canvas.css'
 import { executionLabel, health, reportingFault } from './canvas-health'
 import type {
   CanvasAction, CanvasCancelTaskResult, CanvasCheckItem, CanvasOpenQueueRequest, CanvasPolicy, CanvasPolicyPatch,
-  CanvasPolicyResponse, CanvasProject, CanvasProjectRulesResult, CanvasSource, CanvasStageItem, CanvasState,
-  CanvasTask, CanvasTaskArtifactsResult, CanvasTaskLogsResult, CanvasTaskSignal, CanvasTaskSignalsResult,
-  CanvasTrustMode, SchedulerLimits, VerifyProfile, WorkflowMode
+  CanvasPolicyResponse, CanvasPricingResponse, CanvasProject, CanvasProjectRulesResult, CanvasSource, CanvasStageItem,
+  CanvasState, CanvasTask, CanvasTaskArtifactsResult, CanvasTaskLogsResult, CanvasTaskSignal, CanvasTaskSignalsResult,
+  CanvasTaskUsageResult, CanvasTrustMode, ModelPricingConfig, SchedulerLimits, VerifyProfile, WorkflowMode
 } from './protocol'
+import {
+  formatCny, formatDurationMs, formatPct, formatRoundLabel, formatTokens, formatTokensCompact, formatUsd,
+  stepAnomalyTags, usageRoleLabel, usageSourceMeta, usageStageLabel, usageStatusMeta
+} from './usage-format'
 import { partitionProject, swimlaneConnections } from './canvas-edges'
 import { arrange, computeSafeViewport, type DeliveredNode, type FlowNode, type GroupNode,
   type OverflowNode, type TaskNode } from './canvas-layout'
@@ -524,6 +528,7 @@ function Drawer({
   act,
   onForceCancel,
   onPinToTop,
+  pricingVersion,
   canceling,
   cancelReceipt,
   pinning,
@@ -536,6 +541,7 @@ function Drawer({
   act: (action: Operation, opts?: { decisionReq?: CanvasOpenQueueRequest; reason?: string; targetTask?: CanvasTask }) => void
   onForceCancel: (task: CanvasTask, reason?: string) => Promise<void>
   onPinToTop: (task: CanvasTask) => Promise<void>
+  pricingVersion: number
   canceling: boolean
   cancelReceipt?: string
   pinning: boolean
@@ -545,6 +551,7 @@ function Drawer({
   const [confirmCancel, setConfirmCancel] = useState(false)
   const [signalsState, setSignalsState] = useState<{ loading: boolean; data?: CanvasTaskSignalsResult }>({ loading: false })
   const [artifactsState, setArtifactsState] = useState<{ loading: boolean; data?: CanvasTaskArtifactsResult }>({ loading: false })
+  const [usageState, setUsageState] = useState<{ loading: boolean; data?: CanvasTaskUsageResult }>({ loading: false })
 
   useEffect(() => { setConfirmCancel(false) }, [t.id])
 
@@ -576,11 +583,26 @@ function Drawer({
     }
   }, [])
 
+  const loadTaskUsage = useCallback(async (taskId: string, isKernel: boolean) => {
+    if (!isKernel) {
+      setUsageState({ loading: false, data: undefined })
+      return
+    }
+    setUsageState(prev => ({ loading: true, data: prev.data }))
+    try {
+      const data = await rpc.request('canvas.getTaskUsage', { taskId })
+      setUsageState({ loading: false, data })
+    } catch {
+      setUsageState({ loading: false, data: { supported: false, steps: [], anomalies: [], message: '当前内核暂未启用分步 Token 账本' } })
+    }
+  }, [])
+
   useEffect(() => {
     const isK = !t.source || t.source === 'kernel'
     void loadSignals(t.id, isK)
     void loadArtifacts(t.id, isK)
-  }, [t.id, t.source, t.status, loadSignals, loadArtifacts])
+    void loadTaskUsage(t.id, isK)
+  }, [t.id, t.source, t.status, pricingVersion, loadSignals, loadArtifacts, loadTaskUsage])
 
   const member = project.members.find(m => m.id === t.projectId) ?? project.members[0]
   const isDecision = t.tone === 'decision'
@@ -862,6 +884,112 @@ function Drawer({
         ) : (
           <p className="drawerSub">暂未登记结构化交付产物</p>
         )}
+      </section>
+    )}
+
+    {isKernel && (
+      <section className="drawerCardBox usageWaterfallBox" aria-label="分步 Token 与价格瀑布账单">
+        <div className="reviewHead">
+          <h4>分步 Token 与价格瀑布账单{usageState.data?.steps.length ? `（${usageState.data.steps.length} 步）` : ''}</h4>
+          <button
+            type="button"
+            className="btnXs"
+            disabled={usageState.loading}
+            onClick={() => void loadTaskUsage(t.id, true)}
+          >{usageState.loading ? '刷新中…' : '刷新'}</button>
+        </div>
+
+        {usageState.loading && !usageState.data ? (
+          <p className="drawerSub">正在读取分步账单…</p>
+        ) : usageState.data && !usageState.data.supported ? (
+          <p className="drawerSub">{usageState.data.message || '当前内核暂未启用分步 Token 账本'}</p>
+        ) : usageState.data ? (
+          <>
+            {usageState.data.totals && (
+              <div className="wfTotals">
+                <div><span>总步数</span><b>{usageState.data.totals.steps}</b></div>
+                <div><span>返工</span><b className={usageState.data.totals.reworkCount > 0 ? 'wfWarnText' : ''}>{usageState.data.totals.reworkCount}</b></div>
+                <div><span>缓存率</span><b>{formatPct(usageState.data.totals.cacheHitRate)}</b></div>
+                <div><span>总 Token</span><b title={formatTokens(usageState.data.totals.totalTokens)}>{formatTokensCompact(usageState.data.totals.totalTokens)}</b></div>
+                <div>
+                  <span>总费用</span>
+                  <b title={`${formatUsd(usageState.data.totals.costUsd)} / ${formatCny(usageState.data.totals.costCny)}`}>
+                    {formatUsd(usageState.data.totals.costUsd)} · {formatCny(usageState.data.totals.costCny)}
+                  </b>
+                </div>
+              </div>
+            )}
+
+            {usageState.data.anomalies.length > 0 && (
+              <div className="anomalyStrip">
+                {usageState.data.anomalies.map((item, i) => (
+                  <span key={i} className="anomalyTag">⚠ {item.message}</span>
+                ))}
+              </div>
+            )}
+
+            {usageState.data.steps.length === 0 ? (
+              <p className="drawerSub">暂无分步消耗记录</p>
+            ) : (
+              <ol className="wfStepList">
+                {usageState.data.steps.map((step, idx) => {
+                  const srcMeta = usageSourceMeta(step.source)
+                  const stMeta = usageStatusMeta(step.status)
+                  const anomalies = stepAnomalyTags(step)
+                  const barTotal = Math.max(1, step.cacheReadTokens + step.uncachedInputTokens + step.outputTokens)
+                  const cachePct = (step.cacheReadTokens / barTotal) * 100
+                  const uncachedPct = (step.uncachedInputTokens / barTotal) * 100
+                  const outPct = (step.outputTokens / barTotal) * 100
+                  const callsText = [
+                    step.toolCalls ? `工具 ${step.toolCalls}` : '',
+                    step.commandCalls ? `命令 ${step.commandCalls}` : ''
+                  ].filter(Boolean).join(' · ')
+                  return (
+                    <li key={step.id || idx} className={'wfStepItem' + (anomalies.length ? ' hasAnomaly' : '')}>
+                      <div className="wfStepHead">
+                        <div className="wfStepTags">
+                          <span className={'wfStageTag wst-' + step.stage.toLowerCase()}>
+                            {usageStageLabel(step.stage, step.stageLabel)}
+                          </span>
+                          <span className="wfRound">{formatRoundLabel(step.round, step.totalRounds)}</span>
+                          <span className="wfRole">{usageRoleLabel(step.role)}</span>
+                          <span className={'wfStatus ' + stMeta.cls}>{stMeta.label}</span>
+                          {anomalies.map((tag, ti) => (
+                            <span key={ti} className="anomalyTag">{tag}</span>
+                          ))}
+                        </div>
+                        <span className="wfDur">{formatDurationMs(step.durationMs)}</span>
+                      </div>
+
+                      <div className="wfStepMeta">
+                        <span className="wfModel" title={[step.provider, step.model, step.effort].filter(Boolean).join(' · ')}>
+                          {[step.model || step.provider || '未知模型', step.effort].filter(Boolean).join(' / ')}
+                        </span>
+                        <span className={'usageSrcTag ' + srcMeta.cls}>{srcMeta.label}</span>
+                        {callsText && <span className="wfCalls">{callsText}</span>}
+                      </div>
+
+                      <div className="wfBar" title={`缓存 ${formatTokens(step.cacheReadTokens)} · 未缓存 ${formatTokens(step.uncachedInputTokens)} · 输出 ${formatTokens(step.outputTokens)}`}>
+                        <i className="segCache" style={{ width: `${cachePct}%` }}/>
+                        <i className="segUncached" style={{ width: `${uncachedPct}%` }}/>
+                        <i className="segOutput" style={{ width: `${outPct}%` }}/>
+                      </div>
+
+                      <div className="wfTokenLine">
+                        <span>
+                          入 {formatTokensCompact(step.inputTokens)}（缓 {formatTokensCompact(step.cacheReadTokens)} / 未缓 {formatTokensCompact(step.uncachedInputTokens)}） · 出 {formatTokensCompact(step.outputTokens)} · <b>合 {formatTokensCompact(step.totalTokens)}</b>
+                        </span>
+                        <span className="wfCost">
+                          {formatUsd(step.costUsd)} / <b>{formatCny(step.costCny)}</b>
+                        </span>
+                      </div>
+                    </li>
+                  )
+                })}
+              </ol>
+            )}
+          </>
+        ) : null}
       </section>
     )}
 
@@ -1459,6 +1587,276 @@ function PolicyModal({
             {policyState?.supported && initial && (
               <button type="button" className="modalPrimary" disabled={saving} onClick={() => void save()}>
                 {saving ? '保存中…' : '保存并生效'}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+type EditablePricingRow = {
+  model: string
+  inputPer1M: string
+  cacheReadPer1M: string
+  outputPer1M: string
+  multiplier: string
+  note: string
+}
+
+function PricingModal({
+  onClose,
+  onSaved
+}: {
+  onClose: () => void
+  onSaved: (message: string) => void
+}) {
+  const [state, setState] = useState<{ loading: boolean; data?: CanvasPricingResponse }>({ loading: true })
+  const [usdToCny, setUsdToCny] = useState('7.25')
+  const [defaultMultiplier, setDefaultMultiplier] = useState('1')
+  const [rows, setRows] = useState<EditablePricingRow[]>([])
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let cancelled = false
+    void rpc.request('canvas.getPricing', undefined)
+      .then(data => {
+        if (cancelled) return
+        setState({ loading: false, data })
+        if (data.supported && data.pricing) {
+          setUsdToCny(String(data.pricing.usdToCny))
+          setDefaultMultiplier(String(data.pricing.defaultMultiplier))
+          setRows(Object.entries(data.pricing.models).map(([model, e]) => ({
+            model,
+            inputPer1M: String(e.inputPer1M),
+            cacheReadPer1M: String(e.cacheReadPer1M),
+            outputPer1M: String(e.outputPer1M),
+            multiplier: e.multiplier !== undefined ? String(e.multiplier) : '',
+            note: e.note || ''
+          })))
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setState({ loading: false, data: { supported: false, message: '当前内核暂未启用单价管理接口' } })
+      })
+    return () => { cancelled = true }
+  }, [])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose, saving])
+
+  const updateRow = (index: number, field: keyof EditablePricingRow, value: string) => {
+    setRows(prev => prev.map((r, i) => i === index ? { ...r, [field]: value } : r))
+  }
+
+  const addRow = () => {
+    setRows(prev => [...prev, { model: '', inputPer1M: '0', cacheReadPer1M: '0', outputPer1M: '0', multiplier: '', note: '' }])
+  }
+
+  const removeRow = (index: number) => {
+    setRows(prev => prev.filter((_, i) => i !== index))
+  }
+
+  const save = async () => {
+    if (!state.data?.pricing || saving) return
+    setError('')
+    const rate = Number(usdToCny)
+    const defMult = Number(defaultMultiplier)
+    if (!Number.isFinite(rate) || rate <= 0 || rate > 100) {
+      setError('汇率 usdToCny 必须是 0 到 100 之间的正数')
+      return
+    }
+    if (!Number.isFinite(defMult) || defMult <= 0 || defMult > 20) {
+      setError('默认折扣倍数必须是 0 到 20 之间的正数')
+      return
+    }
+    const models: ModelPricingConfig['models'] = {}
+    for (const row of rows) {
+      const name = row.model.trim()
+      if (!name) { setError('存在空的模型名称，请补全或删除该行'); return }
+      if (Object.hasOwn(models, name)) { setError(`模型名称重复：${name}`); return }
+      const inputPer1M = Number(row.inputPer1M)
+      const cacheReadPer1M = Number(row.cacheReadPer1M)
+      const outputPer1M = Number(row.outputPer1M)
+      if (![inputPer1M, cacheReadPer1M, outputPer1M].every(v => Number.isFinite(v) && v >= 0)) {
+        setError(`模型 ${name} 的单价必须为非负数`)
+        return
+      }
+      const entry: ModelPricingConfig['models'][string] = { inputPer1M, cacheReadPer1M, outputPer1M }
+      if (row.multiplier.trim()) {
+        const mult = Number(row.multiplier)
+        if (!Number.isFinite(mult) || mult <= 0 || mult > 20) {
+          setError(`模型 ${name} 的折扣倍数必须是 0 到 20 之间的正数`)
+          return
+        }
+        entry.multiplier = mult
+      }
+      if (row.note.trim()) entry.note = row.note.trim()
+      models[name] = entry
+    }
+    setSaving(true)
+    try {
+      const res = await rpc.request('canvas.savePricing', {
+        version: state.data.pricing.version,
+        usdToCny: rate,
+        defaultMultiplier: defMult,
+        models
+      })
+      if (!res.supported) {
+        setError(res.message || '当前内核暂未启用单价管理接口')
+        return
+      }
+      onSaved(res.message)
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存单价失败，请重试')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="modalBackdrop" onClick={() => { if (!saving) onClose() }}>
+      <div className="modalCard pricingModalCard" role="dialog" aria-modal="true" aria-label="模型单价设置" onClick={e => e.stopPropagation()}>
+        <div className="modalHead">
+          <div className="policyModalTitle">
+            <h3>模型单价设置</h3>
+            <span className="ctTag">USD / 1M Tokens · 保存后实时重算历史费用</span>
+          </div>
+          <button type="button" disabled={saving} onClick={onClose} aria-label="关闭单价设置"><Icon name="close"/></button>
+        </div>
+
+        <div className="modalBody">
+          {state.loading ? (
+            <p className="drawerSub">正在读取 model-pricing.json…</p>
+          ) : !state.data?.supported || !state.data.pricing ? (
+            <div className="policyDegradedBox" role="status">
+              <strong>当前内核暂未启用单价管理</strong>
+              <p>{state.data?.message || '升级编排内核后可在线编辑汇率与各模型每百万 Token 单价并实时重算全部历史费用。'}</p>
+            </div>
+          ) : (
+            <>
+              <div className="pricingGlobals">
+                <label className="fieldRow">
+                  <span className="fieldLabel">汇率 (USD → CNY)</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    className="steerInput"
+                    value={usdToCny}
+                    disabled={saving}
+                    onChange={e => setUsdToCny(e.target.value)}
+                  />
+                </label>
+                <label className="fieldRow">
+                  <span className="fieldLabel">默认折扣倍数</span>
+                  <input
+                    type="number"
+                    step="0.05"
+                    className="steerInput"
+                    value={defaultMultiplier}
+                    disabled={saving}
+                    onChange={e => setDefaultMultiplier(e.target.value)}
+                  />
+                </label>
+              </div>
+
+              <div className="pricingTableWrap">
+                <div className="pricingRow pricingHead">
+                  <span>模型名</span>
+                  <span>输入/1M</span>
+                  <span>缓存/1M</span>
+                  <span>输出/1M</span>
+                  <span>倍数</span>
+                  <span>备注</span>
+                  <span/>
+                </div>
+                {rows.map((row, i) => (
+                  <div key={i} className="pricingRow">
+                    <input
+                      type="text"
+                      className="priceInput"
+                      placeholder="模型 ID"
+                      value={row.model}
+                      disabled={saving}
+                      onChange={e => updateRow(i, 'model', e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      step="0.01"
+                      className="priceInput numInput"
+                      value={row.inputPer1M}
+                      disabled={saving}
+                      onChange={e => updateRow(i, 'inputPer1M', e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      step="0.01"
+                      className="priceInput numInput"
+                      value={row.cacheReadPer1M}
+                      disabled={saving}
+                      onChange={e => updateRow(i, 'cacheReadPer1M', e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      step="0.01"
+                      className="priceInput numInput"
+                      value={row.outputPer1M}
+                      disabled={saving}
+                      onChange={e => updateRow(i, 'outputPer1M', e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      step="0.05"
+                      placeholder="默认"
+                      className="priceInput numInput"
+                      value={row.multiplier}
+                      disabled={saving}
+                      onChange={e => updateRow(i, 'multiplier', e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      className="priceInput"
+                      placeholder="可选备注"
+                      value={row.note}
+                      disabled={saving}
+                      onChange={e => updateRow(i, 'note', e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="riskRemoveBtn"
+                      disabled={saving}
+                      aria-label={`删除模型 ${row.model || i + 1}`}
+                      onClick={() => removeRow(i)}
+                    >×</button>
+                  </div>
+                ))}
+              </div>
+              <button type="button" className="btnGhost" style={{ alignSelf: 'flex-start' }} disabled={saving} onClick={addRow}>
+                + 新增模型单价
+              </button>
+
+              {error && <p className="modalError" role="alert">{error}</p>}
+            </>
+          )}
+        </div>
+
+        <div className="modalFoot">
+          <span className="modalHint">
+            {state.data?.supported ? `配置版本 v${state.data.pricing?.version ?? 1} · 保存即调用 PUT /api/pricing` : '当前 CC Switch 四层核对不受影响'}
+          </span>
+          <div className="modalBtns">
+            <button type="button" disabled={saving} onClick={onClose}>{state.data?.supported ? '取消' : '我知道了'}</button>
+            {state.data?.supported && state.data.pricing && (
+              <button type="button" className="modalPrimary" disabled={saving} onClick={() => void save()}>
+                {saving ? '保存并重算中…' : '保存并重算费用'}
               </button>
             )}
           </div>
@@ -2296,6 +2694,8 @@ function App() {
   const [failure, setFailure] = useState(false)
   const [dispatchOpen, setDispatchOpen] = useState(false)
   const [policyOpen, setPolicyOpen] = useState(false)
+  const [pricingOpen, setPricingOpen] = useState(false)
+  const [pricingVersion, setPricingVersion] = useState(0)
   const [policyState, setPolicyState] = useState<CanvasPolicyResponse>()
   const [policyLoading, setPolicyLoading] = useState(false)
   const [cancelingMap, setCancelingMap] = useState<Record<string, boolean>>({})
@@ -2406,6 +2806,9 @@ function App() {
         setPolicyState({ supported: true, policy: payload.policy })
       } else {
         void loadPolicy()
+      }
+      if (payload?.reason === 'pricing') {
+        setPricingVersion(v => v + 1)
       }
       void load(true, undefined, true, false)
     })
@@ -2697,7 +3100,13 @@ function App() {
         )}
       </div>
       <div className="tools">
-        <TokenMonitor state={state}/>
+        <TokenMonitor
+          state={state}
+          pricingVersion={pricingVersion}
+          onOpenPricing={() => setPricingOpen(true)}
+          onSelectTask={taskId => select(taskId)}
+          notify={notify}
+        />
         <button
           type="button"
           className={'policyPill' + (formatPolicyPill(policyState, policyLoading).muted ? ' isMuted' : '')}
@@ -2898,11 +3307,22 @@ function App() {
             act={act}
             onForceCancel={handleForceCancel}
             onPinToTop={handlePinToTop}
+            pricingVersion={pricingVersion}
             canceling={Boolean(cancelingMap[task.id])}
             cancelReceipt={cancelReceipts[task.id]}
             pinning={Boolean(pinBusyMap[task.id])}
             disabled={busy}
             offline={!online}
+          />
+        )}
+        {pricingOpen && (
+          <PricingModal
+            onClose={() => setPricingOpen(false)}
+            onSaved={msg => {
+              setPricingVersion(v => v + 1)
+              notify(msg)
+              void load(true, undefined, true, false)
+            }}
           />
         )}
         {dispatchOpen && (

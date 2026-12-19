@@ -5,7 +5,7 @@ import type { OrcaWorkerApi, Disposable, PanelRequestContext } from 'orca/worker
 // @ts-ignore Node built-in
 import { execFile } from 'node:child_process'
 // @ts-ignore Node built-in
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 // @ts-ignore Node built-in
 import { homedir, tmpdir } from 'node:os'
 // @ts-ignore Node built-in
@@ -17,7 +17,7 @@ import {
   homeChatFor, isBotMissingError, itemKey, localState, object, parseModelConfig, parseProjectConfig, rows, short, str
 } from './queue-core.ts'
 import type { ProjectConfig, ProjectGroup, Row, Sources } from './queue-core'
-import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, CanvasPolicy, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SchedulerLimits, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
+import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, CanvasPolicy, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, ModelPricingConfig, ModelPricingEntry, Project, ProjectAction, Respond, SchedulerLimits, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
 import type { QueueCard, QueueUpdate } from './protocol'
 import { botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues, parseCachedCatalog } from './model-catalog.ts'
 import type { BotLaunch } from './model-catalog'
@@ -53,7 +53,9 @@ type WorkerConfig = {
   wsFactory?: (url: string) => KernelWsLike
   catalogLoader?: CatalogLoader
   botLaunchLoader?: BotLaunchLoader
+  usageReportDir?: string
 }
+const DEFAULT_USAGE_REPORT_DIR = 'C:\\Users\\SC990785\\Documents\\UT\\归档\\token-reports'
 const WS_RETRY_BASE_MS = 1000
 const WS_RETRY_MAX_MS = 30000
 const WS_EVENT_DEBOUNCE_MS = 150
@@ -359,7 +361,7 @@ export function createWorker(
   writeStage: StageSaver = saveProjectStage,
   writeArchived: ArchiveSaver = saveProjectArchived,
   { usageReader, botMetaLoader = loadBotMeta, modelConfigLoader = loadModelConfig, modelConfigSaver = saveModelConfig, kernelFetch,
-    wsFactory, catalogLoader = loadOrcaCatalog, botLaunchLoader = loadBotLaunch }: WorkerConfig = {}
+    wsFactory, catalogLoader = loadOrcaCatalog, botLaunchLoader = loadBotLaunch, usageReportDir = DEFAULT_USAGE_REPORT_DIR }: WorkerConfig = {}
 ) {
   const run = limitCli(executeCommand)
   const readUsage = usageReader?.(args => run(args, true))
@@ -2165,6 +2167,240 @@ export function createWorker(
       }
     }
 
+    function resolveUsageTimeRange(input?: { range?: string; since?: number | string; until?: number | string }) {
+      if (input?.since !== undefined && input.since !== '') {
+        return { since: input.since, ...(input.until !== undefined && input.until !== '' ? { until: input.until } : {}) }
+      }
+      const now = clock()
+      const range = input?.range
+      if (range === 'today') {
+        const start = new Date(now)
+        start.setHours(0, 0, 0, 0)
+        return { since: start.getTime() }
+      }
+      if (range === '7d') return { since: now - 7 * 86400000 }
+      if (range === '30d') return { since: now - 30 * 86400000 }
+      return {}
+    }
+
+    function formatReportTimestamp(ts: number): string {
+      const d = new Date(ts)
+      const p = (n: number) => String(n).padStart(2, '0')
+      return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
+    }
+
+    function countExportRows(format: 'csv' | 'json', content: string): number {
+      const cleaned = content.replace(/^\uFEFF/, '').trim()
+      if (!cleaned) return 0
+      if (format === 'csv') {
+        const lines = cleaned.split(/\r?\n/).filter(line => line.trim().length > 0)
+        return Math.max(0, lines.length - 1)
+      }
+      try {
+        const parsed = JSON.parse(cleaned)
+        if (Array.isArray(parsed)) return parsed.length
+        const obj = object(parsed)
+        for (const key of ['steps', 'rows', 'items', 'records', 'entries'] as const) {
+          if (Array.isArray(obj[key])) return obj[key].length
+        }
+        return Object.keys(obj).length ? 1 : 0
+      } catch {
+        return 0
+      }
+    }
+
+    function validatePricingConfig(input: unknown): ModelPricingConfig {
+      const raw = object(input)
+      const usdToCny = Number(raw.usdToCny)
+      const defaultMultiplier = raw.defaultMultiplier === undefined ? 1 : Number(raw.defaultMultiplier)
+      if (!Number.isFinite(usdToCny) || usdToCny <= 0 || usdToCny > 100) {
+        throw new Error('汇率 usdToCny 必须是 0 到 100 之间的正数')
+      }
+      if (!Number.isFinite(defaultMultiplier) || defaultMultiplier <= 0 || defaultMultiplier > 20) {
+        throw new Error('默认折扣倍数必须是 0 到 20 之间的正数')
+      }
+      if (!raw.models || typeof raw.models !== 'object' || Array.isArray(raw.models)) {
+        throw new Error('模型单价列表格式无效')
+      }
+      const models: Record<string, ModelPricingEntry> = {}
+      for (const [rawKey, entryVal] of Object.entries(raw.models as Record<string, unknown>)) {
+        const key = rawKey.trim()
+        if (!key) throw new Error('模型名称不能为空')
+        const e = object(entryVal)
+        const inputPer1M = Number(e.inputPer1M)
+        const cacheReadPer1M = Number(e.cacheReadPer1M)
+        const outputPer1M = Number(e.outputPer1M)
+        if (!Number.isFinite(inputPer1M) || inputPer1M < 0) throw new Error(`模型 ${key} 输入单价必须为非负数`)
+        if (!Number.isFinite(cacheReadPer1M) || cacheReadPer1M < 0) throw new Error(`模型 ${key} 缓存读取单价必须为非负数`)
+        if (!Number.isFinite(outputPer1M) || outputPer1M < 0) throw new Error(`模型 ${key} 输出单价必须为非负数`)
+        const entry: ModelPricingEntry = { inputPer1M, cacheReadPer1M, outputPer1M }
+        if (e.multiplier !== undefined && e.multiplier !== null && e.multiplier !== '') {
+          const multiplier = Number(e.multiplier)
+          if (!Number.isFinite(multiplier) || multiplier <= 0 || multiplier > 20) {
+            throw new Error(`模型 ${key} 折扣倍数必须是 0 到 20 之间的正数`)
+          }
+          entry.multiplier = multiplier
+        }
+        const note = str(e.note)
+        if (note) entry.note = note
+        models[key] = entry
+      }
+      const version = Number.isFinite(Number(raw.version)) && Number(raw.version) >= 1 ? Math.floor(Number(raw.version)) : 1
+      return { version, usdToCny, defaultMultiplier, models }
+    }
+
+    async function getTaskUsage(input: PluginRequestInput<'canvas.getTaskUsage'>) {
+      const taskId = str(input.taskId)
+      if (!taskId) return { supported: false, steps: [], anomalies: [], message: '缺少任务编号' }
+      const task = canvas?.projects.flatMap(p => p.tasks).find(t => t.id === taskId)
+      if (task && task.source && task.source !== 'kernel') {
+        return { supported: false, steps: [], anomalies: [], message: '非内核任务暂无分步 Token 账单' }
+      }
+      const client = await resolveCanvasClient()
+      if (!client) return { supported: false, steps: [], anomalies: [], message: '内核暂未连接' }
+      try {
+        const usage = await client.getTaskUsage(taskId)
+        return { supported: true, ...usage }
+      } catch (error) {
+        if (error instanceof KernelHttpError && error.status === 404) {
+          return { supported: false, steps: [], anomalies: [], message: '当前内核暂未启用分步 Token 账本' }
+        }
+        if (error instanceof Error && /连不上|配置/.test(error.message)) {
+          return { supported: false, steps: [], anomalies: [], message: error.message }
+        }
+        throw error
+      }
+    }
+
+    async function getUsageAnalytics(input?: PluginRequestInput<'canvas.getUsageAnalytics'>) {
+      if (mode === 'bots') {
+        return {
+          supported: false, byStage: [], byRole: [], byModel: [], byProject: [], topTasks: [], anomalies: [],
+          message: '当前仅使用机器人数据，成本回溯需在内核模式启用'
+        }
+      }
+      const client = await resolveCanvasClient()
+      if (!client) {
+        return {
+          supported: false, byStage: [], byRole: [], byModel: [], byProject: [], topTasks: [], anomalies: [],
+          message: '内核暂未连接'
+        }
+      }
+      const timeRange = resolveUsageTimeRange(input)
+      try {
+        const data = await client.getUsageAnalytics({
+          ...timeRange,
+          ...(input?.projectId ? { projectId: str(input.projectId) } : {}),
+          ...(input?.stage ? { stage: str(input.stage) } : {}),
+          ...(input?.role ? { role: str(input.role) } : {}),
+          ...(input?.model ? { model: str(input.model) } : {}),
+          ...(input?.recalc ? { recalc: true } : {})
+        })
+        return { supported: true, ...data }
+      } catch (error) {
+        if (error instanceof KernelHttpError && error.status === 404) {
+          return {
+            supported: false, byStage: [], byRole: [], byModel: [], byProject: [], topTasks: [], anomalies: [],
+            message: '当前内核暂未启用成本回溯分析'
+          }
+        }
+        if (error instanceof Error && /连不上|配置/.test(error.message)) {
+          return {
+            supported: false, byStage: [], byRole: [], byModel: [], byProject: [], topTasks: [], anomalies: [],
+            message: error.message
+          }
+        }
+        throw error
+      }
+    }
+
+    function exportUsage(input: PluginRequestInput<'canvas.exportUsage'>) {
+      const format: 'csv' | 'json' = input.format === 'json' ? 'json' : 'csv'
+      return interact('canvas/exportUsage/' + format, async () => {
+        if (mode === 'bots') {
+          return { supported: false, format, message: '当前仅使用机器人数据，导出需在内核模式启用' }
+        }
+        const client = await resolveCanvasClient()
+        if (!client) return { supported: false, format, message: '内核暂未连接，暂无法导出' }
+        const timeRange = resolveUsageTimeRange(input)
+        try {
+          let content = await client.exportUsage({
+            format,
+            ...timeRange,
+            ...(input.projectId ? { projectId: str(input.projectId) } : {})
+          })
+          if (format === 'csv' && !content.startsWith('\uFEFF')) content = '\uFEFF' + content
+          const rowCount = countExportRows(format, content)
+          const filename = `token-usage-${formatReportTimestamp(clock())}.${format}`
+          const targetPath = join(usageReportDir, filename)
+          mkdirSync(usageReportDir, { recursive: true })
+          writeFileSync(targetPath, content, 'utf8')
+          const includeContent = content.length <= 5 * 1024 * 1024
+          return {
+            supported: true,
+            format,
+            path: targetPath,
+            filename,
+            rows: rowCount,
+            ...(includeContent ? { content } : {}),
+            message: `已导出 ${rowCount} 行至 ${targetPath}`
+          }
+        } catch (error) {
+          if (error instanceof KernelHttpError && error.status === 404) {
+            return { supported: false, format, message: '当前内核暂未启用用量导出接口' }
+          }
+          if (error instanceof Error && /连不上|配置/.test(error.message)) {
+            return { supported: false, format, message: error.message }
+          }
+          throw error
+        }
+      })
+    }
+
+    async function getPricing() {
+      if (mode === 'bots') {
+        return { supported: false, message: '当前仅使用机器人数据，单价管理需在内核模式启用' }
+      }
+      const client = await resolveCanvasClient()
+      if (!client) return { supported: false, message: '内核暂未连接' }
+      try {
+        const pricing = await client.getPricing()
+        return { supported: true, pricing }
+      } catch (error) {
+        if (error instanceof KernelHttpError && error.status === 404) {
+          return { supported: false, message: '当前内核暂未启用单价管理接口' }
+        }
+        if (error instanceof Error && /连不上|配置/.test(error.message)) {
+          return { supported: false, message: error.message }
+        }
+        throw error
+      }
+    }
+
+    function savePricing(input: PluginRequestInput<'canvas.savePricing'>) {
+      return interact('canvas/pricing', async () => {
+        if (mode === 'bots') return { supported: false, message: '当前仅使用机器人数据，无法保存模型单价' }
+        const client = await resolveCanvasClient()
+        if (!client) return { supported: false, message: '内核暂未连接，请稍后重试' }
+        const validated = validatePricingConfig(input)
+        try {
+          const pricing = await client.savePricing(validated)
+          canvas = undefined
+          reading = undefined
+          postCanvasUpdated('pricing')
+          return { supported: true, pricing, message: '模型单价已保存，已触发全量费用重算' }
+        } catch (error) {
+          if (error instanceof KernelHttpError && error.status === 404) {
+            return { supported: false, message: '当前内核暂未启用单价管理接口' }
+          }
+          if (error instanceof Error && /连不上|配置/.test(error.message)) {
+            return { supported: false, message: error.message }
+          }
+          throw error
+        }
+      })
+    }
+
     function steerTask(input: PluginRequestInput<'canvas.steerTask'>) {
       const taskId = str(input.taskId)
       if (!taskId) throw new Error('缺少目标任务标识')
@@ -2483,6 +2719,11 @@ export function createWorker(
       handlePanel('canvas.projectRules', projectRules),
       handlePanel('canvas.addProjectRule', addProjectRule),
       handlePanel('canvas.taskArtifacts', taskArtifacts),
+      handlePanel('canvas.getTaskUsage', getTaskUsage),
+      handlePanel('canvas.getUsageAnalytics', input => getUsageAnalytics(input)),
+      handlePanel('canvas.exportUsage', exportUsage),
+      handlePanel('canvas.getPricing', () => getPricing()),
+      handlePanel('canvas.savePricing', savePricing),
       handlePanel('canvas.openWorkspace', openWorkspace),
       handlePanel('canvas.openQueue', input => openQueue(input)),
       handlePanel('canvas.focusProject', input => {

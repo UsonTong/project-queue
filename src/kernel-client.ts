@@ -241,6 +241,148 @@ export type KernelTaskArtifact = {
   createdAt: number
 }
 
+export type KernelTaskUsageStep = {
+  id?: string
+  seq?: number
+  stage: string
+  stageLabel?: string
+  round?: number
+  totalRounds?: number
+  role?: string
+  model?: string
+  provider?: string
+  effort?: string
+  status?: string
+  durationMs?: number
+  toolCalls?: number
+  commandCalls?: number
+  inputTokens: number
+  cacheReadTokens: number
+  uncachedInputTokens: number
+  outputTokens: number
+  totalTokens: number
+  cacheHitRate?: number
+  costUsd: number
+  costCny: number
+  source: string
+  startedAt?: number
+  endedAt?: number
+  anomalies?: string[]
+}
+
+export type KernelTaskUsageTotals = {
+  steps: number
+  reworkCount: number
+  durationMs: number
+  toolCalls: number
+  commandCalls: number
+  inputTokens: number
+  cacheReadTokens: number
+  uncachedInputTokens: number
+  outputTokens: number
+  totalTokens: number
+  cacheHitRate: number
+  costUsd: number
+  costCny: number
+}
+
+export type KernelUsageAnomaly = {
+  code?: string
+  level?: string
+  stepId?: string
+  message: string
+}
+
+export type KernelTaskUsage = {
+  taskId: string
+  steps: KernelTaskUsageStep[]
+  totals: KernelTaskUsageTotals
+  anomalies: KernelUsageAnomaly[]
+}
+
+export type KernelUsageBreakdownRow = {
+  key: string
+  label?: string
+  runs: number
+  failures: number
+  rejects?: number
+  avgDurationMs: number
+  totalDurationMs?: number
+  inputTokens: number
+  cacheReadTokens: number
+  uncachedInputTokens?: number
+  outputTokens: number
+  totalTokens: number
+  cacheHitRate: number
+  costUsd: number
+  costCny: number
+  tokenShare?: number
+  costShare?: number
+}
+
+export type KernelUsageTopTaskRow = {
+  taskId: string
+  title?: string
+  projectId?: string
+  projectName?: string
+  runs: number
+  reworkCount?: number
+  totalTokens: number
+  cacheHitRate?: number
+  costUsd: number
+  costCny: number
+}
+
+export type KernelUsageAnalyticsSummary = {
+  runs: number
+  tasks?: number
+  failures: number
+  reworkCount?: number
+  inputTokens: number
+  cacheReadTokens: number
+  uncachedInputTokens: number
+  outputTokens: number
+  totalTokens: number
+  cacheHitRate: number
+  costUsd: number
+  costCny: number
+}
+
+export type KernelUsageAnalyticsParams = {
+  since?: string | number
+  until?: string | number
+  projectId?: string
+  stage?: string
+  role?: string
+  model?: string
+  recalc?: boolean
+}
+
+export type KernelUsageAnalytics = {
+  summary: KernelUsageAnalyticsSummary
+  byStage: KernelUsageBreakdownRow[]
+  byRole: KernelUsageBreakdownRow[]
+  byModel: KernelUsageBreakdownRow[]
+  byProject: KernelUsageBreakdownRow[]
+  topTasks: KernelUsageTopTaskRow[]
+  anomalies: KernelUsageAnomaly[]
+}
+
+export type KernelModelPricingEntry = {
+  inputPer1M: number
+  cacheReadPer1M: number
+  outputPer1M: number
+  multiplier?: number
+  note?: string
+}
+
+export type KernelModelPricing = {
+  version: number
+  usdToCny: number
+  defaultMultiplier: number
+  models: Record<string, KernelModelPricingEntry>
+}
+
 export class KernelHttpError extends Error {
   constructor(readonly status: number) {
     super('内核请求未完成（HTTP ' + status + '）')
@@ -426,6 +568,245 @@ function parseArtifact(row: unknown): KernelTaskArtifact {
   }
 }
 
+function num(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+function optNum(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function strVal(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function parseUsageAnomaly(row: unknown): KernelUsageAnomaly | null {
+  if (typeof row === 'string') {
+    const text = row.trim()
+    return text ? { message: text } : null
+  }
+  const raw = fields(row)
+  const message = strVal(raw.message) || strVal(raw.detail) || strVal(raw.label) || strVal(raw.reason) || strVal(raw.code)
+  if (!message) return null
+  return {
+    ...(strVal(raw.code) ? { code: strVal(raw.code) } : {}),
+    ...(strVal(raw.level) ? { level: strVal(raw.level) } : {}),
+    ...(strVal(raw.stepId) || strVal(raw.step_id) ? { stepId: strVal(raw.stepId) || strVal(raw.step_id) } : {}),
+    message
+  }
+}
+
+function parseTaskUsageStep(row: unknown, idx: number): KernelTaskUsageStep {
+  const raw = fields(row)
+  const tokens = fields(raw.tokens)
+  const cost = fields(raw.cost)
+  const inputTokens = Math.max(0, num(raw.inputTokens ?? raw.input_tokens ?? tokens.input ?? tokens.inputTokens))
+  const cacheReadTokens = Math.max(0, num(raw.cacheReadTokens ?? raw.cache_read_tokens ?? raw.cachedTokens ?? tokens.cacheRead ?? tokens.cached))
+  const uncachedInputTokens = Math.max(
+    0,
+    optNum(raw.uncachedInputTokens ?? raw.uncached_input_tokens ?? tokens.uncached ?? tokens.uncachedInput) ??
+      Math.max(0, inputTokens - cacheReadTokens)
+  )
+  const outputTokens = Math.max(0, num(raw.outputTokens ?? raw.output_tokens ?? tokens.output ?? tokens.outputTokens))
+  const totalTokens = Math.max(
+    0,
+    optNum(raw.totalTokens ?? raw.total_tokens ?? tokens.total) ?? (inputTokens + outputTokens)
+  )
+  const cacheHitRate = optNum(raw.cacheHitRate ?? raw.cache_hit_rate) ??
+    (inputTokens > 0 ? cacheReadTokens / inputTokens : 0)
+  const rawAnomalies = Array.isArray(raw.anomalies)
+    ? raw.anomalies.map(item => typeof item === 'string' ? item : strVal(fields(item).message) || strVal(fields(item).code)).filter(Boolean)
+    : undefined
+  const id = strVal(raw.id) || strVal(raw.stepId) || strVal(raw.step_id) || undefined
+  const stage = strVal(raw.stage) || strVal(raw.phase) || 'unknown'
+  const stageLabel = strVal(raw.stageLabel) || strVal(raw.stage_label) || undefined
+  const role = strVal(raw.role) || undefined
+  const model = strVal(raw.model) || undefined
+  const provider = strVal(raw.provider) || undefined
+  const effort = strVal(raw.effort) || undefined
+  const status = strVal(raw.status) || strVal(raw.outcome) || undefined
+  const source = strVal(raw.source) || strVal(raw.usageSource) || strVal(raw.usage_source) || 'unknown'
+  return {
+    ...(id ? { id } : {}),
+    seq: optNum(raw.seq ?? raw.index) ?? (idx + 1),
+    stage,
+    ...(stageLabel ? { stageLabel } : {}),
+    ...(optNum(raw.round ?? raw.attempt) !== undefined ? { round: optNum(raw.round ?? raw.attempt) } : {}),
+    ...(optNum(raw.totalRounds ?? raw.total_rounds) !== undefined ? { totalRounds: optNum(raw.totalRounds ?? raw.total_rounds) } : {}),
+    ...(role ? { role } : {}),
+    ...(model ? { model } : {}),
+    ...(provider ? { provider } : {}),
+    ...(effort ? { effort } : {}),
+    ...(status ? { status } : {}),
+    ...(optNum(raw.durationMs ?? raw.duration_ms) !== undefined ? { durationMs: Math.max(0, num(raw.durationMs ?? raw.duration_ms)) } : {}),
+    ...(optNum(raw.toolCalls ?? raw.tool_calls) !== undefined ? { toolCalls: Math.max(0, num(raw.toolCalls ?? raw.tool_calls)) } : {}),
+    ...(optNum(raw.commandCalls ?? raw.command_calls ?? raw.commands) !== undefined ? { commandCalls: Math.max(0, num(raw.commandCalls ?? raw.command_calls ?? raw.commands)) } : {}),
+    inputTokens,
+    cacheReadTokens,
+    uncachedInputTokens,
+    outputTokens,
+    totalTokens,
+    cacheHitRate,
+    costUsd: Math.max(0, num(raw.costUsd ?? raw.cost_usd ?? cost.usd)),
+    costCny: Math.max(0, num(raw.costCny ?? raw.cost_cny ?? cost.cny)),
+    source,
+    ...(optNum(raw.startedAt ?? raw.started_at) !== undefined ? { startedAt: optNum(raw.startedAt ?? raw.started_at) } : {}),
+    ...(optNum(raw.endedAt ?? raw.ended_at) !== undefined ? { endedAt: optNum(raw.endedAt ?? raw.ended_at) } : {}),
+    ...(rawAnomalies?.length ? { anomalies: rawAnomalies } : {})
+  }
+}
+
+function parseTaskUsage(value: unknown, fallbackTaskId: string): KernelTaskUsage {
+  const raw = fields(value)
+  const rawSteps = Array.isArray(raw.steps) ? raw.steps : Array.isArray(raw.items) ? raw.items : []
+  const steps = rawSteps.map(parseTaskUsageStep)
+  const t = fields(raw.totals ?? raw.summary)
+  const sumInput = steps.reduce((acc, s) => acc + s.inputTokens, 0)
+  const sumCache = steps.reduce((acc, s) => acc + s.cacheReadTokens, 0)
+  const sumUncached = steps.reduce((acc, s) => acc + s.uncachedInputTokens, 0)
+  const sumOutput = steps.reduce((acc, s) => acc + s.outputTokens, 0)
+  const sumTotal = steps.reduce((acc, s) => acc + s.totalTokens, 0)
+  const inputTokens = Math.max(0, optNum(t.inputTokens ?? t.input_tokens) ?? sumInput)
+  const cacheReadTokens = Math.max(0, optNum(t.cacheReadTokens ?? t.cache_read_tokens ?? t.cachedTokens) ?? sumCache)
+  const uncachedInputTokens = Math.max(0, optNum(t.uncachedInputTokens ?? t.uncached_input_tokens) ?? sumUncached)
+  const outputTokens = Math.max(0, optNum(t.outputTokens ?? t.output_tokens) ?? sumOutput)
+  const totalTokens = Math.max(0, optNum(t.totalTokens ?? t.total_tokens) ?? sumTotal)
+  const anomaliesRaw = Array.isArray(raw.anomalies) ? raw.anomalies : []
+  return {
+    taskId: strVal(raw.taskId ?? raw.task_id) || fallbackTaskId,
+    steps,
+    totals: {
+      steps: Math.max(0, optNum(t.steps ?? t.stepCount ?? t.runs) ?? steps.length),
+      reworkCount: Math.max(0, optNum(t.reworkCount ?? t.rework_count ?? t.reworks) ?? steps.filter(s => s.stage === 'rework').length),
+      durationMs: Math.max(0, optNum(t.durationMs ?? t.duration_ms) ?? steps.reduce((acc, s) => acc + (s.durationMs ?? 0), 0)),
+      toolCalls: Math.max(0, optNum(t.toolCalls ?? t.tool_calls) ?? steps.reduce((acc, s) => acc + (s.toolCalls ?? 0), 0)),
+      commandCalls: Math.max(0, optNum(t.commandCalls ?? t.command_calls) ?? steps.reduce((acc, s) => acc + (s.commandCalls ?? 0), 0)),
+      inputTokens,
+      cacheReadTokens,
+      uncachedInputTokens,
+      outputTokens,
+      totalTokens,
+      cacheHitRate: optNum(t.cacheHitRate ?? t.cache_hit_rate) ?? (inputTokens > 0 ? cacheReadTokens / inputTokens : 0),
+      costUsd: Math.max(0, optNum(t.costUsd ?? t.cost_usd) ?? steps.reduce((acc, s) => acc + s.costUsd, 0)),
+      costCny: Math.max(0, optNum(t.costCny ?? t.cost_cny) ?? steps.reduce((acc, s) => acc + s.costCny, 0))
+    },
+    anomalies: anomaliesRaw.map(parseUsageAnomaly).filter((a): a is KernelUsageAnomaly => a !== null)
+  }
+}
+
+function parseBreakdownRow(row: unknown): KernelUsageBreakdownRow {
+  const raw = fields(row)
+  const inputTokens = Math.max(0, num(raw.inputTokens ?? raw.input_tokens))
+  const cacheReadTokens = Math.max(0, num(raw.cacheReadTokens ?? raw.cache_read_tokens ?? raw.cachedTokens))
+  const uncachedInputTokens = optNum(raw.uncachedInputTokens ?? raw.uncached_input_tokens)
+  const outputTokens = Math.max(0, num(raw.outputTokens ?? raw.output_tokens))
+  const totalTokens = Math.max(0, optNum(raw.totalTokens ?? raw.total_tokens) ?? (inputTokens + outputTokens))
+  const runs = Math.max(0, optNum(raw.runs ?? raw.count ?? raw.steps) ?? 0)
+  const totalDurationMs = optNum(raw.totalDurationMs ?? raw.total_duration_ms)
+  const avgDurationMs = Math.max(
+    0,
+    optNum(raw.avgDurationMs ?? raw.avg_duration_ms) ?? (runs > 0 && totalDurationMs !== undefined ? totalDurationMs / runs : 0)
+  )
+  return {
+    key: strVal(raw.key ?? raw.stage ?? raw.role ?? raw.model ?? raw.projectId ?? raw.id) || 'unknown',
+    ...(strVal(raw.label ?? raw.name) ? { label: strVal(raw.label ?? raw.name) } : {}),
+    runs,
+    failures: Math.max(0, optNum(raw.failures ?? raw.failed ?? raw.failureCount) ?? 0),
+    ...(optNum(raw.rejects ?? raw.rejected ?? raw.rejectCount) !== undefined ? { rejects: Math.max(0, num(raw.rejects ?? raw.rejected ?? raw.rejectCount)) } : {}),
+    avgDurationMs,
+    ...(totalDurationMs !== undefined ? { totalDurationMs: Math.max(0, totalDurationMs) } : {}),
+    inputTokens,
+    cacheReadTokens,
+    ...(uncachedInputTokens !== undefined ? { uncachedInputTokens: Math.max(0, uncachedInputTokens) } : {}),
+    outputTokens,
+    totalTokens,
+    cacheHitRate: optNum(raw.cacheHitRate ?? raw.cache_hit_rate) ?? (inputTokens > 0 ? cacheReadTokens / inputTokens : 0),
+    costUsd: Math.max(0, num(raw.costUsd ?? raw.cost_usd)),
+    costCny: Math.max(0, num(raw.costCny ?? raw.cost_cny)),
+    ...(optNum(raw.tokenShare ?? raw.token_share) !== undefined ? { tokenShare: optNum(raw.tokenShare ?? raw.token_share) } : {}),
+    ...(optNum(raw.costShare ?? raw.cost_share) !== undefined ? { costShare: optNum(raw.costShare ?? raw.cost_share) } : {})
+  }
+}
+
+function parseTopTaskRow(row: unknown): KernelUsageTopTaskRow {
+  const raw = fields(row)
+  return {
+    taskId: strVal(raw.taskId ?? raw.task_id ?? raw.id),
+    ...(strVal(raw.title ?? raw.taskTitle) ? { title: strVal(raw.title ?? raw.taskTitle) } : {}),
+    ...(strVal(raw.projectId ?? raw.project_id) ? { projectId: strVal(raw.projectId ?? raw.project_id) } : {}),
+    ...(strVal(raw.projectName ?? raw.project_name) ? { projectName: strVal(raw.projectName ?? raw.project_name) } : {}),
+    runs: Math.max(0, optNum(raw.runs ?? raw.steps ?? raw.count) ?? 0),
+    ...(optNum(raw.reworkCount ?? raw.rework_count) !== undefined ? { reworkCount: Math.max(0, num(raw.reworkCount ?? raw.rework_count)) } : {}),
+    totalTokens: Math.max(0, num(raw.totalTokens ?? raw.total_tokens)),
+    ...(optNum(raw.cacheHitRate ?? raw.cache_hit_rate) !== undefined ? { cacheHitRate: optNum(raw.cacheHitRate ?? raw.cache_hit_rate) } : {}),
+    costUsd: Math.max(0, num(raw.costUsd ?? raw.cost_usd)),
+    costCny: Math.max(0, num(raw.costCny ?? raw.cost_cny))
+  }
+}
+
+function parseUsageAnalytics(value: unknown): KernelUsageAnalytics {
+  const raw = fields(value)
+  const s = fields(raw.summary ?? raw.totals)
+  const inputTokens = Math.max(0, num(s.inputTokens ?? s.input_tokens))
+  const cacheReadTokens = Math.max(0, num(s.cacheReadTokens ?? s.cache_read_tokens ?? s.cachedTokens))
+  const uncachedInputTokens = Math.max(0, optNum(s.uncachedInputTokens ?? s.uncached_input_tokens) ?? Math.max(0, inputTokens - cacheReadTokens))
+  const outputTokens = Math.max(0, num(s.outputTokens ?? s.output_tokens))
+  const totalTokens = Math.max(0, optNum(s.totalTokens ?? s.total_tokens) ?? (inputTokens + outputTokens))
+  const arrayOrEmpty = (v: unknown) => Array.isArray(v) ? v : []
+  return {
+    summary: {
+      runs: Math.max(0, optNum(s.runs ?? s.steps ?? s.count) ?? 0),
+      ...(optNum(s.tasks ?? s.taskCount) !== undefined ? { tasks: Math.max(0, num(s.tasks ?? s.taskCount)) } : {}),
+      failures: Math.max(0, optNum(s.failures ?? s.failed ?? s.failureCount) ?? 0),
+      ...(optNum(s.reworkCount ?? s.rework_count) !== undefined ? { reworkCount: Math.max(0, num(s.reworkCount ?? s.rework_count)) } : {}),
+      inputTokens,
+      cacheReadTokens,
+      uncachedInputTokens,
+      outputTokens,
+      totalTokens,
+      cacheHitRate: optNum(s.cacheHitRate ?? s.cache_hit_rate) ?? (inputTokens > 0 ? cacheReadTokens / inputTokens : 0),
+      costUsd: Math.max(0, num(s.costUsd ?? s.cost_usd)),
+      costCny: Math.max(0, num(s.costCny ?? s.cost_cny))
+    },
+    byStage: arrayOrEmpty(raw.byStage ?? raw.by_stage).map(parseBreakdownRow),
+    byRole: arrayOrEmpty(raw.byRole ?? raw.by_role).map(parseBreakdownRow),
+    byModel: arrayOrEmpty(raw.byModel ?? raw.by_model).map(parseBreakdownRow),
+    byProject: arrayOrEmpty(raw.byProject ?? raw.by_project).map(parseBreakdownRow),
+    topTasks: arrayOrEmpty(raw.topTasks ?? raw.top_tasks).map(parseTopTaskRow).filter(r => r.taskId),
+    anomalies: arrayOrEmpty(raw.anomalies).map(parseUsageAnomaly).filter((a): a is KernelUsageAnomaly => a !== null)
+  }
+}
+
+function parseModelPricing(value: unknown): KernelModelPricing {
+  const raw = fields(value)
+  const usdToCny = num(raw.usdToCny ?? raw.usd_to_cny, NaN)
+  const defaultMultiplier = num(raw.defaultMultiplier ?? raw.default_multiplier, 1)
+  const rawModels = raw.models
+  if (!Number.isFinite(usdToCny) || usdToCny <= 0 || !rawModels || typeof rawModels !== 'object' || Array.isArray(rawModels)) {
+    throw new Error('内核返回的模型单价格式异常')
+  }
+  const models: Record<string, KernelModelPricingEntry> = {}
+  for (const [modelName, entryVal] of Object.entries(rawModels as Record<string, unknown>)) {
+    const e = fields(entryVal)
+    const entry: KernelModelPricingEntry = {
+      inputPer1M: Math.max(0, num(e.inputPer1M ?? e.input_per_1m)),
+      cacheReadPer1M: Math.max(0, num(e.cacheReadPer1M ?? e.cache_read_per_1m)),
+      outputPer1M: Math.max(0, num(e.outputPer1M ?? e.output_per_1m))
+    }
+    const mult = optNum(e.multiplier)
+    if (mult !== undefined && mult > 0) entry.multiplier = mult
+    const note = strVal(e.note)
+    if (note) entry.note = note
+    models[modelName] = entry
+  }
+  return {
+    version: Math.max(1, Math.floor(num(raw.version, 1))),
+    usdToCny,
+    defaultMultiplier: defaultMultiplier > 0 ? defaultMultiplier : 1,
+    models
+  }
+}
+
 type RequestOptions = {
   method?: 'GET' | 'POST' | 'PUT'
   body?: object
@@ -439,6 +820,7 @@ export class KernelClient {
   private constructor(
     readonly url: string,
     private readonly request: (path: string, body?: object, opts?: RequestOptions) => Promise<unknown>,
+    private readonly requestText: (path: string, opts?: RequestOptions) => Promise<string>,
     private readonly eventWsUrl = ''
   ) {}
 
@@ -465,9 +847,7 @@ export class KernelClient {
       throw new Error('内核客户端配置格式无效')
     }
 
-    const wsOrigin = origin.replace(/^http/i, 'ws')
-    const eventWsUrl = `${wsOrigin}/ws?token=${encodeURIComponent(token)}`
-    return new KernelClient(origin.toLowerCase().includes(token.toLowerCase()) ? '' : origin, async (path, body, opts) => {
+    const rawFetch = async (path: string, body?: object, opts?: RequestOptions): Promise<Response> => {
       const payload = opts?.body !== undefined ? opts.body : body
       const method = opts?.method ?? (payload !== undefined ? 'POST' : 'GET')
       const timeoutMs = opts?.timeoutMs ?? 2500
@@ -487,10 +867,26 @@ export class KernelClient {
         await response.body?.cancel().catch(() => {})
         throw new KernelHttpError(response.status)
       }
-      if (response.status === 204) return null
-      try { return await response.json() }
-      catch { throw new Error('内核返回的数据格式异常') }
-    }, eventWsUrl)
+      return response
+    }
+
+    const wsOrigin = origin.replace(/^http/i, 'ws')
+    const eventWsUrl = `${wsOrigin}/ws?token=${encodeURIComponent(token)}`
+    return new KernelClient(
+      origin.toLowerCase().includes(token.toLowerCase()) ? '' : origin,
+      async (path, body, opts) => {
+        const response = await rawFetch(path, body, opts)
+        if (response.status === 204) return null
+        try { return await response.json() }
+        catch { throw new Error('内核返回的数据格式异常') }
+      },
+      async (path, opts) => {
+        const response = await rawFetch(path, undefined, opts)
+        try { return await response.text() }
+        catch { throw new Error('内核返回的导出文本异常') }
+      },
+      eventWsUrl
+    )
   }
 
   wsUrl() {
@@ -717,5 +1113,40 @@ export class KernelClient {
 
   async listTaskArtifacts(taskId: string): Promise<KernelTaskArtifact[]> {
     return list(await this.request('/api/tasks/' + encodeURIComponent(taskId) + '/artifacts'), 'artifacts', parseArtifact)
+  }
+
+  async getTaskUsage(taskId: string): Promise<KernelTaskUsage> {
+    const raw = await this.request('/api/tasks/' + encodeURIComponent(taskId) + '/usage', undefined, { timeoutMs: 5000 })
+    return parseTaskUsage(raw, taskId)
+  }
+
+  async getUsageAnalytics(params: KernelUsageAnalyticsParams = {}): Promise<KernelUsageAnalytics> {
+    const query = new URLSearchParams()
+    if (params.since !== undefined && params.since !== '') query.set('since', String(params.since))
+    if (params.until !== undefined && params.until !== '') query.set('until', String(params.until))
+    if (params.projectId) query.set('projectId', params.projectId)
+    if (params.stage) query.set('stage', params.stage)
+    if (params.role) query.set('role', params.role)
+    if (params.model) query.set('model', params.model)
+    if (params.recalc) query.set('recalc', '1')
+    const qs = query.toString()
+    const raw = await this.request('/api/analytics/usage' + (qs ? '?' + qs : ''), undefined, { timeoutMs: 8000 })
+    return parseUsageAnalytics(raw)
+  }
+
+  async exportUsage(params: { format: 'csv' | 'json'; since?: string | number; until?: string | number; projectId?: string }): Promise<string> {
+    const query = new URLSearchParams({ format: params.format })
+    if (params.since !== undefined && params.since !== '') query.set('since', String(params.since))
+    if (params.until !== undefined && params.until !== '') query.set('until', String(params.until))
+    if (params.projectId) query.set('projectId', params.projectId)
+    return this.requestText('/api/analytics/usage/export?' + query.toString(), { timeoutMs: 15000 })
+  }
+
+  async getPricing(): Promise<KernelModelPricing> {
+    return parseModelPricing(await this.request('/api/pricing', undefined, { timeoutMs: 4000 }))
+  }
+
+  async savePricing(pricing: KernelModelPricing): Promise<KernelModelPricing> {
+    return parseModelPricing(await this.request('/api/pricing', undefined, { method: 'PUT', body: pricing, timeoutMs: 5000 }))
   }
 }

@@ -614,6 +614,183 @@ export type CanvasOpenWorkspaceRequest = {
 }
 export type CanvasOpenWorkspaceResult = { message: string; opened: boolean; detail?: string }
 
+export type UsageSource = 'native' | 'cc_switch' | 'cc-switch' | 'estimated' | 'unknown' | string
+export type UsageStageKey = 'plan' | 'coding' | 'verify' | 'review' | 'rework' | 'handoff' | string
+
+export type TaskUsageStep = {
+  id?: string
+  seq?: number
+  stage: UsageStageKey
+  stageLabel?: string
+  round?: number
+  totalRounds?: number
+  role?: string
+  model?: string
+  provider?: string
+  effort?: string
+  status?: string
+  durationMs?: number
+  toolCalls?: number
+  commandCalls?: number
+  inputTokens: number
+  cacheReadTokens: number
+  uncachedInputTokens: number
+  outputTokens: number
+  totalTokens: number
+  cacheHitRate?: number
+  costUsd: number
+  costCny: number
+  source: UsageSource
+  startedAt?: number
+  endedAt?: number
+  anomalies?: string[]
+}
+
+export type TaskUsageTotals = {
+  steps: number
+  reworkCount: number
+  durationMs: number
+  toolCalls: number
+  commandCalls: number
+  inputTokens: number
+  cacheReadTokens: number
+  uncachedInputTokens: number
+  outputTokens: number
+  totalTokens: number
+  cacheHitRate: number
+  costUsd: number
+  costCny: number
+}
+
+export type TaskUsageAnomaly = {
+  code?: string
+  level?: 'warn' | 'error' | 'info' | string
+  stepId?: string
+  message: string
+}
+
+export type CanvasTaskUsageRequest = { taskId: string }
+export type CanvasTaskUsageResult = {
+  supported: boolean
+  taskId?: string
+  steps: TaskUsageStep[]
+  totals?: TaskUsageTotals
+  anomalies: TaskUsageAnomaly[]
+  message?: string
+}
+
+export type UsageBreakdownRow = {
+  key: string
+  label?: string
+  runs: number
+  failures: number
+  rejects?: number
+  avgDurationMs: number
+  totalDurationMs?: number
+  inputTokens: number
+  cacheReadTokens: number
+  uncachedInputTokens?: number
+  outputTokens: number
+  totalTokens: number
+  cacheHitRate: number
+  costUsd: number
+  costCny: number
+  tokenShare?: number
+  costShare?: number
+}
+
+export type UsageTopTaskRow = {
+  taskId: string
+  title?: string
+  projectId?: string
+  projectName?: string
+  runs: number
+  reworkCount?: number
+  totalTokens: number
+  cacheHitRate?: number
+  costUsd: number
+  costCny: number
+}
+
+export type UsageAnalyticsSummary = {
+  runs: number
+  tasks?: number
+  failures: number
+  reworkCount?: number
+  inputTokens: number
+  cacheReadTokens: number
+  uncachedInputTokens: number
+  outputTokens: number
+  totalTokens: number
+  cacheHitRate: number
+  costUsd: number
+  costCny: number
+}
+
+export type CanvasUsageRange = 'today' | '7d' | '30d' | 'all'
+export type CanvasUsageAnalyticsRequest = {
+  range?: CanvasUsageRange
+  since?: number | string
+  until?: number | string
+  projectId?: string
+  stage?: string
+  role?: string
+  model?: string
+  recalc?: boolean
+}
+export type CanvasUsageAnalyticsResult = {
+  supported: boolean
+  summary?: UsageAnalyticsSummary
+  byStage: UsageBreakdownRow[]
+  byRole: UsageBreakdownRow[]
+  byModel: UsageBreakdownRow[]
+  byProject: UsageBreakdownRow[]
+  topTasks: UsageTopTaskRow[]
+  anomalies: TaskUsageAnomaly[]
+  message?: string
+}
+
+export type CanvasExportUsageRequest = {
+  format: 'csv' | 'json'
+  range?: CanvasUsageRange
+  since?: number | string
+  until?: number | string
+  projectId?: string
+}
+export type CanvasExportUsageResult = {
+  supported: boolean
+  format: 'csv' | 'json'
+  path?: string
+  filename?: string
+  rows?: number
+  content?: string
+  message: string
+}
+
+export type ModelPricingEntry = {
+  inputPer1M: number
+  cacheReadPer1M: number
+  outputPer1M: number
+  multiplier?: number
+  note?: string
+}
+export type ModelPricingConfig = {
+  version: number
+  usdToCny: number
+  defaultMultiplier: number
+  models: Record<string, ModelPricingEntry>
+}
+export type CanvasPricingResponse = {
+  supported: boolean
+  pricing?: ModelPricingConfig
+  message?: string
+}
+export type CanvasSavePricingResponse = {
+  supported: boolean
+  pricing?: ModelPricingConfig
+  message: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'canvas.getState': { input: CanvasStateRequest; output: CanvasState }
@@ -632,6 +809,11 @@ declare module 'orca' {
     'canvas.projectRules': { input: CanvasProjectRulesRequest; output: CanvasProjectRulesResult }
     'canvas.addProjectRule': { input: CanvasAddProjectRuleRequest; output: CanvasAddProjectRuleResult }
     'canvas.taskArtifacts': { input: CanvasTaskArtifactsRequest; output: CanvasTaskArtifactsResult }
+    'canvas.getTaskUsage': { input: CanvasTaskUsageRequest; output: CanvasTaskUsageResult }
+    'canvas.getUsageAnalytics': { input: CanvasUsageAnalyticsRequest | undefined; output: CanvasUsageAnalyticsResult }
+    'canvas.exportUsage': { input: CanvasExportUsageRequest; output: CanvasExportUsageResult }
+    'canvas.getPricing': { input: undefined; output: CanvasPricingResponse }
+    'canvas.savePricing': { input: ModelPricingConfig; output: CanvasSavePricingResponse }
     'canvas.openWorkspace': { input: CanvasOpenWorkspaceRequest; output: CanvasOpenWorkspaceResult }
     'canvas.openChat': { input: { projectId: string; botName?: string; chatId?: string }; output: { message: string } }
     'canvas.openQueue': { input: CanvasOpenQueueRequest; output: { message: string; opened?: boolean; focused?: boolean } }

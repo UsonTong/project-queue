@@ -2165,3 +2165,364 @@ main.withDrawer .singleCockpit {
   color: var(--gold);
   font-weight: 500;
 }
+
+/* ── UT-352: Token Waterfall Billing, Analytics Breakdown & Pricing Modal (1px uniform borders) ── */
+.usageMonitor section.usagePopover {
+  width: min(680px, 96vw);
+  max-height: 78vh;
+}
+.usageTopHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.usageTopHead h3 { margin: 0; gap: 8px; align-items: baseline }
+.usageHeadBtns { display: flex; align-items: center; gap: 5px; flex-wrap: wrap }
+.usageActionBtn {
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--ink-soft);
+  padding: 3px 8px;
+  font-size: 11px;
+}
+.usageActionBtn:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--hover);
+  color: var(--ink-strong);
+}
+.usageSubTabs {
+  display: flex;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--base);
+  margin-bottom: 10px;
+}
+.usageSubTabs button {
+  flex: 1;
+  justify-content: center;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  color: var(--sub);
+}
+.usageSubTabs button[aria-selected=true] {
+  background: var(--surface);
+  color: var(--ink-strong);
+  font-weight: 600;
+  border: 1px solid var(--line);
+}
+.exportBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--base);
+  margin-bottom: 9px;
+  font-size: 11px;
+}
+.exportBanner.isOk {
+  border-color: color-mix(in srgb, var(--green) 42%, var(--line));
+  background: color-mix(in srgb, var(--green) 9%, var(--base));
+  color: var(--green);
+}
+.exportBanner.isMuted { color: var(--sub) }
+.exportMsg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0 }
+.exportActs { display: flex; gap: 4px; flex: none }
+.analyticsBody { display: flex; flex-direction: column; gap: 9px }
+.analyticsToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.rangePills {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--base);
+}
+.rangePills button {
+  font-size: 11px;
+  padding: 2px 8px;
+  color: var(--sub);
+}
+.rangePills button[aria-pressed=true] {
+  background: var(--hover);
+  color: var(--ink-strong);
+  font-weight: 600;
+}
+.analyticsMutedBox {
+  padding: 10px 12px;
+  border-radius: var(--round);
+  border: 1px solid var(--line);
+  background: var(--base);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.analyticsMutedBox strong { font-size: 12px; color: var(--ink-soft) }
+.analyticsMutedBox p { margin: 0; font-size: 11.5px; color: var(--sub) }
+.analyticsSummary {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+.analyticsSummary > div {
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--base);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.analyticsSummary span { font-size: 10.5px; color: var(--sub) }
+.analyticsSummary b { font: 600 12px var(--mono); color: var(--ink-strong); font-variant-numeric: tabular-nums }
+.analyticsList {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--base);
+}
+.analyticsRow {
+  display: grid;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.analyticsRow:first-child { border-top: 0 }
+.analyticsRow.analyticsHead {
+  background: color-mix(in srgb, var(--surface) 80%, var(--base));
+  color: var(--sub);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.stageCols { grid-template-columns: minmax(76px, 1.1fr) 74px 72px minmax(92px, 1.2fr) minmax(92px, 1.2fr) }
+.roleCols { grid-template-columns: minmax(110px, 1.6fr) 68px 64px 78px 78px }
+.topCols { grid-template-columns: minmax(140px, 2fr) 68px 76px 76px }
+.numCell { text-align: right; color: var(--ink-soft); font-family: var(--mono); font-size: 11px }
+.failMark { color: var(--gold); margin-left: 0; font-style: normal }
+.shareCell { display: flex; flex-direction: column; gap: 3px; align-items: stretch }
+.shareCell > span:first-child { display: flex; justify-content: space-between; gap: 4px }
+.shareCell b { color: var(--ink-strong); font-weight: 600 }
+.shareBar {
+  height: 4px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  overflow: hidden;
+}
+.shareBar i {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--blue);
+}
+.shareBar.costBar i { background: var(--green) }
+.topTaskBtn {
+  width: 100%;
+  border-radius: 0;
+  text-align: left;
+  white-space: normal;
+}
+.topTaskBtn:hover { background: var(--hover) }
+.topTaskInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.topTaskInfo strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--ink-strong) }
+.topTaskInfo small { font-size: 10.5px; color: var(--sub) }
+.analyticsEmpty { margin: 0; padding: 10px 4px; font-size: 11.5px; color: var(--sub); text-align: center }
+.anomalyStrip { display: flex; flex-wrap: wrap; gap: 5px; margin: 6px 0 }
+.anomalyTag {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  line-height: 16px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--gold) 44%, var(--line));
+  background: color-mix(in srgb, var(--gold) 12%, transparent);
+  color: var(--gold);
+}
+
+/* Task Drawer Waterfall Billing */
+.wfTotals {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 9px;
+}
+.wfTotals > div {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 70%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.wfTotals > div:last-child { grid-column: span 2 }
+.wfTotals span { font-size: 10.5px; color: var(--sub) }
+.wfTotals b { font: 600 11.5px var(--mono); color: var(--ink-strong); font-variant-numeric: tabular-nums }
+.wfTotals b.wfWarnText { color: var(--gold) }
+.wfStepList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.wfStepItem {
+  padding: 8px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wfStepItem.hasAnomaly {
+  border-color: color-mix(in srgb, var(--gold) 46%, var(--line));
+  background: color-mix(in srgb, var(--gold) 5%, var(--surface));
+}
+.wfStepHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.wfStepTags { display: flex; align-items: center; flex-wrap: wrap; gap: 5px }
+.wfStageTag {
+  font-size: 10.5px;
+  line-height: 16px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--ink-strong);
+}
+.wfStageTag.wst-plan, .wfStageTag.wst-planning { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 38%, var(--line)) }
+.wfStageTag.wst-coding, .wfStageTag.wst-code { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 38%, var(--line)) }
+.wfStageTag.wst-verify, .wfStageTag.wst-verification { color: var(--green); border-color: color-mix(in srgb, var(--green) 38%, var(--line)) }
+.wfStageTag.wst-review, .wfStageTag.wst-cross_model_review { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 38%, var(--line)) }
+.wfStageTag.wst-rework, .wfStageTag.wst-handoff { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 44%, var(--line)) }
+.wfRound { font: 600 10.5px var(--mono); color: var(--sub) }
+.wfRole { font-size: 11px; color: var(--ink-soft) }
+.wfStatus {
+  font-size: 10px;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--sub);
+}
+.wfStatus.ust-ok { color: var(--green); border-color: color-mix(in srgb, var(--green) 35%, var(--line)) }
+.wfStatus.ust-err { color: var(--red); border-color: color-mix(in srgb, var(--red) 38%, var(--line)) }
+.wfStatus.ust-warn { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 40%, var(--line)) }
+.wfStatus.ust-run { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 38%, var(--line)) }
+.wfDur { font: 500 10.5px var(--mono); color: var(--sub); flex: none }
+.wfStepMeta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--sub);
+}
+.wfModel { font-family: var(--mono); color: var(--ink-soft) }
+.wfCalls { font-family: var(--mono); color: var(--sub) }
+.usageSrcTag {
+  font-size: 10px;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--base);
+  color: var(--sub);
+}
+.usageSrcTag.usrc-native { color: var(--green); border-color: color-mix(in srgb, var(--green) 36%, var(--line)) }
+.usageSrcTag.usrc-cc { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 36%, var(--line)) }
+.usageSrcTag.usrc-est { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 36%, var(--line)) }
+.wfBar {
+  display: flex;
+  height: 5px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  overflow: hidden;
+  gap: 1px;
+}
+.wfBar i { display: block; height: 100%; border-radius: 0; width: 0 }
+.wfBar .segCache { background: var(--green) }
+.wfBar .segUncached { background: var(--gold) }
+.wfBar .segOutput { background: var(--blue) }
+.wfTokenLine {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font: 10.5px var(--mono);
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+.wfTokenLine b { color: var(--ink-strong); font-weight: 600 }
+.wfCost { color: var(--ink-soft) }
+
+/* Pricing Modal */
+.pricingModalCard { width: min(760px, 100%); max-height: min(740px, 92%) }
+.pricingGlobals {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.pricingTableWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow-x: auto;
+}
+.pricingRow {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.8fr) 74px 74px 74px 62px minmax(110px, 1.2fr) 26px;
+  gap: 6px;
+  align-items: center;
+  font-size: 11.5px;
+}
+.pricingRow.pricingHead {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--sub);
+  padding: 0 2px 3px;
+  border-bottom: 1px solid var(--line);
+}
+.priceInput {
+  min-width: 0;
+  padding: 5px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--base);
+  color: var(--ink);
+  font-size: 11.5px;
+}
+.priceInput.numInput { font-family: var(--mono); text-align: right }
+.priceInput:focus { outline: none; border-color: var(--blue) }
