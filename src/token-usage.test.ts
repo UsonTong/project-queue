@@ -1,0 +1,80 @@
+// @ts-ignore Node built-in
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+// @ts-ignore Node built-in
+import { tmpdir } from 'node:os'
+// @ts-ignore Node built-in
+import { join } from 'node:path'
+import { assert, test } from 'orca/testing'
+import type { CanvasProject } from './protocol'
+import { agentBindings, day, summarize } from './token-usage.ts'
+import { tokenReader } from './token-reader.ts'
+
+const now = new Date(2026, 11, 19, 0, 30).getTime()
+const projects = [{ id: 'p', tasks: [
+  { id: 'kernel', dispatchId: 'new', workers: [{ dispatchId: 'old' }] },
+  { id: 'session:w', sessionAddress: 'orca_session_id:direct' }
+] }] as CanvasProject[]
+const r = { id: 'a', session: 'thread', at: now, input: 100, cached: 80, output: 20 }
+
+test('Token 跨日、重复请求、直接与内核交叉、重派和未知归属', () => {
+  const links = agentBindings([{ agents: [{ codexThreadId: 'direct', orcaSessionId: 'direct', fastMode: true }] }])
+  const u = summarize(projects, [...links, { session: 'thread', dispatch: 'new' },
+    { session: 'thread', dispatch: 'old' }, { session: 'prior', dispatch: 'old' },
+    { session: 'mixed', task: 'kernel' }, { session: 'mixed', task: 'session:w' }],
+  [{ ...r, tier: 'fast,long_context' }, r, { ...r, id: 'b', session: 'prior', at: now - 3600000 },
+    { ...r, id: 'c', session: 'direct' }, { ...r, id: 'd', session: 'mixed' },
+    { ...r, id: 'e', session: '?' }, { ...r, id: 'expired', at: now - day - 1 }],
+  now, { budget: 300, growth: 300 })
+  assert.equal(u.total.today, 480)
+  assert.equal(u.total.rolling, 600)
+  assert.equal(u.total.cached, 400)
+  assert.equal(u.total.input, 500)
+  assert.equal(u.total.fast, 1)
+  assert.equal(u.total.setting, 1)
+  assert.equal(u.total.unknown, 3)
+  assert.equal(u.total.alerts.length, 3)
+  assert.equal(u.projects[0].tasks[0].stats.rolling, 240)
+  assert.equal(u.projects[0].tasks[1].stats.today, 120)
+  assert.equal(u.unassigned.today, 240)
+})
+
+test('Token SQLite 缺失、空表、增量、缓存、窗口过期与性能', async () => {
+  // @ts-ignore Node built-in
+  const { DatabaseSync } = await import('node:sqlite')
+  const dir = mkdtempSync(join(tmpdir(), 'token-test-'))
+  const file = join(dir, 'fixture.db'), config = join(dir, 'options.json')
+  try {
+    const read = tokenReader(file, config)
+    assert.equal(await read([], [], now), undefined)
+    const db = new DatabaseSync(file)
+    try {
+      db.exec('CREATE TABLE proxy_request_logs(request_id TEXT, session_id TEXT, data_source TEXT, created_at INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, pricing_tier TEXT)')
+      assert.equal((await read([], [], now + 60000))?.total.today, 0)
+      writeFileSync(config, JSON.stringify({ bindings: [{ session: 's', task: 'kernel' }] }))
+      db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20000)
+        INSERT INTO proxy_request_logs SELECT i,'s','codex_session',${now / 1000},100,20,80,'fast' FROM n;
+        INSERT INTO proxy_request_logs VALUES ('other','s','proxy',${now / 1000},100,20,80,NULL)`)
+      const t = performance.now()
+      const u = await read(projects, [], now + 120000)
+      const warm = performance.now()
+      for (let i = 0; i < 100; i++) assert.equal(await read(projects, [], now + 120001), u)
+      console.log('Token 20k read ms', warm - t, '100 cache hits ms', performance.now() - warm)
+      assert.equal(u?.projects[0].stats.today, 2400000)
+      assert.equal(u?.total.fast, 20000)
+      assert.equal((await read(projects, [], now + day + 1))?.total.rolling, 0)
+    } finally { db.close() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('Token 同一会话按明确时间边界换任务，内核不使用模糊工作区匹配', () => {
+  const lanes = [{ id: 'lane', tasks: [
+    { id: 'x', source: 'kernel', sessionAddress: 'inferred' }, { id: 'y', source: 'session' }
+  ] }] as CanvasProject[]
+  const result = summarize(lanes, [
+    { session: 'thread', task: 'x', until: now }, { session: 'thread', task: 'y', from: now },
+    { session: 'unverified', address: 'inferred' }
+  ], [r, { ...r, id: 'before', at: now - 1 }, { ...r, id: 'other', session: 'unverified' }], now)
+  assert.equal(result.unassigned.today, 120)
+  assert.equal(result.projects[0].tasks[0].stats.today, 120)
+  assert.equal(result.projects[0].tasks[1].stats.today, 120)
+})

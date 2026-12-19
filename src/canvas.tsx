@@ -1,3 +1,4 @@
+import { TokenMonitor } from './token-monitor'
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Background, Controls, Handle, MiniMap, Position, ReactFlow, useNodesState,
@@ -2632,6 +2633,7 @@ function App() {
         <span className="done"><i/>今日已交付 <b>{totals?.delivered ?? '–'}</b></span>
       </div>
       <div className="tools">
+        <TokenMonitor state={state}/>
         <button
           type="button"
           className={'policyPill' + (formatPolicyPill(policyState, policyLoading).muted ? ' isMuted' : '')}
