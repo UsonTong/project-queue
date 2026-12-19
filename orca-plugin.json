@@ -80,9 +80,9 @@
         "type": "string",
         "default": "hybrid",
         "enum": ["hybrid", "kernel", "bots"],
-        "enumLabels": ["内核和双 Bot", "仅内核", "仅双 Bot"],
+        "enumLabels": ["内核和 Bot", "仅内核", "仅 Bot"],
         "title": "队列数据源",
-        "description": "hybrid：内核和双 Bot；kernel：仅内核；bots：仅双 Bot。"
+        "description": "hybrid：内核和 Bot；kernel：仅内核；bots：仅 Bot。"
       },
       {
         "key": "kernelConfigPath",
@@ -95,15 +95,15 @@
         "key": "botName",
         "type": "string",
         "default": "项目",
-        "title": "第 1 层前台 Bot 名称",
+        "title": "前台 Bot 名称",
         "description": "接收完工回传，存放共享项目和模型配置。"
       },
       {
         "key": "managerBotName",
         "type": "string",
         "default": "项目经理",
-        "title": "历史待办 Bot 名称",
-        "description": "只读汇总历史待办，内核事件直接通知「项目」主聊天。"
+        "title": "历史待办 Bot 名称（可选，已废弃）",
+        "description": "可选。删除或留空后自动切换为纯单 Bot 模式，不轮询也不报错。"
       },
       {
         "key": "refreshSeconds",

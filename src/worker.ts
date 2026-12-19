@@ -14,7 +14,7 @@ import { dirname, join } from 'node:path'
 import { env, execPath, platform } from 'node:process'
 import {
   aggregate, belongsTo, botCardPrefix, cardKey, counts, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources,
-  homeChatFor, itemKey, localState, object, parseModelConfig, parseProjectConfig, rows, short, str
+  homeChatFor, isBotMissingError, itemKey, localState, object, parseModelConfig, parseProjectConfig, rows, short, str
 } from './queue-core.ts'
 import type { ProjectConfig, ProjectGroup, Row, Sources } from './queue-core'
 import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
@@ -53,6 +53,10 @@ const REWORK_GUIDES_KEY = 'canvasReworkGuides'
 function frontBotName(value: unknown) {
   const name = str(value)
   return !name || name === '项目经理' ? '项目' : name
+}
+function managerBotSetting(value: unknown) {
+  if (value === undefined || value === null) return '项目经理'
+  return str(value)
 }
 const stallMode = (value: unknown): StallMode => value === 'active' || value === 'dry-run' ? value : 'off'
 
@@ -228,7 +232,10 @@ export function orcaDataDir(environment: Record<string, string | undefined> = en
 /** Reads, without writing, the model and effort Orca keeps for a bot in the active profile. */
 export async function loadBotLaunch(botName: string, botsRoot = join(homedir(), '.orca', 'bots'), dataDir = orcaDataDir()): Promise<BotLaunch | null> {
   const dir = findBotDir(botName, botsRoot)
-  const botId = dir ? str(object(JSON.parse(readFileSync(join(dir, 'bot.json'), 'utf8'))).id) : ''
+  let botId = ''
+  if (dir) {
+    try { botId = str(object(JSON.parse(readFileSync(join(dir, 'bot.json'), 'utf8'))).id) } catch { /* fallback to name match */ }
+  }
   let profile = 'local-default'
   try { profile = str(object(JSON.parse(readFileSync(join(dataDir, 'orca-profile-index.json'), 'utf8'))).activeProfileId) || profile } catch { /* default profile */ }
   const file = join(dataDir, 'profiles', profile, 'profile-state.db')
@@ -261,6 +268,7 @@ function limitCli(executeCommand: Execute): (args: string[], lowPriority?: boole
 async function loadSources(run: Execute, frontBot: string, managerBot: string | null, previous: Sources) {
   const warnings: string[] = []
   let itemsComplete = true
+  let managerMissing = false
   async function load(key: keyof Sources, label: string, args: string[], bot?: string): Promise<Row[]> {
     const found = new Map<number, Row>(), cursors = new Set<string>()
     const tag = (row: Row) => bot ? { ...row, __botName: bot } : row
@@ -279,6 +287,10 @@ async function loadSources(run: Execute, frontBot: string, managerBot: string | 
       }
       throw new Error('已读取前 5 页，还有更多待办')
     } catch (error) {
+      if (bot && bot === managerBot && isBotMissingError(error)) {
+        managerMissing = true
+        return []
+      }
       warnings.push(label + '没有读全：' + errorText(error))
       if (key !== 'items') return previousRows
       itemsComplete = false
@@ -301,7 +313,7 @@ async function loadSources(run: Execute, frontBot: string, managerBot: string | 
     }))
   ])
   const data: Sources = { repos, worktrees, items: botSources.flatMap(s => s.items), chats: botSources.flatMap(s => s.chats) }
-  return { data, warnings, itemsComplete }
+  return { data, warnings, itemsComplete, managerMissing }
 }
 
 function completionBody(item: Row, owner: string, number: number, title: string) {
@@ -379,7 +391,7 @@ export function createWorker(
     const initialTab: TabId = firstTab === 'projects' || firstTab === 'models' ? firstTab : 'queue'
     const prefs = await orca.settings.get()
     let bot = frontBotName(prefs.botName), staleDays = Math.min(30, Math.max(1, Number(prefs.staleDays) || 2))
-    let managerBot = str(prefs.managerBotName) || '项目经理'
+    let managerBot = managerBotSetting(prefs.managerBotName)
     let mode = simulated ? 'bots' : sourceMode(prefs.dataSourceMode)
     let watchMode = simulated ? 'off' : stallMode(prefs.stallWatchMode)
     let stallReport = emptyStallReport(watchMode), stallScan: Promise<void> | undefined
@@ -409,7 +421,9 @@ export function createWorker(
       if (!cardNumbers.has(id)) cardNumbers.set(id, -1 - cardNumbers.size)
       return cardNumbers.get(id)!
     }
-    let botLayers = [unavailable(bot), unavailable(managerBot)]
+    let botLayers: BotLayerInfo[] = [unavailable(bot)]
+    const absentManagers = new Set<string>()
+    const managerSeenMeta = new Map<string, boolean>()
     let modelConfig = defaultModelConfig(), modelWarning = ''
     let catalog: ModelCatalog = emptyCatalog(), catalogCheckedAt = 0, catalogSync: Promise<void> | undefined
     let launches: { launch: BotLaunch | null; error: string }[] = []
@@ -432,7 +446,7 @@ export function createWorker(
     let lastStored = JSON.stringify(stored), lastBadge = ''
 
     function unavailable(name: string): BotLayerInfo { return { name, exists: false, agent: '' } }
-    const separateManager = () => botLayers[1].exists && managerBot !== bot ? managerBot : null
+    const separateManager = () => botLayers[1]?.exists && managerBot && managerBot !== bot ? managerBot : null
 
     async function persistState() {
       const record = { ...state, botName: bot }, encoded = JSON.stringify(record)
@@ -670,14 +684,24 @@ export function createWorker(
 
     function loadLayerConfig() {
       if (simulated) {
-        botLayers = [bot, managerBot].map(name => {
-          const meta = rows(fixture.botLayers).find(row => row.name === name)
-          return meta ? { name, exists: meta.exists === true, agent: str(meta.agent) } : unavailable(name)
-        })
+        const frontMeta = rows(fixture.botLayers).find(row => row.name === bot)
+        const frontLayer = frontMeta ? { name: bot, exists: frontMeta.exists === true, agent: str(frontMeta.agent) } : unavailable(bot)
+        const mgrMeta = managerBot && managerBot !== bot ? rows(fixture.botLayers).find(row => row.name === managerBot) : undefined
+        const mgrLayer = mgrMeta && mgrMeta.exists === true ? { name: managerBot, exists: true, agent: str(mgrMeta.agent) } : null
+        botLayers = mgrLayer ? [frontLayer, mgrLayer] : [frontLayer]
         return
       }
       const frontLayer = botMetaLoader(bot)
-      botLayers = [frontLayer, managerBot === bot ? frontLayer : botMetaLoader(managerBot)]
+      const candidateManager = managerBot && managerBot !== bot ? managerBot : ''
+      if (!candidateManager) {
+        botLayers = [frontLayer]
+      } else {
+        const meta = botMetaLoader(candidateManager)
+        const previouslyExisted = managerSeenMeta.get(candidateManager)
+        managerSeenMeta.set(candidateManager, meta.exists)
+        if (previouslyExisted === false && meta.exists) absentManagers.delete(candidateManager)
+        botLayers = meta.exists && !absentManagers.has(candidateManager) ? [frontLayer, meta] : [frontLayer]
+      }
       const loaded = modelConfigLoader(bot)
       modelConfig = loaded.config
       modelWarning = loaded.warning ?? ''
@@ -688,7 +712,12 @@ export function createWorker(
         for (const key of Object.keys(source) as (keyof Sources)[]) source[key] = rows(fixture[key])
         return
       }
-      const loaded = await loadSources(run, bot, separateManager(), source)
+      const manager = separateManager()
+      const loaded = await loadSources(run, bot, manager, source)
+      if (loaded.managerMissing && manager) {
+        absentManagers.add(manager)
+        botLayers = botLayers.slice(0, 1)
+      }
       const cfg = readConfig(bot)
       source = loaded.data
       if (loaded.data.worktrees.length) {
@@ -804,10 +833,14 @@ export function createWorker(
         })
         return
       }
-      launches = await Promise.all(botLayers.map(async layer => {
+      launches = await Promise.all(botLayers.map(async (layer, i) => {
         if (!layer.exists) return { launch: null, error: '' }
         try {
           const launch = await botLaunchLoader(layer.name)
+          if (i > 0 && !launch && botLaunchLoader === loadBotLaunch) {
+            absentManagers.add(layer.name)
+            botLayers = botLayers.slice(0, 1)
+          }
           return { launch, error: launch ? '' : 'Orca 里找不到这个 Bot' }
         } catch (error) {
           return { launch: null, error: '读不到当前模型：' + errorText(error) }
@@ -2450,8 +2483,9 @@ export function createWorker(
             await refreshState()
           }
           if (key === 'managerBotName') {
-            const nextManager = str(await orca.settings.get(key)) || '项目经理'
+            const nextManager = managerBotSetting(await orca.settings.get(key))
             if (managerBot === nextManager) return
+            absentManagers.delete(nextManager)
             managerBot = nextManager
             await refreshState()
           }

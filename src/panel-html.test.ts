@@ -246,7 +246,7 @@ test('右上角齿轮进入模型设置，展示只读 Bot 层、施工与议会
   assert.match(html, /topbar-title">待处理<\/h1>[\s\S]*?data-act="switch-view" data-view="projects"[^>]*>项目总账/)
   assert.match(html, /ui\.tab === 'models' \? renderModelsView\(s\)/)
 
-  const layerRows = html.match(/const layerRows = s\.botLayers\.map\([\s\S]*?\}\)\.join\(''\);/)?.[0] ?? ''
+  const layerRows = html.match(/const visibleLayers =[\s\S]*?const layerRows = visibleLayers\.map\([\s\S]*?\}\)\.join\(''\);/)?.[0] ?? ''
   assert.match(layerRows, /第 \$\{i \+ 1\} 层[\s\S]*layer\.name[\s\S]*唯一前台[\s\S]*隐身后台/)
   assert.match(layerRows, /layerEngine\(s, i, layer\)/)
   assert.match(html, /function layerEngine\([\s\S]*?待创建[\s\S]*?读不到当前模型/)
@@ -947,4 +947,62 @@ test('v1.0.2 增补：三段式前因后果卡渲染（前因+卡点+按钮后�
   await panel.loadView()
   assert.doesNotMatch(root.innerHTML, /展开来龙去脉/)
   assert.match(root.innerHTML, /<span class="opt-det">按推荐方案继续往下执行<\/span>/)
+})
+
+test('删除 bot:项目经理后模型设置页按单 Bot 展示、隐藏废弃第 2 层且离线胶囊无双 Bot 误导', async () => {
+  const html = readFileSync(htmlPath, 'utf8')
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  let state: Record<string, unknown> = {
+    activeCount: 0,
+    tab: 'models',
+    page: 0,
+    botName: '项目',
+    managerBotName: '',
+    managerBotExists: false,
+    homeChatId: 'chat-front',
+    managerHomeChatId: null,
+    botLayers: [{ name: '项目', exists: true, agent: 'antigravity' }],
+    layerEngines: [
+      { name: '项目', agent: 'antigravity', model: 'gemini-4-neon', modelLabel: 'Gemini 4 Neon', effort: 'high', effortLabel: 'High', state: 'set' }
+    ],
+    modelConfig: {
+      version: 1,
+      roles: {
+        backend: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
+        frontend: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
+        council: [{ id: 'chair', role: '主席', agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }]
+      },
+      projectOverrides: {}
+    },
+    kernelStatus: { mode: 'hybrid', connected: false, error: '暂时连不上编排内核' },
+    watchdogStats: { running: true, triggeredCount: 0 },
+    warnings: [],
+    projects: []
+  }
+  const panel = runInNewContext(script + '\n({ loadView, ui });', {
+    document: { addEventListener() {}, getElementById: (id: string) => id === 'app' ? root : null },
+    window: { orca: { on() {}, plugin: { on() {}, request: () => Promise.resolve(state) } } },
+    setInterval() {}
+  })
+  panel.ui.selectedTab = 'models'
+  await panel.loadView()
+  assert.match(root.innerHTML, /项目 <span class="model-sub">（唯一前台）<\/span>/)
+  assert.match(root.innerHTML, /Gemini 4 Neon/)
+  assert.match(root.innerHTML, /data-act="open-chat" data-chat="chat-front" data-bot="项目"/)
+  assert.match(root.innerHTML, />Bot 后备</)
+  assert.doesNotMatch(root.innerHTML, /项目经理|第 2 层|隐身后台|待创建|双 Bot 后备|banner err|banner warn/)
+
+  // Even if a legacy snapshot includes a non-existent 2nd layer, panel hides it gracefully.
+  state = {
+    ...state,
+    botLayers: [
+      { name: '项目', exists: true, agent: 'antigravity' },
+      { name: '项目经理', exists: false, agent: '' }
+    ]
+  }
+  await panel.loadView()
+  assert.match(root.innerHTML, /项目 <span class="model-sub">（唯一前台）<\/span>/)
+  assert.doesNotMatch(root.innerHTML, /项目经理|第 2 层|隐身后台|待创建/)
 })

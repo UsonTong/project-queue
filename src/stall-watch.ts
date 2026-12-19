@@ -1,6 +1,6 @@
 // @ts-ignore Node built-in
 import { createHash } from 'node:crypto'
-import { object, rows, short, str } from './queue-core.ts'
+import { isBotMissingError, object, rows, short, str } from './queue-core.ts'
 import type { Row } from './queue-core'
 import type { StallExpiry, StallKind, StallMode, StallReceipt, StallReport, StalledDispatch } from './protocol'
 
@@ -225,7 +225,13 @@ export async function sweepStalls(options: Options): Promise<StallReport> {
   async function expiryFor(worker: ReturnType<typeof workerFields>, inventory: () => Promise<Row[]>): Promise<StallExpiry | undefined> {
     let linked = false
     for (const bot of await localBots()) {
-      const items = await paged(run, ['bot', 'item', 'list', '--bot', bot, '--all', '--link', 'dispatch:' + worker.id], 'items', false)
+      let items: Row[]
+      try {
+        items = await paged(run, ['bot', 'item', 'list', '--bot', bot, '--all', '--link', 'dispatch:' + worker.id], 'items', false)
+      } catch (error) {
+        if (bot !== options.fallback && isBotMissingError(error)) continue
+        throw error
+      }
       linked ||= items.length > 0
       const closed = items.find(item => CLOSED_ITEMS.has(str(item.status).toLowerCase()))
       if (closed) return { reason: 'closed-item', bot, number: typeof closed.number === 'number' ? closed.number : null, status: str(closed.status) }
