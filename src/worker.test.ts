@@ -3126,3 +3126,192 @@ test('磁盘残留 bot-7/bot.json 但 CLI 返回未找到 Bot 时静默降级单
     assert.deepEqual(view.botLayers, [{ name: '项目', exists: true, agent: 'antigravity' }])
   } finally { await w2.deactivate() }
 })
+
+test('UT-351 即时推送、唤醒触发(兼容404)、WS重连、强制绕过token缓存、kernel模式读取project-groups与schedulerLimits透传', async () => {
+  const kernel = fakeKernel()
+  const triggerStatuses: number[] = []
+  let triggerStatus = 200
+  let healthLimits: Record<string, unknown> | undefined = {
+    activeCoding: 2,
+    maxGlobalCoding: 3,
+    pendingReviewCount: 2,
+    maxPendingReview: 2,
+    backpressurePaused: true
+  }
+  let statusLimits: Record<string, unknown> | undefined
+  let triggerCount = 0
+  let statusCalls = 0
+  const baseFetch = kernel.fetcher
+  const customFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input))
+    if (url.pathname === '/api/autopilot/trigger') {
+      triggerCount++
+      triggerStatuses.push(triggerStatus)
+      if (triggerStatus === 404) return new Response(null, { status: 404 })
+      return Response.json({ ok: true })
+    }
+    if (url.pathname === '/health') {
+      const base = await baseFetch(input, init)
+      const json = await base.json() as Record<string, unknown>
+      return Response.json(healthLimits ? { ...json, schedulerLimits: healthLimits } : json)
+    }
+    if (url.pathname === '/api/status') {
+      statusCalls++
+      if (!statusLimits) return new Response(null, { status: 404 })
+      return Response.json({ schedulerLimits: statusLimits })
+    }
+    if (url.pathname === '/api/policy' && init?.method === 'PUT') {
+      return Response.json({
+        version: 1,
+        trustMode: 'balanced',
+        defaultProjectConcurrency: 2,
+        targets: {
+          preview: { allowDeploy: true, allowedHosts: ['43'], protectedPorts: [18327], protectedServices: [] },
+          production: { allowDeploy: false, requireHumanApproval: true }
+        },
+        hardDeny: [],
+        riskPaths: [],
+        projectRiskPaths: {},
+        sessionGrants: []
+      })
+    }
+    if (url.pathname.endsWith('/concurrency')) {
+      return Response.json({ projectId: 'erp-ai-assistant', previousMaxConcurrency: 1, maxConcurrency: 2 })
+    }
+    return baseFetch(input, init)
+  }
+
+  kernel.projects.push({
+    id: 'erp-ai-assistant',
+    name: 'erp-ai-assistant',
+    repoPath: 'D:/repos/erp-ai-assistant',
+    status: 'active',
+    createdAt: 10,
+    updatedAt: 20,
+    maxConcurrency: 1,
+    autopilotEnabled: true
+  })
+
+  const wsInstances: {
+    url: string
+    closed: boolean
+    listeners: Record<string, ((event?: unknown) => void)[]>
+    emit: (type: string, event?: unknown) => void
+    close: () => void
+  }[] = []
+  const wsFactory = (url: string) => {
+    const inst = {
+      url,
+      closed: false,
+      listeners: {} as Record<string, ((event?: unknown) => void)[]>,
+      addEventListener(type: string, listener: (event?: unknown) => void) {
+        (inst.listeners[type] ??= []).push(listener)
+      },
+      emit(type: string, event?: unknown) {
+        for (const fn of inst.listeners[type] ?? []) fn(event)
+      },
+      close() { inst.closed = true }
+    }
+    wsInstances.push(inst)
+    return inst
+  }
+
+  const usageForces: boolean[] = []
+  const fakeUsageReader = () => async (
+    _projects: unknown[], _trees: unknown[], _now: number,
+    _dispatches?: Map<string, Set<string>>, _repos?: unknown[], force = false
+  ) => {
+    usageForces.push(force)
+    return undefined
+  }
+
+  const customConfig = {
+    groups: [
+      { name: '小灵 ERP（erp-ai-assistant）', members: ['erp-ai-assistant'], terms: ['erp-ai-assistant', '小灵erp'] }
+    ],
+    stages: { 'erp-ai-assistant': '核心重构中' },
+    archived: []
+  }
+
+  const host = mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel', stallWatchMode: 'off' } })
+  const worker = createWorker(async () => emptySources(), Date.now, () => customConfig, () => {}, () => {}, {
+    kernelFetch: customFetch,
+    wsFactory,
+    usageReader: fakeUsageReader,
+    modelConfigLoader: () => ({ config: defaultModelConfig() }),
+    modelConfigSaver: () => {}
+  })
+  const w = await mountWorker(worker, { host })
+  try {
+    // kernel mode reads project-groups.json and applies Chinese alias & stage
+    const qState = await w.request('queue.getState', { tab: 'projects' })
+    const erp = qState.projects.find(p => p.projectId === 'erp-ai-assistant')
+    assert.ok(erp)
+    assert.equal(erp.name, '小灵 ERP（erp-ai-assistant）')
+    assert.equal(erp.stage, '核心重构中')
+
+    // /health schedulerLimits flows into canvas state
+    const c1 = await w.request('canvas.getState')
+    assert.deepEqual(c1.schedulerLimits, healthLimits)
+    assert.equal(statusCalls, 0)
+    assert.equal(usageForces.at(-1), false)
+
+    // canvas.refresh passes force=true to tokenReader by default; forceUsage:false passes false
+    await w.request('canvas.refresh')
+    assert.equal(usageForces.at(-1), true)
+    await w.request('canvas.refresh', { forceUsage: false })
+    assert.equal(usageForces.at(-1), false)
+
+    // Save model config triggers POST /api/autopilot/trigger (200) and broadcasts canvas.updated
+    await w.request('queue.saveModelConfig', defaultModelConfig())
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(triggerCount, 1)
+    assert.equal(triggerStatuses[0], 200)
+    assert.ok(w.posts.some(e => e.event === 'canvas.updated' && (e.payload as { reason?: string })?.reason === 'model-config'))
+
+    // Old kernel returning 404 on /api/autopilot/trigger is silently ignored without error
+    triggerStatus = 404
+    await w.request('queue.saveModelConfig', defaultModelConfig())
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(triggerCount, 2)
+    assert.equal(triggerStatuses[1], 404)
+
+    // setConcurrency & updatePolicy broadcast canvas.updated immediately (with policy payload)
+    await w.request('canvas.setConcurrency', { projectId: 'erp-ai-assistant', maxConcurrency: 2 })
+    assert.ok(w.posts.some(e => e.event === 'canvas.updated' && (e.payload as { reason?: string })?.reason === 'concurrency'))
+    await w.request('canvas.updatePolicy', { trustMode: 'balanced' })
+    assert.ok(w.posts.some(e =>
+      e.event === 'canvas.updated' &&
+      (e.payload as { reason?: string; policy?: { trustMode?: string } })?.reason === 'policy' &&
+      (e.payload as { policy?: { trustMode?: string } })?.policy?.trustMode === 'balanced'
+    ))
+
+    // WS connected, ping ignored, real event broadcasts canvas.updated, close triggers reconnect
+    assert.ok(wsInstances.length >= 1)
+    const firstWs = wsInstances[0]
+    assert.match(firstWs.url, /\/ws\?token=/)
+    const beforeWsCount = w.posts.filter(e => e.event === 'canvas.updated' && (e.payload as { reason?: string })?.reason === 'kernel.ws').length
+    firstWs.emit('message', { data: JSON.stringify({ type: 'ping' }) })
+    await new Promise(resolve => setTimeout(resolve, 200))
+    assert.equal(w.posts.filter(e => e.event === 'canvas.updated' && (e.payload as { reason?: string })?.reason === 'kernel.ws').length, beforeWsCount)
+    firstWs.emit('message', { data: JSON.stringify({ type: 'event', eventType: 'task.dispatched' }) })
+    await new Promise(resolve => setTimeout(resolve, 220))
+    assert.equal(w.posts.filter(e => e.event === 'canvas.updated' && (e.payload as { reason?: string })?.reason === 'kernel.ws').length, beforeWsCount + 1)
+
+    // Fallback to /api/status when /health omits schedulerLimits
+    healthLimits = undefined
+    statusLimits = { activeCoding: 1, maxGlobalCoding: 3, pendingReviewCount: 0, maxPendingReview: 2, backpressurePaused: false }
+    const c2 = await w.request('canvas.refresh')
+    assert.deepEqual(c2.schedulerLimits, statusLimits)
+    assert.equal(statusCalls, 1)
+
+    // Close triggers reconnect timer; deactivate closes WS cleanly
+    firstWs.emit('close')
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    assert.ok(wsInstances.length >= 2)
+  } finally {
+    await w.deactivate()
+    assert.ok(wsInstances.every(inst => inst.closed || inst !== wsInstances.at(-1)) || wsInstances.at(-1)?.closed)
+    kernel.cleanup()
+  }
+})

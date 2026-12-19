@@ -13,8 +13,8 @@ export function tokenReader(file: string, optionsFile: string, source?: SessionS
   let last = -Infinity, reset = -Infinity, cursor = 0, partial = false
   let events: RecordRow[] = []
   let cached: Usage | undefined
-  return async (projects: CanvasProject[], trees: Row[], now: number, dispatches?: Map<string, Set<string>>, repos: Row[] = []) => {
-    if (now >= last && now - last < 60000 && new Date(now).getDate() === new Date(last).getDate()) return cached
+  return async (projects: CanvasProject[], trees: Row[], now: number, dispatches?: Map<string, Set<string>>, repos: Row[] = [], force = false) => {
+    if (!force && now >= last && now - last < 60000 && new Date(now).getDate() === new Date(last).getDate()) return cached
     last = now
     try {
       let options: Options = {}

@@ -201,3 +201,33 @@ test('Token 不可见派发按有效区间切分，重用冲突只保留确定�
   assert.equal(summarize([], [{ ...b, reused: true }], [r], now).projectOnly.today, 120)
   assert.equal(summarize([], [b, { ...b, origin: 'another' }], [r], now).unassigned.today, 120)
 })
+
+test('UT-351 tokenReader force=true 立即绕过 60 秒内存缓存并重读阈值配置', async () => {
+  // @ts-ignore Node built-in
+  const { DatabaseSync } = await import('node:sqlite')
+  const dir = mkdtempSync(join(tmpdir(), 'pq-usage-force-'))
+  try {
+    const file = join(dir, 'cc-switch.db')
+    const options = join(dir, 'limits.json')
+    const db = new DatabaseSync(file)
+    try {
+      db.exec(`CREATE TABLE proxy_request_logs (request_id TEXT,session_id TEXT,data_source TEXT,created_at INTEGER,
+        input_tokens INTEGER,output_tokens INTEGER,cache_read_tokens INTEGER,pricing_tier TEXT)`)
+      db.prepare('INSERT INTO proxy_request_logs VALUES (?,?,?,?,100,20,80,NULL)')
+        .run('r1', 's1', 'codex_session', now / 1000)
+    } finally { db.close() }
+    writeFileSync(options, JSON.stringify({ budget: 1000 }))
+    const read = tokenReader(file, options)
+    const first = (await read([], [], now))!
+    assert.deepEqual(first.total.alerts, [])
+
+    writeFileSync(options, JSON.stringify({ budget: 100 }))
+    // Within 60s cache window without force: still returns cached result
+    const cached = (await read([], [], now + 5000))!
+    assert.deepEqual(cached.total.alerts, [])
+
+    // With force=true inside 60s window: bypasses cache and sees new soft budget alert
+    const forced = (await read([], [], now + 6000, undefined, [], true))!
+    assert.equal(forced.total.alerts.includes('达今日软预算'), true)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

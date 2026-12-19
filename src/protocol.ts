@@ -3,6 +3,13 @@ export type CardKind = 'decide' | 'review' | 'grill' | 'grill_confirm'
 export type ProjectStatus = 'needs_you' | 'running' | 'paused' | 'idle' | 'dormant'
 export type DataSource = 'kernel' | 'bot'
 export type DataSourceMode = 'hybrid' | 'kernel' | 'bots'
+export type SchedulerLimits = {
+  activeCoding: number
+  maxGlobalCoding: number
+  pendingReviewCount: number
+  maxPendingReview: number
+  backpressurePaused: boolean
+}
 export type KernelStatus = {
   mode: DataSourceMode
   connected: boolean
@@ -10,6 +17,7 @@ export type KernelStatus = {
   activeTasks: number
   pendingDecisions: number
   error?: string
+  schedulerLimits?: SchedulerLimits
 }
 
 export type BackgroundRepairReceipt = {
@@ -425,9 +433,11 @@ export type CanvasState = {
   collisions?: CanvasCollision[]
   totals: { running: number; queued: number; delivered: number; decisions: number; stalled?: number }
   hiddenProbes?: number
+  schedulerLimits?: SchedulerLimits
 }
 
-export type CanvasStateRequest = { includeProbes?: boolean } | undefined
+export type CanvasStateRequest = { includeProbes?: boolean; forceUsage?: boolean } | undefined
+export type CanvasUpdatedEvent = { reason: string; at: number; policy?: CanvasPolicy }
 export type CanvasOpenQueueRequest = { decisionId?: string; itemNumber?: number; botName?: string } | undefined
 export type CanvasSetConcurrencyRequest = { projectId: string; maxConcurrency: number }
 export type CanvasSetConcurrencyResult = { projectId: string; previousMaxConcurrency: number; maxConcurrency: number; message: string }
@@ -650,5 +660,6 @@ declare module 'orca' {
     'queue.updated': QueueUpdate
     'queue.focus': { decisionId?: string }
     'canvas.focusProject': { projectId: string | null }
+    'canvas.updated': CanvasUpdatedEvent
   }
 }

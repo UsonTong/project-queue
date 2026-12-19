@@ -928,6 +928,15 @@ html.light {
 .catalog-state.stale { color: var(--amber-fg) }
 .model-issues { margin: 0; padding: 8px 10px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--amber-fg) 35%, var(--line));
   font-size: 12px; line-height: 1.5; color: var(--amber-fg); list-style: none; display: flex; flex-direction: column; gap: 2px }
+.model-effort-confirm { margin: 8px 0 0; padding: 10px 12px; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--red-fg, #e5534b) 55%, var(--line));
+  background: color-mix(in srgb, var(--red-fg, #e5534b) 10%, transparent);
+  font-size: 12px; line-height: 1.55; color: var(--fg); display: flex; flex-direction: column; gap: 6px }
+.model-effort-confirm-title { font-weight: 600; color: var(--red-fg, #e5534b) }
+.model-effort-confirm ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px }
+.model-effort-confirm-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 2px }
+.override-legacy-tag { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 4px; font-size: 11px;
+  color: var(--amber-fg); border: 1px solid color-mix(in srgb, var(--amber-fg) 35%, var(--line)) }
 .om-ico img { display: block }
 .om-chev {
   color: var(--muted);
@@ -1351,6 +1360,7 @@ const ui = {
   omMore: false,
   omSearch: '',
   ddOpen: null,
+  pendingEffortConfirm: null,
 };
 
 function esc(v) {
@@ -2243,6 +2253,7 @@ function modelSpec(slot, spec) {
 
 function editModelPatch(slot, patch) {
   ui.modelEdits[slot] = { ...ui.modelEdits[slot], ...patch };
+  ui.pendingEffortConfirm = null;
   if (slot !== 'override') {
     ui.modelStatus = '';
     const status = document.getElementById('model-save-status');
@@ -2262,6 +2273,106 @@ function clearModelEdits() {
   ui.omOpen = null;
   ui.omSearch = '';
   ui.ddOpen = null;
+  ui.pendingEffortConfirm = null;
+}
+
+function projectOverrideKey(p) {
+  if (!p) return '';
+  return p.projectId || (Array.isArray(p.kernelProjectIds) && p.kernelProjectIds[0]) || p.name || '';
+}
+
+function resolveProjectForOverrideKey(projects, key) {
+  const list = Array.isArray(projects) ? projects : [];
+  if (!key) return undefined;
+  return list.find(p => projectOverrideKey(p) === key || p.projectId === key || (Array.isArray(p.kernelProjectIds) && p.kernelProjectIds.includes(key)))
+    || list.find(p => p.name === key || p.botProjectName === key);
+}
+
+function canonicalOverrideKey(projects, key) {
+  const hit = resolveProjectForOverrideKey(projects, key);
+  return hit ? projectOverrideKey(hit) : key;
+}
+
+function overrideDisplayName(key, projects) {
+  const hit = resolveProjectForOverrideKey(projects, key);
+  if (!hit) return key;
+  return hit.name && hit.name !== key && !hit.name.includes(key) ? `${hit.name}（${key}）` : (hit.name || key);
+}
+
+function normalizeProjectOverrides(overrides, projects) {
+  const raw = overrides && typeof overrides === 'object' ? overrides : {};
+  const result = {};
+  const entries = Object.entries(raw);
+  // Process legacy keys first so an existing canonical projectId key wins on conflicts.
+  const sorted = [...entries].sort(([a], [b]) => {
+    const aCanon = a === canonicalOverrideKey(projects, a) ? 1 : 0;
+    const bCanon = b === canonicalOverrideKey(projects, b) ? 1 : 0;
+    return aCanon - bCanon;
+  });
+  for (const [key, roles] of sorted) {
+    if (!roles || typeof roles !== 'object') continue;
+    const target = canonicalOverrideKey(projects, key);
+    if (!target) continue;
+    result[target] = { ...(result[target] || {}), ...roles };
+  }
+  return result;
+}
+
+function suggestedEffortFor(model) {
+  if (!model || !Array.isArray(model.efforts) || !model.efforts.length) return 'default';
+  if (model.efforts.some(e => e.value === 'high')) return 'high';
+  if (model.defaultEffort && model.efforts.some(e => e.value === model.defaultEffort)) return model.defaultEffort;
+  return model.efforts[0].value;
+}
+
+function findEffortIssues(cfg) {
+  const issues = [];
+  if (!cfg || !cfg.roles) return issues;
+  const projects = ui.view && ui.view.projects;
+  const check = (path, label, spec) => {
+    if (!spec || !spec.effort || spec.effort === 'default') return;
+    const model = catalogModel(spec.agent, spec.model);
+    if (!model || !Array.isArray(model.efforts)) return;
+    if (!model.efforts.some(e => e.value === spec.effort)) {
+      issues.push({
+        path,
+        label,
+        agent: spec.agent,
+        model: spec.model,
+        modelLabel: model.label || spec.model,
+        effort: spec.effort,
+        suggest: suggestedEffortFor(model)
+      });
+    }
+  };
+  check(['roles', 'backend'], MODEL_ROLES.backend, cfg.roles.backend);
+  check(['roles', 'frontend'], MODEL_ROLES.frontend, cfg.roles.frontend);
+  if (cfg.roles.planner) check(['roles', 'planner'], MODEL_ROLES.planner, cfg.roles.planner);
+  (cfg.roles.council || []).forEach((seat, i) => check(['roles', 'council', i], seat.role, seat));
+  for (const [key, proj] of Object.entries(cfg.projectOverrides || {})) {
+    const display = overrideDisplayName(key, projects);
+    if (proj.backend) check(['projectOverrides', key, 'backend'], display + ' · ' + MODEL_ROLES.backend, proj.backend);
+    if (proj.frontend) check(['projectOverrides', key, 'frontend'], display + ' · ' + MODEL_ROLES.frontend, proj.frontend);
+    if (proj.planner) check(['projectOverrides', key, 'planner'], display + ' · ' + MODEL_ROLES.planner, proj.planner);
+  }
+  return issues;
+}
+
+function applyEffortFixes(cfg, issues) {
+  const next = JSON.parse(JSON.stringify(cfg));
+  for (const issue of issues) {
+    const [section, key, sub] = issue.path;
+    if (section === 'roles' && key === 'council') {
+      if (next.roles.council[sub]) next.roles.council[sub].effort = issue.suggest;
+    } else if (section === 'roles') {
+      if (next.roles[key]) next.roles[key].effort = issue.suggest;
+    } else if (section === 'projectOverrides') {
+      if (next.projectOverrides[key] && next.projectOverrides[key][sub]) {
+        next.projectOverrides[key][sub].effort = issue.suggest;
+      }
+    }
+  }
+  return next;
 }
 
 function catalogAgents() {
@@ -2331,8 +2442,13 @@ function specIssue(spec) {
 function slotBaseSpec(cfg, slot) {
   if (!cfg) return { agent: '', model: '', effort: 'default' };
   if (slot === 'override') {
-    const current = cfg.projectOverrides[ui.overrideProject]?.[ui.overrideRole];
-    if (current) return current;
+    const direct = cfg.projectOverrides[ui.overrideProject]?.[ui.overrideRole];
+    if (direct) return direct;
+    const projects = ui.view && ui.view.projects;
+    const canonical = canonicalOverrideKey(projects, ui.overrideProject);
+    const legacyEntry = Object.entries(cfg.projectOverrides || {}).find(([k, roles]) =>
+      canonicalOverrideKey(projects, k) === canonical && roles && roles[ui.overrideRole]);
+    if (legacyEntry) return legacyEntry[1][ui.overrideRole];
     slot = ui.overrideRole;
   }
   if (slot === 'backend') return cfg.roles.backend;
@@ -2557,25 +2673,47 @@ function renderModelsView(s) {
       <span class="model-label">${labelText}</span>
       <span class="layer-right">${layerEngine(s, i, layer)}${openBtn}</span></div>`;
   }).join('');
-  const overrideRows = Object.entries(cfg.projectOverrides).sort(([a], [b]) => a.localeCompare(b)).map(([name, roles]) => {
-    const specs = Object.entries(MODEL_ROLES).filter(([key]) => roles[key]).map(([key, label]) => {
-      const { agent, model, effort } = roles[key];
-      const issue = specIssue(roles[key]);
+  const overrideRows = Object.entries(cfg.projectOverrides).sort(([a], [b]) => a.localeCompare(b)).map(([key, roles]) => {
+    const canonical = canonicalOverrideKey(s.projects, key);
+    const isLegacyKey = Boolean(canonical && key !== canonical);
+    const display = overrideDisplayName(key, s.projects);
+    const specs = Object.entries(MODEL_ROLES).filter(([rk]) => roles[rk]).map(([rk, label]) => {
+      const { agent, model, effort } = roles[rk];
+      const issue = specIssue(roles[rk]);
       return label + ' · ' + [agentTitle(agent), modelLabel(agent, model), effortTitle(agent, model, effort)].filter(Boolean).join(' / ') + (issue ? '（已失效）' : '');
     }).join('；');
-    return `<div class="model-row"><div class="model-label"><div>${esc(name)}</div><div class="repo-txt">${esc(specs)}</div></div>
-      <button class="btn ghost xs" data-act="remove-model-override" data-proj="${esc(name)}" ${ui.busy ? 'disabled' : ''}>移除</button></div>`;
+    const legacyTag = isLegacyKey ? `<span class="override-legacy-tag">旧键名 · 保存后将规范化为 ${esc(canonical)}</span>` : '';
+    return `<div class="model-row"><div class="model-label"><div>${esc(display)}${legacyTag}</div><div class="repo-txt">${esc(specs)}</div></div>
+      <button class="btn ghost xs" data-act="remove-model-override" data-proj="${esc(key)}" ${ui.busy ? 'disabled' : ''}>移除</button></div>`;
   }).join('');
-  const projects = s.projects.filter(p => p.repos.length).map(p => [p.name, p.name]).sort(([a], [b]) => a.localeCompare(b));
+  const projects = s.projects
+    .filter(p => p.repos.length)
+    .map(p => [projectOverrideKey(p), p.name])
+    .sort((a, b) => a[1].localeCompare(b[1]));
   const projectPicker = customDropdown('project', '项目', ui.overrideProject, [['', '选择项目'], ...projects]);
   const rolePicker = customDropdown('role', '覆写角色', ui.overrideRole, Object.entries(MODEL_ROLES));
   const addButton = `<button type="button" class="btn xs" data-act="add-model-override" ${ui.busy || !ui.overrideProject ? 'disabled' : ''}>添加覆写</button>`;
   const dirty = Object.keys(ui.modelEdits).some(k => k !== 'override');
   const issues = s.modelIssues || [];
-  const issueHtml = issues.length ? `<ul class="model-issues" role="status">${issues.map(issue => `<li>${esc(issue.label)}：${esc(
-    issue.reason === 'agent' ? 'Orca 当前没有 ' + issue.agent + ' 这个 Agent'
-      : issue.reason === 'model' ? 'Orca 当前目录中已没有 ' + issue.model
-        : modelLabel(issue.agent, issue.model) + ' 不支持强度 ' + issue.effort)}，请重新选择</li>`).join('')}</ul>` : '';
+  const issueHtml = issues.length ? `<ul class="model-issues" role="status">${issues.map(issue => {
+    const model = catalogModel(issue.agent, issue.model);
+    const suggest = issue.reason === 'effort' ? suggestedEffortFor(model) : '';
+    return `<li>${esc(issue.label)}：${esc(
+      issue.reason === 'agent' ? 'Orca 当前没有 ' + issue.agent + ' 这个 Agent'
+        : issue.reason === 'model' ? 'Orca 当前目录中已没有 ' + issue.model
+          : modelLabel(issue.agent, issue.model) + ' 不支持强度 ' + issue.effort + '（可能被 worker-start 拒单，建议改为 ' + suggest + '）')}，请重新选择</li>`;
+  }).join('')}</ul>` : '';
+  const confirm = ui.pendingEffortConfirm;
+  const confirmHtml = confirm ? `<div class="model-effort-confirm" role="alertdialog" aria-label="思考强度兼容性确认">
+    <div class="model-effort-confirm-title">检测到当前 Orca 模型目录不支持的思考强度，已暂停保存</div>
+    <div>以下配置继续保存可能导致新派单被 <code>worker-start</code> 拒单（不会自动降级）：</div>
+    <ul>${confirm.issues.map(issue => `<li>${esc(issue.label)}：${esc(issue.modelLabel)} 不支持 <code>${esc(issue.effort)}</code>（建议改为 <code>${esc(issue.suggest)}</code>）</li>`).join('')}</ul>
+    <div class="model-effort-confirm-acts">
+      <button type="button" class="btn solid xs" data-act="confirm-effort-fix" ${ui.busy ? 'disabled' : ''}>一键改为建议强度并保存</button>
+      <button type="button" class="btn xs" data-act="confirm-effort-save" ${ui.busy ? 'disabled' : ''}>仍要强制保存</button>
+      <button type="button" class="btn ghost xs" data-act="cancel-effort-confirm" ${ui.busy ? 'disabled' : ''}>取消</button>
+    </div>
+  </div>` : '';
   return `<div class="sections model-list">
     <section class="sec-wrap">
       <h2 class="sec-title">对话与编排层（Orca Bot 设置）</h2>
@@ -2590,6 +2728,7 @@ function renderModelsView(s) {
         ${roleRow('frontend', MODEL_ROLES.frontend, cfg.roles.frontend)}
         ${roleRow('planner', MODEL_ROLES.planner, slotBaseSpec(cfg, 'planner'))}
         ${cfg.roles.council.map((seat, i) => roleRow('council-' + i, seat.role, seat)).join('')}</div>
+      ${confirmHtml}
       <div class="model-actions">
         <button class="btn solid xs" data-act="save-models" ${ui.busy ? 'disabled' : ''}>保存配置</button>
         <button class="btn xs" data-act="reset-models" ${ui.busy ? 'disabled' : ''}>恢复默认</button>
@@ -2608,38 +2747,60 @@ function renderModelsView(s) {
   </div>`;
 }
 
-async function updateModels(act, projectName) {
+async function updateModels(act, projectName, opts) {
   ui.omOpen = null;
   ui.omSearch = '';
   ui.ddOpen = null;
+  const forceEffort = Boolean(opts && opts.forceEffort);
+  const preparedNext = opts && opts.next;
   await runAction(async () => {
     const cfg = ui.view.modelConfig;
+    const projects = ui.view.projects;
     if (act === 'reset-models') {
       await acceptUpdate(await request('queue.resetModelConfig'));
       clearModelEdits();
       ui.modelStatus = '已恢复默认';
       return;
     }
-    let next;
-    if (act === 'save-models') {
-      next = { ...cfg, roles: {
-        backend: modelSpec('backend', cfg.roles.backend),
-        frontend: modelSpec('frontend', cfg.roles.frontend),
-        planner: modelSpec('planner', slotBaseSpec(cfg, 'planner')),
-        council: cfg.roles.council.map((seat, i) => modelSpec('council-' + i, seat))
-      } };
-    } else {
-      let overrides = { ...cfg.projectOverrides };
-      if (act === 'add-model-override') {
-        if (!ui.view.projects.some(p => p.name === ui.overrideProject && p.repos.length)) throw new Error('请先选择项目');
-        const spec = overrideSpec(cfg);
-        overrides = { ...overrides, [ui.overrideProject]: { ...overrides[ui.overrideProject], [ui.overrideRole]: spec } };
+    let next = preparedNext;
+    if (!next) {
+      if (act === 'save-models') {
+        next = {
+          ...cfg,
+          roles: {
+            backend: modelSpec('backend', cfg.roles.backend),
+            frontend: modelSpec('frontend', cfg.roles.frontend),
+            planner: modelSpec('planner', slotBaseSpec(cfg, 'planner')),
+            council: cfg.roles.council.map((seat, i) => modelSpec('council-' + i, seat))
+          },
+          projectOverrides: normalizeProjectOverrides(cfg.projectOverrides, projects)
+        };
       } else {
-        delete overrides[projectName];
+        let overrides = normalizeProjectOverrides(cfg.projectOverrides, projects);
+        if (act === 'add-model-override') {
+          const hit = projects.find(p => (projectOverrideKey(p) === ui.overrideProject || p.name === ui.overrideProject) && p.repos.length);
+          if (!hit) throw new Error('请先选择项目');
+          const key = projectOverrideKey(hit);
+          const spec = overrideSpec(cfg);
+          overrides = { ...overrides, [key]: { ...overrides[key], [ui.overrideRole]: spec } };
+        } else {
+          const targetKey = canonicalOverrideKey(projects, projectName);
+          delete overrides[targetKey];
+          delete overrides[projectName];
+        }
+        next = { ...cfg, projectOverrides: overrides };
       }
-      next = { ...cfg, projectOverrides: overrides };
+    }
+    if (!forceEffort && (act === 'save-models' || act === 'add-model-override')) {
+      const effortIssues = findEffortIssues(next);
+      if (effortIssues.length) {
+        ui.pendingEffortConfirm = { act, next, issues: effortIssues };
+        ui.modelStatus = '检测到不支持的思考强度，请确认后保存';
+        return;
+      }
     }
     await acceptUpdate(await request('queue.saveModelConfig', next));
+    ui.pendingEffortConfirm = null;
     if (act === 'save-models') {
       const override = ui.modelEdits.override;
       ui.modelEdits = override ? { override } : {};
@@ -2915,6 +3076,18 @@ document.addEventListener('click', (e) => {
       if (trig) trig.focus({ preventScroll: true });
     } else if (['save-models', 'reset-models', 'add-model-override', 'remove-model-override'].includes(act)) {
       void updateModels(act, actBtn.dataset.proj);
+    } else if (act === 'confirm-effort-fix' && ui.pendingEffortConfirm) {
+      const { act: pendingAct, next, issues } = ui.pendingEffortConfirm;
+      ui.pendingEffortConfirm = null;
+      void updateModels(pendingAct, undefined, { next: applyEffortFixes(next, issues), forceEffort: true });
+    } else if (act === 'confirm-effort-save' && ui.pendingEffortConfirm) {
+      const { act: pendingAct, next } = ui.pendingEffortConfirm;
+      ui.pendingEffortConfirm = null;
+      void updateModels(pendingAct, undefined, { next, forceEffort: true });
+    } else if (act === 'cancel-effort-confirm') {
+      ui.pendingEffortConfirm = null;
+      ui.modelStatus = '已取消保存，请调整思考强度';
+      render();
     } else if (act === 'confirm-forward') {
       void runAction(async () => {
         await acceptUpdate(await request('queue.confirmForward', { eventId: actBtn.dataset.event }));

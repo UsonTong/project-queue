@@ -1006,3 +1006,145 @@ test('删除 bot:项目经理后模型设置页按单 Bot 展示、隐藏废弃�
   assert.match(root.innerHTML, /项目 <span class="model-sub">（唯一前台）<\/span>/)
   assert.doesNotMatch(root.innerHTML, /项目经理|第 2 层|隐身后台|待创建/)
 })
+
+test('UT-351 模型设置页 projectOverrides 键名改为 projectId 并兼容旧展示名规范化，save 前拦截不支持的 effort', async () => {
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  let click!: (event: Record<string, unknown>) => void
+  const savedConfigs: Record<string, unknown>[] = []
+  const state = {
+    tab: 'models',
+    activeCount: 0,
+    revision: 1,
+    botName: '项目',
+    botLayers: [{ name: '项目', exists: true, agent: 'antigravity' }],
+    watchdogStats: { running: true, triggeredCount: 0 },
+    projects: [
+      {
+        name: '小灵 ERP（erp-ai-assistant）',
+        projectId: 'erp-ai-assistant',
+        source: 'kernel',
+        repos: [{ name: 'erp-ai-assistant', hasAgentsMd: true }]
+      }
+    ],
+    modelCatalog: {
+      synced: true,
+      fetchedAt: Date.now(),
+      agents: [
+        {
+          id: 'antigravity',
+          name: 'Antigravity',
+          isDefault: true,
+          models: [
+            {
+              id: 'gemini-4-neon',
+              label: 'Gemini 4 Neon',
+              isDefault: true,
+              defaultEffort: 'high',
+              efforts: [
+                { value: 'low', label: 'Low', name: 'Low' },
+                { value: 'medium', label: 'Med', name: 'Medium' },
+                { value: 'high', label: 'High', name: 'High' }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    modelConfig: {
+      version: 1,
+      roles: {
+        backend: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
+        frontend: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
+        planner: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
+        council: [
+          { id: 'chair', role: '主裁', agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
+          { id: 'coder', role: '工程', agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
+          { id: 'redteam', role: '红队', agent: 'grok', model: 'grok-4.7', effort: 'default' }
+        ]
+      },
+      projectOverrides: {
+        '小灵 ERP（erp-ai-assistant）': {
+          backend: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }
+        }
+      }
+    }
+  }
+  const panel = runInNewContext(script + '\n({ loadView, ui });', {
+    document: {
+      addEventListener(name: string, fn: (event: Record<string, unknown>) => void) { if (name === 'click') click = fn },
+      getElementById: (id: string) => id === 'app' ? root : null,
+      querySelectorAll: () => []
+    },
+    window: {
+      orca: {
+        on() {},
+        plugin: {
+          on() {},
+          request: async (name: string, input?: Record<string, unknown>) => {
+            if (name === 'queue.saveModelConfig') {
+              savedConfigs.push(structuredClone(input!))
+              state.modelConfig = structuredClone(input) as typeof state.modelConfig
+              return { revision: ++state.revision, activeCount: 0 }
+            }
+            return structuredClone(state)
+          }
+        }
+      }
+    },
+    setInterval() {}
+  })
+  const press = (dataset: Record<string, string>) => click({
+    target: { closest: (s: string) => s === '[data-act]' ? { dataset } : null }
+  })
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0))
+
+  panel.ui.selectedTab = 'models'
+  await panel.loadView()
+  // Legacy display-name override is rendered with friendly label + normalization hint
+  assert.match(root.innerHTML, /旧键名 · 保存后将规范化为 erp-ai-assistant/)
+  // Dropdown uses exact projectId as value while showing Chinese name
+  press({ act: 'toggle-dd', dd: 'project' })
+  assert.match(root.innerHTML, /data-value="erp-ai-assistant"[^>]*>\s*<span>小灵 ERP（erp-ai-assistant）<\/span>/)
+
+  // Saving normalizes legacy display-name key to canonical projectId
+  press({ act: 'save-models' })
+  await flush()
+  assert.equal(savedConfigs.length, 1)
+  assert.deepEqual(Object.keys((savedConfigs[0] as { projectOverrides: Record<string, unknown> }).projectOverrides), ['erp-ai-assistant'])
+
+  // Setting unsupported effort (xhigh) intercepts save with prominent warning and suggestion to change to high
+  state.modelConfig.roles.backend.effort = 'xhigh'
+  await panel.loadView()
+  press({ act: 'save-models' })
+  await flush()
+  assert.equal(savedConfigs.length, 1)
+  assert.match(root.innerHTML, /role="alertdialog"/)
+  assert.match(root.innerHTML, /worker-start/)
+  assert.match(root.innerHTML, /建议改为 <code>high<\/code>/)
+
+  // Cancel leaves config unsaved
+  press({ act: 'cancel-effort-confirm' })
+  await flush()
+  assert.equal(savedConfigs.length, 1)
+  assert.doesNotMatch(root.innerHTML, /role="alertdialog"/)
+
+  // One-click fix changes xhigh -> high and saves
+  press({ act: 'save-models' })
+  await flush()
+  press({ act: 'confirm-effort-fix' })
+  await flush()
+  assert.equal(savedConfigs.length, 2)
+  assert.equal((savedConfigs[1] as { roles: { backend: { effort: string } } }).roles.backend.effort, 'high')
+
+  // Force save allows explicit confirmation of unsupported effort
+  state.modelConfig.roles.backend.effort = 'xhigh'
+  await panel.loadView()
+  press({ act: 'save-models' })
+  await flush()
+  press({ act: 'confirm-effort-save' })
+  await flush()
+  assert.equal(savedConfigs.length, 3)
+  assert.equal((savedConfigs[2] as { roles: { backend: { effort: string } } }).roles.backend.effort, 'xhigh')
+})

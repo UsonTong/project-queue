@@ -10,7 +10,7 @@ import type {
   CanvasAction, CanvasCancelTaskResult, CanvasCheckItem, CanvasOpenQueueRequest, CanvasPolicy, CanvasPolicyPatch,
   CanvasPolicyResponse, CanvasProject, CanvasProjectRulesResult, CanvasSource, CanvasStageItem, CanvasState,
   CanvasTask, CanvasTaskArtifactsResult, CanvasTaskLogsResult, CanvasTaskSignal, CanvasTaskSignalsResult,
-  CanvasTrustMode, VerifyProfile, WorkflowMode
+  CanvasTrustMode, SchedulerLimits, VerifyProfile, WorkflowMode
 } from './protocol'
 import { partitionProject, swimlaneConnections } from './canvas-edges'
 import { arrange, computeSafeViewport, type DeliveredNode, type FlowNode, type GroupNode,
@@ -123,9 +123,20 @@ function formatPolicyPill(state?: CanvasPolicyResponse, loading?: boolean): { te
   const preview = p.targets.preview
   const has43 = preview.allowedHosts.some(h => /(?:^|\D)43(?:\D|$)/.test(h))
   const previewText = preview.allowDeploy
-    ? (has43 ? '43机预览已放行' : '预览发布已放行')
-    : '预览发布已暂停'
+    ? (has43 ? '43机预览已声明放行' : '预览发布已声明放行')
+    : '预览发布已声明暂停'
   return { text: `策略：${modeText} · ${previewText}`, muted: false }
+}
+function formatSchedulerLimits(limits?: SchedulerLimits): { text: string; title: string; paused: boolean } | null {
+  if (!limits) return null
+  const coding = `全局编码 ${limits.activeCoding}/${limits.maxGlobalCoding}`
+  const review = limits.backpressurePaused
+    ? `待决策 ${limits.pendingReviewCount} 张已暂缓派单`
+    : `待决策 ${limits.pendingReviewCount}/${limits.maxPendingReview}`
+  const title = limits.backpressurePaused
+    ? `全局编码槽位 ${limits.activeCoding}/${limits.maxGlobalCoding} · 待决策 ${limits.pendingReviewCount}/${limits.maxPendingReview}（已触发待审背压，暂缓派新单）`
+    : `全局编码槽位 ${limits.activeCoding}/${limits.maxGlobalCoding} · 待决策 ${limits.pendingReviewCount}/${limits.maxPendingReview}`
+  return { text: `${coding} · ${review}`, title, paused: limits.backpressurePaused }
 }
 const SIGNAL_KIND_ZH: Record<string, string> = {
   steer: '立刻打断纠偏',
@@ -180,6 +191,7 @@ type CanvasContextValue = {
   openDecision: (req?: CanvasOpenQueueRequest) => void
   setConcurrency: (projectId: string, maxConcurrency: number) => void
   concurrencyBusy: Record<string, boolean>
+  schedulerLimits?: SchedulerLimits
   online: boolean
 }
 const CanvasContext = createContext<CanvasContextValue>({
@@ -297,7 +309,8 @@ function HeartbeatPill({ task, compact = false }: { task: CanvasTask; compact?: 
 }
 
 function Group({ data: { project: p, headerWidth } }: NodeProps<GroupNode>) {
-  const { setConcurrency, concurrencyBusy, online, enterProject } = useContext(CanvasContext)
+  const { setConcurrency, concurrencyBusy, schedulerLimits, online, enterProject } = useContext(CanvasContext)
+  const limitInfo = formatSchedulerLimits(schedulerLimits)
   const environments = [...new Set(p.members.map(m => m.environment))]
   const hasActive = p.running > 0 || p.decisions > 0 || p.tasks.some(t => t.backgroundHandled)
   const envTooltip = `${p.name}（点击进入单项目指挥舱 · 执行环境：${environments.join(' / ')}）`
@@ -329,7 +342,7 @@ function Group({ data: { project: p, headerWidth } }: NodeProps<GroupNode>) {
           className="concurrencyBar nopan nodrag"
           onMouseDown={e => e.stopPropagation()}
           onClick={e => e.stopPropagation()}
-          title="热调项目最大并发执行数（即时生效）"
+          title={`热调项目最大并发执行数（即时生效）${limitInfo ? ' · ' + limitInfo.title : ''}`}
         >
           <span className="concLabel">并发</span>
           <div className="concGroup" role="group" aria-label={`${p.name} 并发数`}>
@@ -1314,7 +1327,7 @@ function PolicyModal({
 
               <div className="policyRowSplit">
                 <div className="policySection">
-                  <span className="fieldLabel">二、默认项目并发数</span>
+                  <span className="fieldLabel">二、默认项目并发数（仅新项目生效）</span>
                   <div className="pillSwitch" role="group" aria-label="默认项目并发数">
                     {concChoices.map(n => (
                       <button
@@ -1326,9 +1339,12 @@ function PolicyModal({
                       >{n} 路并行</button>
                     ))}
                   </div>
+                  <span className="policyMiniHint">
+                    仅对新接入项目生效；已接入项目请在画布或单项目指挥舱单独热调并发
+                  </span>
                 </div>
                 <div className="policySection">
-                  <span className="fieldLabel">预览发布放行</span>
+                  <span className="fieldLabel">预览发布放行（策略声明）</span>
                   <label className="modeToggle policyToggle">
                     <input
                       type="checkbox"
@@ -1343,7 +1359,7 @@ function PolicyModal({
                     </span>
                   </label>
                   <span className="policyMiniHint">
-                    生产环境始终要求人工审批 · 受保护端口 {protectedPortsText} · 受保护服务 {protectedServicesText}
+                    当前仅作策略声明与审计记录，暂不硬拦底层发布命令 · 生产环境始终要求人工审批 · 受保护端口 {protectedPortsText} · 受保护服务 {protectedServicesText}
                   </span>
                 </div>
               </div>
@@ -1470,6 +1486,7 @@ function SingleProjectCockpit({
   online,
   busy,
   concurrencyBusy,
+  schedulerLimits,
   cancelingMap,
   cancelReceipts,
   latestReceipt,
@@ -1491,6 +1508,7 @@ function SingleProjectCockpit({
   online: boolean
   busy: boolean
   concurrencyBusy: Record<string, boolean>
+  schedulerLimits?: SchedulerLimits
   cancelingMap: Record<string, boolean>
   cancelReceipts: Record<string, string>
   latestReceipt: { taskTitle: string; message: string } | null
@@ -1885,6 +1903,14 @@ function SingleProjectCockpit({
               </div>
             </div>
           )}
+          {(() => {
+            const limitInfo = formatSchedulerLimits(schedulerLimits)
+            return limitInfo ? (
+              <span className={'limitChip' + (limitInfo.paused ? ' isPaused' : '')} title={limitInfo.title}>
+                {limitInfo.text}
+              </span>
+            ) : null
+          })()}
         </div>
         <div className="ctActions">
           {kernelId && (
@@ -2310,17 +2336,19 @@ function App() {
     void loadPolicy()
   }, [loadPolicy])
 
-  const load = useCallback(async (force = false, probesOverride?: boolean) => {
+  const load = useCallback(async (force = false, probesOverride?: boolean, silent = false, forceUsage?: boolean) => {
     const probes = probesOverride ?? includeProbesRef.current
     if (syncing.current && !force && probesOverride === undefined) return
     syncing.current = true
     const n = ++generation.current
     try {
-      const next = await rpc.request(force ? 'canvas.refresh' : 'canvas.getState', { includeProbes: probes })
+      const req: { includeProbes: boolean; forceUsage?: boolean } = { includeProbes: probes }
+      if (forceUsage !== undefined) req.forceUsage = forceUsage
+      const next = await rpc.request(force ? 'canvas.refresh' : 'canvas.getState', req)
       if (n !== generation.current) return
       setState(next)
       setFailure(false)
-      if (force) notify(next.error || '已同步最新任务')
+      if (force && !silent) notify(next.error || '已同步最新任务')
     } catch {
       if (n === generation.current) setFailure(true)
     } finally {
@@ -2371,6 +2399,18 @@ function App() {
     })
     return () => { sub?.dispose?.() }
   }, [])
+
+  useEffect(() => {
+    const sub = rpc.on('canvas.updated', payload => {
+      if (payload?.policy) {
+        setPolicyState({ supported: true, policy: payload.policy })
+      } else {
+        void loadPolicy()
+      }
+      void load(true, undefined, true, false)
+    })
+    return () => { sub?.dispose?.() }
+  }, [load, loadPolicy])
 
   const projects = useMemo(() => state?.projects.filter(p => all || p.active) ?? [], [state, all])
   const railBusiness = useMemo(() => projects.filter(p => !p.isAdhocGroup), [projects])
@@ -2629,9 +2669,10 @@ function App() {
   const canToggleProbes = all && ((state?.hiddenProbes ?? 0) > 0 || showProbes)
 
   const contextValue = useMemo(
-    () => ({ selectedId: selected, selectTask: select, enterProject, toggleExpand, openDecision, setConcurrency, concurrencyBusy, online }),
-    [selected, enterProject, toggleExpand, openDecision, setConcurrency, concurrencyBusy, online]
+    () => ({ selectedId: selected, selectTask: select, enterProject, toggleExpand, openDecision, setConcurrency, concurrencyBusy, schedulerLimits: state?.schedulerLimits, online }),
+    [selected, enterProject, toggleExpand, openDecision, setConcurrency, concurrencyBusy, state?.schedulerLimits, online]
   )
+  const limitInfo = formatSchedulerLimits(state?.schedulerLimits)
 
   return <CanvasContext.Provider value={contextValue}>
     <header>
@@ -2649,6 +2690,11 @@ function App() {
         </button>
         <span className="queued"><i/>排队 <b>{totals?.queued ?? '–'}</b></span>
         <span className="done"><i/>今日已交付 <b>{totals?.delivered ?? '–'}</b></span>
+        {limitInfo && (
+          <span className={'limitChip' + (limitInfo.paused ? ' isPaused' : '')} title={limitInfo.title}>
+            {limitInfo.text}
+          </span>
+        )}
       </div>
       <div className="tools">
         <TokenMonitor state={state}/>
@@ -2656,7 +2702,7 @@ function App() {
           type="button"
           className={'policyPill' + (formatPolicyPill(policyState, policyLoading).muted ? ' isMuted' : '')}
           onClick={() => { setPolicyOpen(true); void loadPolicy() }}
-          title="查看或切换编排器信任档位、默认并发、硬红线与风险升档路径"
+          title="查看或切换编排器信任档位、默认并发（仅新项目生效）、硬红线与风险升档路径；预览发布开关当前为策略声明"
         >
           <Icon name="shield" size={13}/>
           <span>{formatPolicyPill(policyState, policyLoading).text}</span>
@@ -2776,6 +2822,7 @@ function App() {
             online={online}
             busy={busy}
             concurrencyBusy={concurrencyBusy}
+            schedulerLimits={state?.schedulerLimits}
             cancelingMap={cancelingMap}
             cancelReceipts={cancelReceipts}
             latestReceipt={latestReceipt}
