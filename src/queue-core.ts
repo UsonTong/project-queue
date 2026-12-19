@@ -1068,8 +1068,14 @@ type KernelSource = {
 
 function mergeKernel(
   snapshot: Snapshot, state: QueueLocalState, { ledger, numberFor, complete, taskEvents }: KernelSource, now: number,
-  pathExists: (path: string) => boolean, botPaths: Map<string, Set<Project>>
+  pathExists: (path: string) => boolean, botPaths: Map<string, Set<Project>>,
+  projectGroups: ProjectGroup[] = DEFAULT_GROUPS,
+  stages: Record<string, string> = {},
+  archived: string[] = []
 ) {
+  const stageLookup = new Map<string, string>()
+  for (const [k, v] of Object.entries(stages)) stageLookup.set(k.toLowerCase(), v)
+  const archivedLookup = new Set(archived.map(s => s.toLowerCase()))
   const kernelProjects = new Map<string, Project>()
   const merged = new Map<Project, Project>()
   const pathCounts = new Map<string, number>()
@@ -1104,10 +1110,23 @@ function mergeKernel(
   for (const [path, ids] of claims) {
     if (ids.length === 1) matches.set(ids[0], [...botPaths.get(path)!][0])
   }
+  // Pre-match unmatched kernel rows against project-groups.json so kernel-only mode keeps Chinese aliases and grouping.
+  const groupMatches = new Map<string, ProjectGroup>()
+  const groupRows = new Map<ProjectGroup, typeof ledger.projects>()
+  for (const row of ledger.projects) {
+    if (matches.has(row.id)) continue
+    const rowLabels = [row.id, row.name, leaf(row.repoPath)].map(s => s.trim().toLowerCase()).filter(Boolean)
+    const group = projectGroups.find(g => g.members.some(member => rowLabels.includes(member)))
+    if (!group) continue
+    groupMatches.set(row.id, group)
+    groupRows.set(group, [...(groupRows.get(group) ?? []), row])
+  }
+  const groupedProjects = new Map<ProjectGroup, Project>()
   const botStatuses = new Map<Project, Project['status']>()
   for (const row of ledger.projects) {
     if (kernelProjects.has(row.id)) continue
     const path = row.repoPath.replace(/[/\\]+$/, '')
+    const repoName = path ? (path.split(/[/\\]/).pop() || path) : ''
     const matched = matches.get(row.id)
     if (matched && matched.repos.length > 1) {
       // Keep group-level actions routed to the Bot, never to an arbitrary member.
@@ -1120,13 +1139,64 @@ function mergeKernel(
       kernelProjects.set(row.id, matched)
       continue
     }
+    const group = !matched ? groupMatches.get(row.id) : undefined
+    const membersInGroup = group ? (groupRows.get(group) ?? [row]) : []
+    if (group && membersInGroup.length > 1) {
+      let grouped = groupedProjects.get(group)
+      if (!grouped) {
+        grouped = {
+          ...newProject(group.name, snapshot.botName),
+          source: 'kernel',
+          kernelProjectIds: [],
+          repos: [],
+          lastActiveAt: 0,
+          archived: false,
+          ledgerArchived: true
+        }
+        groupedProjects.set(group, grouped)
+      }
+      if (!grouped.kernelProjectIds!.includes(row.id)) grouped.kernelProjectIds!.push(row.id)
+      if (repoName && !grouped.repos.some(r => r.name === repoName)) {
+        grouped.repos.push({ name: repoName, hasAgentsMd: pathExists(path + '/AGENTS.md') })
+      }
+      grouped.lastActiveAt = Math.max(grouped.lastActiveAt, row.createdAt, row.updatedAt)
+      grouped.ledgerArchived = grouped.ledgerArchived && row.status === 'archived'
+      if (!grouped.stage) {
+        grouped.stage = stageLookup.get(group.name.toLowerCase()) ||
+          stageLookup.get(row.id.toLowerCase()) ||
+          stageLookup.get(row.name.toLowerCase()) ||
+          (repoName ? stageLookup.get(repoName.toLowerCase()) || '' : '')
+      }
+      grouped.archived = grouped.ledgerArchived ||
+        archivedLookup.has(group.name.toLowerCase()) ||
+        archivedLookup.has(row.id.toLowerCase()) ||
+        archivedLookup.has(row.name.toLowerCase()) ||
+        grouped.repos.some(r => archivedLookup.has(r.name.toLowerCase())) ||
+        grouped.archived
+      kernelProjects.set(row.id, grouped)
+      continue
+    }
+    const displayName = group?.name || row.name
+    const matchedRepos = matched?.repos ?? (path ? [{ name: repoName, hasAgentsMd: pathExists(path + '/AGENTS.md') }] : [])
+    const projectStage = matched?.stage ||
+      stageLookup.get(displayName.toLowerCase()) ||
+      stageLookup.get(row.id.toLowerCase()) ||
+      stageLookup.get(row.name.toLowerCase()) ||
+      matchedRepos.map(r => stageLookup.get(r.name.toLowerCase())).find(Boolean) || ''
+    const projectArchived = row.status === 'archived' ||
+      matched?.archived === true ||
+      archivedLookup.has(displayName.toLowerCase()) ||
+      archivedLookup.has(row.id.toLowerCase()) ||
+      archivedLookup.has(row.name.toLowerCase()) ||
+      matchedRepos.some(r => archivedLookup.has(r.name.toLowerCase()))
     const project: Project = {
-      ...(matched ?? newProject(row.name, snapshot.botName)), name: row.name, source: 'kernel', projectId: row.id,
+      ...(matched ?? newProject(displayName, snapshot.botName)), name: displayName, source: 'kernel', projectId: row.id,
       runningItems: [...(matched?.runningItems ?? [])], plannedItems: [...(matched?.plannedItems ?? [])],
       recentClosed: [...(matched?.recentClosed ?? [])],
-      repos: matched?.repos ?? (path ? [{ name: path.split(/[/\\]/).pop() || path, hasAgentsMd: pathExists(path + '/AGENTS.md') }] : []),
+      repos: matchedRepos,
+      stage: projectStage,
       lastActiveAt: Math.max(row.createdAt, row.updatedAt, matched?.lastActiveAt ?? 0),
-      archived: row.status === 'archived' || matched?.archived === true,
+      archived: projectArchived,
       ledgerArchived: row.status === 'archived'
     }
     kernelProjects.set(row.id, project)
@@ -1478,7 +1548,7 @@ export function aggregate(
     projects: [...projects.values()],
     warnings: [], initialTab: 'queue', revision: 0, staleThresholdDays: threshold
   }
-  if (layers.kernel) mergeKernel(snapshot, state, layers.kernel, now, pathExists, botPaths)
+  if (layers.kernel) mergeKernel(snapshot, state, layers.kernel, now, pathExists, botPaths, projectGroups, stages, archived)
   const isLiveGrill = (c: QueueCard) => c.source !== 'kernel' && !c.grillWaiting && (c.kind === 'grill' || c.kind === 'grill_confirm')
   snapshot.activeQueue.sort((a, b) => {
     const x = state.tailOrder[cardKey(a, botName)] || 0

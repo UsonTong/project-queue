@@ -17,7 +17,7 @@ import {
   homeChatFor, isBotMissingError, itemKey, localState, object, parseModelConfig, parseProjectConfig, rows, short, str
 } from './queue-core.ts'
 import type { ProjectConfig, ProjectGroup, Row, Sources } from './queue-core'
-import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
+import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, CanvasPolicy, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SchedulerLimits, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
 import type { QueueCard, QueueUpdate } from './protocol'
 import { botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues, parseCachedCatalog } from './model-catalog.ts'
 import type { BotLaunch } from './model-catalog'
@@ -36,15 +36,27 @@ type ArchiveSaver = (botName: string, projectName: string, archived: boolean) =>
 type ModelConfigResult = { config: ModelConfig; warning?: string }
 type CatalogLoader = (cached: ModelCatalog | null) => Promise<ModelCatalog>
 type BotLaunchLoader = (botName: string) => Promise<BotLaunch | null>
+type KernelWsLike = {
+  addEventListener?: (type: string, listener: (event?: unknown) => void) => void
+  onopen?: ((event?: unknown) => void) | null
+  onmessage?: ((event?: unknown) => void) | null
+  onerror?: ((event?: unknown) => void) | null
+  onclose?: ((event?: unknown) => void) | null
+  close: () => void
+}
 type WorkerConfig = {
   usageReader?: (runBackground: Execute) => ReturnType<typeof tokenReader>
   botMetaLoader?: (botName: string) => BotLayerInfo
   modelConfigLoader?: (botName: string) => ModelConfigResult
   modelConfigSaver?: (botName: string, config: ModelConfig) => void
   kernelFetch?: typeof fetch
+  wsFactory?: (url: string) => KernelWsLike
   catalogLoader?: CatalogLoader
   botLaunchLoader?: BotLaunchLoader
 }
+const WS_RETRY_BASE_MS = 1000
+const WS_RETRY_MAX_MS = 30000
+const WS_EVENT_DEBOUNCE_MS = 150
 const CATALOG_CACHE_KEY = 'modelCatalogCache'
 const CATALOG_TTL_MS = 5 * 60 * 1000
 const STALL_JOURNAL_KEY = 'stallWatchJournal'
@@ -347,7 +359,7 @@ export function createWorker(
   writeStage: StageSaver = saveProjectStage,
   writeArchived: ArchiveSaver = saveProjectArchived,
   { usageReader, botMetaLoader = loadBotMeta, modelConfigLoader = loadModelConfig, modelConfigSaver = saveModelConfig, kernelFetch,
-    catalogLoader = loadOrcaCatalog, botLaunchLoader = loadBotLaunch }: WorkerConfig = {}
+    wsFactory, catalogLoader = loadOrcaCatalog, botLaunchLoader = loadBotLaunch }: WorkerConfig = {}
 ) {
   const run = limitCli(executeCommand)
   const readUsage = usageReader?.(args => run(args, true))
@@ -383,6 +395,125 @@ export function createWorker(
     function postPanel<K extends keyof PluginPanelEvents>(event: K, payload: PluginPanelEvents[K]) {
       orca.panels.post(event, panelJson(payload))
     }
+
+    function postCanvasUpdated(reason: string, policy?: CanvasPolicy) {
+      if (stopped) return
+      try { postPanel('canvas.updated', { reason, at: clock(), ...(policy ? { policy } : {}) }) }
+      catch (error) { if (!stopped) orca.log('画布更新推送失败：' + errorText(error)) }
+    }
+
+    let kernelWs: KernelWsLike | undefined
+    let kernelWsUrl = ''
+    let kernelWsRetryMs = WS_RETRY_BASE_MS
+    let kernelWsTimer: ReturnType<typeof setTimeout> | undefined
+    let kernelWsDebounce: ReturnType<typeof setTimeout> | undefined
+
+    function resolveWsFactory(): ((url: string) => KernelWsLike) | undefined {
+      if (wsFactory) return wsFactory
+      if (kernelFetch) return undefined
+      const Ctor = (globalThis as { WebSocket?: new (url: string) => KernelWsLike }).WebSocket
+      return typeof Ctor === 'function' ? url => new Ctor(url) : undefined
+    }
+
+    function stopKernelWs() {
+      clearTimeout(kernelWsTimer)
+      clearTimeout(kernelWsDebounce)
+      kernelWsTimer = kernelWsDebounce = undefined
+      kernelWsUrl = ''
+      kernelWsRetryMs = WS_RETRY_BASE_MS
+      const prev = kernelWs
+      kernelWs = undefined
+      if (prev) {
+        try { prev.close() } catch { /* ignore close error */ }
+      }
+    }
+
+    function scheduleKernelWsReconnect(targetUrl: string) {
+      if (stopped || simulated || mode === 'bots' || !targetUrl || targetUrl !== kernelWsUrl) return
+      clearTimeout(kernelWsTimer)
+      const delay = kernelWsRetryMs
+      kernelWsRetryMs = Math.min(WS_RETRY_MAX_MS, kernelWsRetryMs * 2)
+      kernelWsTimer = setTimeout(() => {
+        kernelWsTimer = undefined
+        if (!stopped && !simulated && mode !== 'bots' && targetUrl === kernelWsUrl) {
+          openKernelWs(targetUrl)
+        }
+      }, delay)
+      const maybeTimer = kernelWsTimer as { unref?: () => void }
+      maybeTimer.unref?.()
+    }
+
+    function openKernelWs(targetUrl: string) {
+      const makeWs = resolveWsFactory()
+      if (!makeWs || stopped || simulated || mode === 'bots' || !targetUrl) return
+      const prev = kernelWs
+      if (prev) {
+        kernelWs = undefined
+        try { prev.close() } catch { /* ignore */ }
+      }
+      let ws: KernelWsLike
+      try {
+        ws = makeWs(targetUrl)
+      } catch {
+        scheduleKernelWsReconnect(targetUrl)
+        return
+      }
+      kernelWs = ws
+      const onOpen = () => {
+        if (kernelWs !== ws) return
+        kernelWsRetryMs = WS_RETRY_BASE_MS
+      }
+      const onMessage = (event?: unknown) => {
+        if (kernelWs !== ws || stopped) return
+        const raw = typeof event === 'string' ? event : str(object(event).data)
+        if (raw) {
+          try {
+            const parsed = object(JSON.parse(raw))
+            const kind = str(parsed.type) || str(parsed.eventType)
+            if (kind === 'ping' || kind === 'pong') return
+          } catch { /* non-JSON message still triggers refresh */ }
+        }
+        clearTimeout(kernelWsDebounce)
+        kernelWsDebounce = setTimeout(() => {
+          kernelWsDebounce = undefined
+          if (stopped || mode === 'bots') return
+          canvas = undefined
+          reading = undefined
+          postCanvasUpdated('kernel.ws')
+          clearTimeout(debounce)
+          debounce = setTimeout(background, 50)
+        }, WS_EVENT_DEBOUNCE_MS)
+        const maybeTimer = kernelWsDebounce as { unref?: () => void }
+        maybeTimer.unref?.()
+      }
+      const onCloseOrError = () => {
+        if (kernelWs !== ws) return
+        kernelWs = undefined
+        scheduleKernelWsReconnect(targetUrl)
+      }
+      if (typeof ws.addEventListener === 'function') {
+        ws.addEventListener('open', onOpen)
+        ws.addEventListener('message', onMessage)
+        ws.addEventListener('error', onCloseOrError)
+        ws.addEventListener('close', onCloseOrError)
+      } else {
+        ws.onopen = onOpen
+        ws.onmessage = onMessage
+        ws.onerror = onCloseOrError
+        ws.onclose = onCloseOrError
+      }
+    }
+
+    function ensureKernelWs(client: KernelClient) {
+      if (stopped || simulated || mode === 'bots') return
+      const targetUrl = client.wsUrl()
+      if (!targetUrl || !resolveWsFactory()) return
+      if (kernelWsUrl === targetUrl && (kernelWs || kernelWsTimer)) return
+      stopKernelWs()
+      kernelWsUrl = targetUrl
+      openKernelWs(targetUrl)
+    }
+    subscriptions.push({ dispose: stopKernelWs })
 
     const mock = await orca.storage.get('__mockSnapshot')
     const simulated = mock != null
@@ -707,6 +838,16 @@ export function createWorker(
       modelWarning = loaded.warning ?? ''
     }
 
+    function applyProjectGroupsConfig(baseWarnings: string[] = warnings) {
+      const cfg = readConfig(bot)
+      projectGroups = cfg.groups
+      projectStages = cfg.stages || {}
+      projectArchived = cfg.archived || []
+      const cleaned = baseWarnings.filter(w => !w.includes('project-groups.json'))
+      warnings = cfg.warning ? [...cleaned, cfg.warning] : cleaned
+      return cfg
+    }
+
     async function loadBotData() {
       if (simulated) {
         for (const key of Object.keys(source) as (keyof Sources)[]) source[key] = rows(fixture[key])
@@ -718,17 +859,13 @@ export function createWorker(
         absentManagers.add(manager)
         botLayers = botLayers.slice(0, 1)
       }
-      const cfg = readConfig(bot)
       source = loaded.data
       if (loaded.data.worktrees.length) {
         canvasWorktreesCache = loaded.data.worktrees
         canvasWorktreesFetchedAt = clock()
       }
       resolvedHome = undefined
-      projectGroups = cfg.groups
-      projectStages = cfg.stages || {}
-      projectArchived = cfg.archived || []
-      warnings = cfg.warning ? [...loaded.warnings, cfg.warning] : loaded.warnings
+      applyProjectGroupsConfig(loaded.warnings)
       itemsComplete = loaded.itemsComplete
       await checkDone()
     }
@@ -793,11 +930,15 @@ export function createWorker(
         // A response or deferral committed while this older read was in flight.
         // The action schedules a fresh read after this one settles.
         if (beforeRead !== kernelWrites) return
-        const { activeTasks, pendingDecisions } = result.health
+        const { activeTasks, pendingDecisions, schedulerLimits } = result.health
         kernelClient = client
-        kernelStatus = { mode, connected: true, url: client.url, activeTasks, pendingDecisions }
+        kernelStatus = {
+          mode, connected: true, url: client.url, activeTasks, pendingDecisions,
+          ...(schedulerLimits ? { schedulerLimits } : {})
+        }
         ledger = result.ledger
         truncated = result.truncated
+        ensureKernelWs(client)
         scanEvents(client, result)
         if (watchMode !== 'off') {
           const repoPaths = [...new Set(ledger.projects.map(project => project.repoPath).filter(Boolean))].sort()
@@ -817,6 +958,7 @@ export function createWorker(
     }
 
     async function loadData() {
+      if (mode === 'kernel' && !simulated) applyProjectGroupsConfig()
       await Promise.all([
         mode === 'kernel' ? undefined : loadBotData(),
         mode === 'bots' ? undefined : loadKernelData()
@@ -1208,7 +1350,9 @@ export function createWorker(
           delete rest[name]
           projectStages = rest
         }
-        return counts(await publish())
+        const upd = counts(await publish())
+        postCanvasUpdated('project-groups')
+        return upd
       })
     }
 
@@ -1222,7 +1366,9 @@ export function createWorker(
         const target = name.toLowerCase()
         projectArchived = projectArchived.filter(n => n.toLowerCase() !== target)
         if (archived) projectArchived = [...projectArchived, name]
-        return counts(await publish())
+        const upd = counts(await publish())
+        postCanvasUpdated('project-groups')
+        return upd
       })
     }
 
@@ -1232,7 +1378,17 @@ export function createWorker(
         if (!simulated) modelConfigSaver(bot, config)
         modelConfig = config
         modelWarning = ''
-        return counts(await publish(true))
+        const upd = counts(await publish(true))
+        postCanvasUpdated('model-config')
+        if (!simulated && mode !== 'bots') {
+          void resolveCanvasClient()
+            .then(client => client?.triggerAutopilot())
+            .catch(error => {
+              if (error instanceof KernelHttpError && error.status === 404) return
+              if (!stopped) orca.log('唤醒内核调度跳过：' + errorText(error))
+            })
+        }
+        return upd
       })
     }
 
@@ -1245,6 +1401,7 @@ export function createWorker(
     let canvas: CanvasState | undefined, reading: Promise<CanvasState> | undefined
     let canvasClient: KernelClient | undefined
     let canvasLedger: KernelLedger | undefined
+    let canvasLimits: SchedulerLimits | undefined
     let canvasCollisions: CanvasCollision[] = []
     let canvasError: string | undefined
     let canvasIncludeProbes = false
@@ -1255,7 +1412,7 @@ export function createWorker(
     let canvasWorktreesFetchedAt = 0
     let canvasWorktreesLoading: Promise<Row[]> | undefined
     function invalidateCanvas() {
-      canvas = reading = canvasClient = canvasLedger = canvasError = undefined
+      canvas = reading = canvasClient = canvasLedger = canvasLimits = canvasError = undefined
       canvasCollisions = []
       history = new CanvasHistory()
     }
@@ -1300,13 +1457,13 @@ export function createWorker(
       })().finally(() => { utItemsLoading = undefined })
       return utItemsLoading
     }
-    async function withUsage(result: CanvasState | Promise<CanvasState>) {
+    async function withUsage(result: CanvasState | Promise<CanvasState>, force = false) {
       const state = await result
       if (!readUsage) return state
       const trees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
-      return { ...state, usage: await readUsage(state.projects, trees, clock(), history.dispatches, source.repos) }
+      return { ...state, usage: await readUsage(state.projects, trees, clock(), history.dispatches, source.repos, force) }
     }
-    function buildCanvas(data: KernelLedger, at: number, includeProbes: boolean, error?: string, collisions: CanvasCollision[] = canvasCollisions): CanvasState {
+    function buildCanvas(data: KernelLedger, at: number, includeProbes: boolean, error?: string, collisions: CanvasCollision[] = canvasCollisions, limits: SchedulerLimits | undefined = canvasLimits): CanvasState {
       const frontItems = source.items.filter(item => belongsTo(item, bot) === bot)
       const activeWorktrees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
       const next = canvasState(data, history, at, snapshot.projects, {
@@ -1320,6 +1477,7 @@ export function createWorker(
         collisions
       })
       if (error) next.error = error
+      if (limits) next.schedulerLimits = limits
       canvasIncludeProbes = includeProbes
       canvas = next
       return next
@@ -1344,6 +1502,10 @@ export function createWorker(
             if (page.length < 1000) break
           }
         }
+        if (mode === 'kernel' && !simulated) {
+          applyProjectGroupsConfig()
+          if (forceUt && ledger) await publish()
+        }
         const [data, eventError, collisions] = await Promise.all([
           client.readLedger(),
           readEvents().catch(() => '事件同步延迟'),
@@ -1351,12 +1513,15 @@ export function createWorker(
           loadCanvasUtItems(forceUt),
           loadCanvasWorktrees(forceUt)
         ])
+        const limits = data.health.schedulerLimits ?? (await client.readSchedulerLimits())
         if (history !== events || version !== kernelWrites || stopped) return canvas ?? offlineCanvas('正在重新同步')
         canvasClient = client
         canvasLedger = data.ledger
+        canvasLimits = limits
         canvasCollisions = collisions
         canvasError = data.truncated ? '决策卡列表已达上限' : eventError || undefined
-        return buildCanvas(data.ledger, clock(), includeProbes, canvasError, collisions)
+        ensureKernelWs(client)
+        return buildCanvas(data.ledger, clock(), includeProbes, canvasError, collisions, limits)
       } catch (error) {
         if (events === history && version === kernelWrites) {
           canvasClient = undefined
@@ -1413,6 +1578,7 @@ export function createWorker(
         reading = undefined
         canvas = undefined
         refreshAfterAction()
+        postCanvasUpdated('concurrency')
         return { ...res, message: `已将 ${name} 并发调为 ${res.maxConcurrency}（即时生效）` }
       })
     }
@@ -1842,6 +2008,7 @@ export function createWorker(
         if (input.reason !== undefined && str(input.reason)) patch.reason = str(input.reason)
         try {
           const policy = await client.updatePolicy(patch)
+          postCanvasUpdated('policy', policy)
           return { supported: true, policy, message: '权限策略已更新并即时生效' }
         } catch (error) {
           if (error instanceof KernelHttpError && error.status === 404) {
@@ -2301,7 +2468,7 @@ export function createWorker(
         }
         return withUsage(refreshCanvas(includeProbes))
       }),
-      handlePanel('canvas.refresh', input => withUsage(refreshCanvas(input?.includeProbes === true, true))),
+      handlePanel('canvas.refresh', input => withUsage(refreshCanvas(input?.includeProbes === true, true), input?.forceUsage !== false)),
       handlePanel('canvas.taskAction', taskAction),
       handlePanel('canvas.setConcurrency', setConcurrency),
       handlePanel('canvas.batchDispatch', batchDispatch),
@@ -2441,19 +2608,26 @@ export function createWorker(
             watchMode = stallMode(value)
             stallReport = { ...stallReport, mode: watchMode, stalled: watchMode === 'off' ? [] : stallReport.stalled }
             scanStalls()
-            return serialize(() => publish())
+            return serialize(() => publish()).then(res => {
+              postCanvasUpdated('settings:' + key)
+              return res
+            })
           }).catch(error => { if (!stopped) orca.log(String(error)) })
           return
         }
         void changeSetting(key, async () => {
           if (!simulated && (key === 'dataSourceMode' || key === 'kernelConfigPath')) {
             invalidateCanvas()
+            stopKernelWs()
             const previous = mode
             if (key === 'dataSourceMode') mode = sourceMode(await orca.settings.get(key))
             else {
               kernelConfigPath = str(await orca.settings.get(key)) || DEFAULT_KERNEL_CONFIG
               forwardStats = undefined
-              if (mode === 'bots') return
+              if (mode === 'bots') {
+                postCanvasUpdated('settings:' + key)
+                return
+              }
             }
             if (mode === 'bots') {
               kernelStatus = undefined
@@ -2467,11 +2641,16 @@ export function createWorker(
               warnings = []
             }
             await refreshState()
+            postCanvasUpdated('settings:' + key)
           }
-          if (key === 'refreshSeconds') schedule(await orca.settings.get(key))
+          if (key === 'refreshSeconds') {
+            schedule(await orca.settings.get(key))
+            postCanvasUpdated('settings:' + key)
+          }
           if (key === 'staleDays') {
             staleDays = Math.min(30, Math.max(1, Number(await orca.settings.get(key)) || 2))
             await publish()
+            postCanvasUpdated('settings:' + key)
           }
           if (key === 'botName') {
             const nextBot = frontBotName(await orca.settings.get(key))
@@ -2481,6 +2660,7 @@ export function createWorker(
             state = localState(await orca.storage.get(archiveKey(bot)))
             source = emptySources()
             await refreshState()
+            postCanvasUpdated('settings:' + key)
           }
           if (key === 'managerBotName') {
             const nextManager = managerBotSetting(await orca.settings.get(key))
@@ -2488,6 +2668,7 @@ export function createWorker(
             absentManagers.delete(nextManager)
             managerBot = nextManager
             await refreshState()
+            postCanvasUpdated('settings:' + key)
           }
         }).catch(e => orca.log(String(e)))
       })

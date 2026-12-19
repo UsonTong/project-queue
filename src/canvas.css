@@ -2146,3 +2146,22 @@ main.withDrawer .singleCockpit {
 .usageGroup[open] > summary strong::before { content: '▾ ' }
 .usageGroup > summary:hover { background: var(--hover) }
 .usageMonitor section h3:not(:first-child) { padding-top: 12px }
+
+.limitChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  color: var(--sub);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.limitChip.isPaused {
+  border-color: color-mix(in srgb, var(--gold) 55%, var(--line));
+  background: color-mix(in srgb, var(--gold) 12%, transparent);
+  color: var(--gold);
+  font-weight: 500;
+}

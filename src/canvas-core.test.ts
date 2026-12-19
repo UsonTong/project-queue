@@ -1126,3 +1126,22 @@ test('v1.0.0 第3棒：6条精准硬红线映射、三档工作流模式、DAG b
     assert.ok(tsx.includes(token), `canvas.tsx must include "${token}"`)
   }
 })
+
+test('UT-351 画布订阅 canvas.updated、透出 schedulerLimits 隐性锁并诚实标注策略边界', () => {
+  const dir = fileURLToPath(new URL('.', import.meta.url))
+  const tsx = readFileSync(join(dir, 'canvas.tsx'), 'utf8')
+  const css = readFileSync(join(dir, 'canvas.css'), 'utf8')
+  for (const token of [
+    "rpc.on('canvas.updated'",
+    'void loadPolicy()',
+    'void load(true, undefined, true, false)',
+    '全局编码',
+    '张已暂缓派单',
+    '仅对新接入项目生效',
+    '当前仅作策略声明与审计记录，暂不硬拦底层发布命令',
+    '43机预览已声明放行'
+  ]) {
+    assert.ok(tsx.includes(token), `canvas.tsx must include "${token}"`)
+  }
+  assert.ok(css.includes('.limitChip.isPaused'))
+})

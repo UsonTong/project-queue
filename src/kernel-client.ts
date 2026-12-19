@@ -7,7 +7,20 @@ import { join } from 'node:path'
 
 export const DEFAULT_KERNEL_CONFIG = '~/.config/agent-kernel/client.json'
 
-export type KernelHealth = { status: string; now: string; activeTasks: number; pendingDecisions: number }
+export type KernelSchedulerLimits = {
+  activeCoding: number
+  maxGlobalCoding: number
+  pendingReviewCount: number
+  maxPendingReview: number
+  backpressurePaused: boolean
+}
+export type KernelHealth = {
+  status: string
+  now: string
+  activeTasks: number
+  pendingDecisions: number
+  schedulerLimits?: KernelSchedulerLimits
+}
 export type KernelProject = {
   id: string; name: string; repoPath: string; status: string; createdAt: number; updatedAt: number
   maxConcurrency?: number
@@ -303,6 +316,29 @@ function parsePolicy(value: unknown): KernelPolicy {
   }
 }
 
+function parseSchedulerLimits(value: unknown): KernelSchedulerLimits | undefined {
+  const raw = fields(value)
+  const activeCoding = raw.activeCoding
+  const maxGlobalCoding = raw.maxGlobalCoding
+  const pendingReviewCount = raw.pendingReviewCount
+  const maxPendingReview = raw.maxPendingReview
+  if (
+    typeof activeCoding !== 'number' || !Number.isFinite(activeCoding) ||
+    typeof maxGlobalCoding !== 'number' || !Number.isFinite(maxGlobalCoding) ||
+    typeof pendingReviewCount !== 'number' || !Number.isFinite(pendingReviewCount) ||
+    typeof maxPendingReview !== 'number' || !Number.isFinite(maxPendingReview)
+  ) return undefined
+  return {
+    activeCoding: Math.max(0, Math.floor(activeCoding)),
+    maxGlobalCoding: Math.max(0, Math.floor(maxGlobalCoding)),
+    pendingReviewCount: Math.max(0, Math.floor(pendingReviewCount)),
+    maxPendingReview: Math.max(0, Math.floor(maxPendingReview)),
+    backpressurePaused: typeof raw.backpressurePaused === 'boolean'
+      ? raw.backpressurePaused
+      : pendingReviewCount >= maxPendingReview
+  }
+}
+
 function parseSignal(row: unknown): KernelTaskSignal {
   const raw = record<Record<string, unknown>>(row, ['id', 'taskId', 'kind', 'status'], ['createdAt'])
   return {
@@ -399,7 +435,12 @@ type RequestOptions = {
 const DECISION_LIMIT = 1000
 
 export class KernelClient {
-  private constructor(readonly url: string, private readonly request: (path: string, body?: object, opts?: RequestOptions) => Promise<unknown>) {}
+  private statusUnavailable = false
+  private constructor(
+    readonly url: string,
+    private readonly request: (path: string, body?: object, opts?: RequestOptions) => Promise<unknown>,
+    private readonly eventWsUrl = ''
+  ) {}
 
   static async fromFile(configPath = DEFAULT_KERNEL_CONFIG, fetcher: typeof fetch = fetch): Promise<KernelClient> {
     let raw: string
@@ -424,6 +465,8 @@ export class KernelClient {
       throw new Error('内核客户端配置格式无效')
     }
 
+    const wsOrigin = origin.replace(/^http/i, 'ws')
+    const eventWsUrl = `${wsOrigin}/ws?token=${encodeURIComponent(token)}`
     return new KernelClient(origin.toLowerCase().includes(token.toLowerCase()) ? '' : origin, async (path, body, opts) => {
       const payload = opts?.body !== undefined ? opts.body : body
       const method = opts?.method ?? (payload !== undefined ? 'POST' : 'GET')
@@ -447,13 +490,40 @@ export class KernelClient {
       if (response.status === 204) return null
       try { return await response.json() }
       catch { throw new Error('内核返回的数据格式异常') }
-    })
+    }, eventWsUrl)
+  }
+
+  wsUrl() {
+    return this.eventWsUrl
   }
 
   async health() {
-    const result = record<KernelHealth>(await this.request('/health'), ['status', 'now'], ['activeTasks', 'pendingDecisions'])
+    const raw = fields(await this.request('/health'))
+    const result = record<KernelHealth>(raw, ['status', 'now'], ['activeTasks', 'pendingDecisions'])
     if (result.status !== 'ok') throw new Error('编排内核暂未就绪')
-    return result
+    const schedulerLimits = parseSchedulerLimits(raw.schedulerLimits)
+    return schedulerLimits ? { ...result, schedulerLimits } : result
+  }
+
+  async readSchedulerLimits(): Promise<KernelSchedulerLimits | undefined> {
+    if (this.statusUnavailable) return undefined
+    try {
+      const raw = fields(await this.request('/api/status'))
+      return parseSchedulerLimits(raw.schedulerLimits ?? raw)
+    } catch (error) {
+      if (error instanceof KernelHttpError && error.status === 404) this.statusUnavailable = true
+      return undefined
+    }
+  }
+
+  async triggerAutopilot(): Promise<boolean> {
+    try {
+      await this.request('/api/autopilot/trigger', {})
+      return true
+    } catch (error) {
+      if (error instanceof KernelHttpError && error.status === 404) return false
+      throw error
+    }
   }
 
   async listProjects() {
