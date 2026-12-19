@@ -1845,9 +1845,9 @@ function sourceLabel(source, mixed = false) {
   return source ? `<span class="source-label">${source === 'kernel' ? (mixed ? '内核 · Bot' : '内核') : 'Bot'}</span>` : '';
 }
 
-function kernelPill(status) {
+function kernelPill(status, managerBotExists) {
   if (!status || status.mode === 'bots') return '';
-  const label = status.connected ? '内核已连接' : status.mode === 'hybrid' ? '双 Bot 后备' : '内核未连接';
+  const label = status.connected ? '内核已连接' : status.mode === 'hybrid' ? (managerBotExists === false ? 'Bot 后备' : '双 Bot 后备') : '内核未连接';
   const detail = status.connected
     ? [status.url, '内核运行 ' + status.activeTasks + ' · 待决策 ' + status.pendingDecisions].filter(Boolean).join(' · ')
     : status.error || '暂时连不上编排内核';
@@ -2092,7 +2092,7 @@ function renderQueueView(s) {
 
   const key = draftKey(cur);
   const draft = ui.drafts[key] || '';
-  const targetChat = cur.chatId || (cur.botName === s.botName ? s.homeChatId : s.managerHomeChatId);
+  const targetChat = cur.chatId || (cur.botName === s.botName ? s.homeChatId : s.managerHomeChatId || s.homeChatId);
   const isGrill = cur.kind === 'grill';
   const isConfirm = cur.kind === 'grill_confirm';
   const isReview = cur.kind === 'review';
@@ -2537,14 +2537,19 @@ function renderModelsView(s) {
   const cfg = s.modelConfig;
   const roleRow = (slot, label, spec) => `<div class="model-row"><span class="model-label">${esc(label)}</span>
     <div class="model-controls">${omPill(slot, label, modelSpec(slot, spec))}</div></div>`;
-  const layerRows = s.botLayers.map((layer, i) => {
+  const visibleLayers = (s.botLayers || []).map((layer, i) => ({ layer, i })).filter(({ layer, i }) => i === 0 || layer.exists);
+  const singleBot = visibleLayers.length <= 1;
+  const layerRows = visibleLayers.map(({ layer, i }) => {
     const chatId = i === 0 ? s.homeChatId : s.managerHomeChatId;
     const lazyFrontChat = i === 0 && s.kernelStatus?.mode === 'kernel';
     const openBtn = layer.exists && (chatId || lazyFrontChat)
       ? `<button type="button" class="btn ghost xs" data-act="open-chat" data-chat="${esc(chatId)}" data-bot="${esc(layer.name)}" data-source="${lazyFrontChat ? 'kernel' : ''}" ${ui.busy ? 'disabled' : ''}>打开去切换 ↗</button>`
       : '';
+    const labelText = singleBot
+      ? `${esc(layer.name)} <span class="model-sub">（唯一前台）</span>`
+      : `第 ${i + 1} 层 · ${esc(layer.name)} <span class="model-sub">（${i === 0 ? '唯一前台' : '隐身后台'}）</span>`;
     return `<div class="model-row">
-      <span class="model-label">第 ${i + 1} 层 · ${esc(layer.name)} <span class="model-sub">（${i === 0 ? '唯一前台' : '隐身后台'}）</span></span>
+      <span class="model-label">${labelText}</span>
       <span class="layer-right">${layerEngine(s, i, layer)}${openBtn}</span></div>`;
   }).join('');
   const overrideRows = Object.entries(cfg.projectOverrides).sort(([a], [b]) => a.localeCompare(b)).map(([name, roles]) => {
@@ -2735,7 +2740,7 @@ function render() {
     <header class="topbar">
       <div class="topbar-l">${titleHtml}</div>
       <div class="topbar-r">
-        ${kernelPill(s?.kernelStatus)}
+        ${kernelPill(s?.kernelStatus, s?.managerBotExists)}
         ${ui.tab === 'projects' ? `<button type="button" class="btn icon-btn ${filterActive ? 'on' : ''}" data-act="toggle-filter" title="筛选与搜索 (/)" aria-label="筛选与搜索" ${ui.busy ? 'disabled' : ''}>${FILTER}</button>` : ''}
         <button type="button" class="btn icon-btn ${ui.tab === 'models' ? 'on' : ''}" data-act="toggle-models" title="${ui.tab === 'models' ? '退出模型设置' : '模型设置'}" aria-label="模型设置" aria-pressed="${ui.tab === 'models'}" ${ui.busy ? 'disabled' : ''}>${GEAR}</button>
         <button type="button" class="btn icon-btn" data-act="refresh" title="刷新 (R)" aria-label="刷新" ${ui.busy ? 'disabled' : ''}>${REFRESH}</button>

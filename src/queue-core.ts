@@ -1209,6 +1209,15 @@ const needsYou = (r: Row) => r.status === 'needs_you' || r.status === 'needs-you
 export const homeChatFor = (chats: Row[], targetBot: string, frontBot: string) =>
   str(chats.find(c => c.home && !c.closed && belongsTo(c, frontBot) === targetBot)?.id) || null
 
+export function isBotMissingError(error: unknown): boolean {
+  const detail = object(error)
+  const code = str(detail.code).toLowerCase()
+  if (['bot_not_found', 'unknown_bot', 'bot_unknown', 'bot_missing', 'not_found'].includes(code)) return true
+  const msg = error instanceof Error ? error.message : str(error)
+  return /\b(?:bot(?:\s+['"`]?[^'"`\n]{0,40}['"`]?)?\s+(?:not\s+found|does\s+not\s+exist|missing)|(?:unknown|no\s+such|cannot\s+find|could\s+not\s+find)\s+bot)\b/i.test(msg)
+    || /(?:未找到|找不到|不存在|已删除).{0,16}(?:bot|机器人|项目经理)|(?:bot|机器人).{0,16}(?:未找到|找不到|不存在|已删除)/i.test(msg)
+}
+
 export function aggregate(
   data: Sources, previous: QueueLocalState, now: number, pathExists: (path: string) => boolean,
   botName = '项目', itemsComplete = true, projectGroups: ProjectGroup[] = DEFAULT_GROUPS,
@@ -1217,10 +1226,10 @@ export function aggregate(
     kernel?: KernelSource; useBots?: boolean } = {}
 ) {
   const state = localState(previous)
-  const botLayers = layers.botLayers ?? [
-    { name: botName, exists: false, agent: '' }, { name: '项目经理', exists: false, agent: '' }
-  ]
-  const { name: managerBotName, exists: managerBotExists } = botLayers[1]
+  const botLayers = layers.botLayers ?? [{ name: botName, exists: false, agent: '' }]
+  const managerLayer = botLayers[1]
+  const managerBotName = managerLayer?.name ?? ''
+  const managerBotExists = managerLayer?.exists === true
   const projects = new Map<string, Project>()
   const terms = new Map<string, Project>()
   const repos = new Map<string, Project>()

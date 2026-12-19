@@ -2799,3 +2799,129 @@ test('v1.0.3 增补：worker_question 走后台分流交给 bot:UT（去重、�
     kernel.cleanup()
   }
 })
+
+test('彻底删除 bot:项目经理后纯单 Bot 全链路零报错、零无效轮询且模型/画布/兜底正常', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pq-single-bot-'))
+  const kernel = fakeKernel()
+  try {
+    const frontDir = join(root, 'bot-3')
+    mkdirSync(frontDir, { recursive: true })
+    writeFileSync(join(frontDir, 'bot.json'), JSON.stringify({ id: 'bot-3', name: '项目', agent: 'antigravity' }), 'utf8')
+    const now = Date.now()
+    const frontItems: Row[] = [
+      { number: 11, title: 'alpha 单 Bot 待拍板', status: 'needs_you', createdAt: 50, lastEventId: 'ev-11',
+        chat: { id: 'front-alpha' }, question: '按哪套方案？\n- 方案 A (recommended)\n- 方案 B' }
+    ]
+    const calls: string[][] = []
+    const handoffs: string[][] = []
+    const run = async (args: string[]): Promise<Row> => {
+      calls.push(args)
+      if (args.includes('项目经理') || args.includes('bot:项目经理')) {
+        throw Object.assign(new Error("Bot '项目经理' not found"), { code: 'bot_not_found' })
+      }
+      if (args[0] === 'repo') return { repos: [{ id: 'alpha', kind: 'git', path: '/repos/alpha' }] }
+      if (args[0] === 'worktree') return { worktrees: [] }
+      if (args[1] === 'item') return { items: frontItems }
+      if (args[1] === 'chats') return { chats: [{ id: 'front-home', home: true }, { id: 'front-alpha', title: 'alpha 负责人' }] }
+      if (args[0] === 'orchestration' && args.includes('handoff')) { handoffs.push(args); return { messageId: 'msg_h' } }
+      return { messageId: 'msg_ok' }
+    }
+    const host = mockHost({ settings: { ...kernel.settings, dataSourceMode: 'hybrid', stallWatchMode: 'off' } })
+    const w = await mountWorker(createTestWorker(run, {
+      clock: () => now,
+      kernelFetch: kernel.fetcher,
+      botMetaLoader: name => loadBotMeta(name, root),
+      modelConfigLoader: name => loadModelConfig(name, root),
+      modelConfigSaver: (name, cfg) => saveModelConfig(name, cfg, root),
+      botLaunchLoader: async name => name === '项目' ? { model: 'gemini-4-neon', effort: 'high' } : null
+    }), { host })
+    try {
+      const queueView = await w.request('queue.getState', { tab: 'queue' })
+      assert.deepEqual(queueView.warnings, [])
+      assert.equal(queueView.managerBotExists, false)
+      assert.equal(queueView.managerHomeChatId, null)
+      assert.deepEqual(queueView.botLayers, [{ name: '项目', exists: true, agent: 'antigravity' }])
+      assert.equal(queueView.layerEngines?.length, 1)
+      assert.equal(queueView.layerEngines?.[0].name, '项目')
+      assert.equal(queueView.watchdogStats.running, true)
+      assert.equal(queueView.activeCount, 4)
+      assert.ok(queueView.activeQueue.some(c => c.source === 'bot' && c.botName === '项目' && c.number === 11))
+      assert.ok(queueView.activeQueue.some(c => c.source === 'kernel'))
+
+      // 模型配置读取、保存、恢复默认均只写入 bot:项目 且零告警
+      const defaults = defaultModelConfig()
+      const updated = {
+        ...defaults,
+        roles: { ...defaults.roles, backend: { ...defaults.roles.backend, model: 'single-bot-model' } }
+      }
+      await w.request('queue.saveModelConfig', updated)
+      const modelsView = await w.request('queue.getState', { tab: 'models' })
+      assert.deepEqual(modelsView.warnings, [])
+      assert.equal(modelsView.modelConfig.roles.backend.model, 'single-bot-model')
+      assert.equal(existsSync(join(frontDir, 'model-config.json')), true)
+      await w.request('queue.resetModelConfig')
+
+      // 画布正常聚合且无报错
+      const canvas = await w.request('canvas.getState')
+      assert.equal(canvas.connected, true)
+      assert.ok(canvas.projects.length >= 1)
+
+      // 防漏回传兜底对 bot:项目 子对话正常工作
+      frontItems.push({ number: 12, title: '单 Bot 完工项', status: 'done', closedAt: now, chat: { id: 'front-alpha' } })
+      await w.request('queue.refresh')
+      assert.equal(handoffs.length, 1)
+      assert.equal(handoffs[0][handoffs[0].indexOf('--to') + 1], 'bot:项目')
+      assert.equal((await w.request('queue.getState')).watchdogStats.triggeredCount, 1)
+
+      // 全程零次触碰项目经理
+      assert.ok(calls.every(args => !args.includes('项目经理') && !args.includes('bot:项目经理')))
+    } finally { await w.deactivate() }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+    kernel.cleanup()
+  }
+})
+
+test('磁盘残留 bot-7/bot.json 但 CLI 返回未找到 Bot 时静默降级单 Bot，零告警且后续不再轮询', async () => {
+  let managerItemPolls = 0
+  const run = async (args: string[]): Promise<Row> => {
+    if (args[1] === 'item' && args.includes('项目经理')) {
+      managerItemPolls++
+      throw Object.assign(new Error("Bot '项目经理' not found"), { code: 'bot_not_found' })
+    }
+    if (args[0] === 'repo') return { repos: [{ id: 'alpha', kind: 'git', path: '/repos/alpha' }] }
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[1] === 'item') return { items: [{ number: 1, title: '前台待办', status: 'needs_you', createdAt: 10, lastEventId: 'e1' }] }
+    if (args[1] === 'chats') return { chats: [{ id: 'front-home', home: true }] }
+    return {}
+  }
+  const host = mockHost({ settings: { dataSourceMode: 'bots', stallWatchMode: 'off' } })
+  const w = await mountWorker(createTestWorker(run, { botMetaLoader: dualBotMeta }), { host })
+  try {
+    const first = await w.request('queue.getState', { tab: 'models' })
+    assert.equal(managerItemPolls, 1)
+    assert.deepEqual(first.warnings, [])
+    assert.equal(first.watchdogStats.running, true)
+    assert.equal(first.managerBotExists, false)
+    assert.deepEqual(first.botLayers, [{ name: '项目', exists: true, agent: 'antigravity' }])
+    assert.equal(first.layerEngines?.length, 1)
+    assert.equal(first.activeCount, 1)
+
+    // 后续刷新不再向已删除的项目经理发起任何 CLI 轮询
+    await w.request('queue.refresh')
+    await w.request('queue.refresh')
+    assert.equal(managerItemPolls, 1)
+    assert.deepEqual((await w.request('queue.getState')).warnings, [])
+  } finally { await w.deactivate() }
+
+  // 显式将 managerBotName 置空时，即使本地目录存在也不发起一次轮询
+  managerItemPolls = 0
+  const hostEmpty = mockHost({ settings: { dataSourceMode: 'bots', managerBotName: '', stallWatchMode: 'off' } })
+  const w2 = await mountWorker(createTestWorker(run, { botMetaLoader: dualBotMeta }), { host: hostEmpty })
+  try {
+    const view = await w2.request('queue.getState', { tab: 'models' })
+    assert.equal(managerItemPolls, 0)
+    assert.deepEqual(view.warnings, [])
+    assert.deepEqual(view.botLayers, [{ name: '项目', exists: true, agent: 'antigravity' }])
+  } finally { await w2.deactivate() }
+})

@@ -225,3 +225,34 @@ test('发前重新查询待办和无关联派发，结案、替换或查询失�
     assert.equal(h.sends.length, 0)
   }
 })
+
+test('删除项目经理后停工巡检零报错：bot list 仅含项目或中途返回 bot_not_found 均安全降级', async () => {
+  // 场景 A：bot list 已不含项目经理
+  const h1 = host()
+  h1.add('solo', 'exited', 'Provider process closed')
+  const runSolo = async (args: string[]): Promise<Row> => {
+    if (args[0] === 'bot' && args[1] === 'list') return { bots: [{ name: '项目' }] }
+    if (args.includes('项目经理')) throw Object.assign(new Error("Bot '项目经理' not found"), { code: 'bot_not_found' })
+    return h1.run(args)
+  }
+  const r1 = await sweepStalls({ ...h1.options, run: runSolo, mode: 'active' })
+  assert.equal(r1.errors, 0)
+  assert.equal(r1.stalled.length, 1)
+  assert.equal(r1.stalled[0].recipient, 'bot:项目')
+  assert.equal(h1.sends.length, 1)
+  assert.ok(h1.sends[0].includes('bot:项目'))
+
+  // 场景 B：bot list 刚返回旧列表，随后查项目经理待办时 CLI 报错 bot_not_found
+  const h2 = host()
+  h2.add('race', 'exited', 'interrupted', { interruption: true })
+  h2.linkItems((bot, link) => {
+    if (bot === '项目经理') throw Object.assign(new Error("Bot '项目经理' not found"), { code: 'bot_not_found' })
+    if (bot === '项目' && link === 'dispatch:race') return { items: [{ number: 33, status: 'done' }] }
+    return { items: [] }
+  })
+  const r2 = await sweepStalls({ ...h2.options, mode: 'active' })
+  assert.equal(r2.errors, 0)
+  assert.equal(r2.stalled[0].kind, 'expired')
+  assert.deepEqual(r2.stalled[0].expiry, { reason: 'closed-item', bot: '项目', number: 33, status: 'done' })
+  assert.equal(h2.sends.length, 0)
+})
