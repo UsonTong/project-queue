@@ -37,7 +37,7 @@ type ModelConfigResult = { config: ModelConfig; warning?: string }
 type CatalogLoader = (cached: ModelCatalog | null) => Promise<ModelCatalog>
 type BotLaunchLoader = (botName: string) => Promise<BotLaunch | null>
 type WorkerConfig = {
-  readUsage?: ReturnType<typeof tokenReader>
+  usageReader?: (runBackground: Execute) => ReturnType<typeof tokenReader>
   botMetaLoader?: (botName: string) => BotLayerInfo
   modelConfigLoader?: (botName: string) => ModelConfigResult
   modelConfigSaver?: (botName: string, config: ModelConfig) => void
@@ -334,10 +334,11 @@ export function createWorker(
   readConfig: ConfigLoader = loadProjectConfig,
   writeStage: StageSaver = saveProjectStage,
   writeArchived: ArchiveSaver = saveProjectArchived,
-  { readUsage, botMetaLoader = loadBotMeta, modelConfigLoader = loadModelConfig, modelConfigSaver = saveModelConfig, kernelFetch,
+  { usageReader, botMetaLoader = loadBotMeta, modelConfigLoader = loadModelConfig, modelConfigSaver = saveModelConfig, kernelFetch,
     catalogLoader = loadOrcaCatalog, botLaunchLoader = loadBotLaunch }: WorkerConfig = {}
 ) {
   const run = limitCli(executeCommand)
+  const readUsage = usageReader?.(args => run(args, true))
   // Polling and stall scans can occupy both read slots for an entire panel RPC.
   const deliver = limitCli(executeCommand)
   const subscriptions: Disposable[] = []
@@ -1261,7 +1262,7 @@ export function createWorker(
       const state = await result
       if (!readUsage) return state
       const trees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
-      return { ...state, usage: await readUsage(state.projects, trees, clock()) }
+      return { ...state, usage: await readUsage(state.projects, trees, clock(), history.dispatches) }
     }
     function buildCanvas(data: KernelLedger, at: number, includeProbes: boolean, error?: string, collisions: CanvasCollision[] = canvasCollisions): CanvasState {
       const frontItems = source.items.filter(item => belongsTo(item, bot) === bot)
@@ -2452,8 +2453,16 @@ export function createWorker(
 
 let live: ReturnType<typeof createWorker> | undefined
 export default function activate(orca: OrcaWorkerApi) {
-  live = createWorker(execute, Date.now, loadProjectConfig, saveProjectStage, saveProjectArchived, {
-    readUsage: tokenReader(join(homedir(), '.cc-switch', 'cc-switch.db'), join(homedir(), '.orca', 'project-queue-usage.json'))
+  const workerList = executeWithin(2500)
+  const local: Execute = args => args[0] === 'orchestration' && args[1] === 'worker-list'
+    ? workerList(args) : execute(args)
+  live = createWorker(local, Date.now, loadProjectConfig, saveProjectStage, saveProjectArchived, {
+    usageReader: run => tokenReader(join(homedir(), '.cc-switch', 'cc-switch.db'), join(homedir(), '.orca', 'project-queue-usage.json'), {
+      file: join(orcaDataDir(), 'agent-session-domain.db'),
+      workers: async () => rows((await run([
+        'orchestration', 'worker-list', '--limit', '100', '--full', '--json'
+      ])).workers)
+    })
   })
   return live.default(orca)
 }

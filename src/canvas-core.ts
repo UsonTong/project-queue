@@ -324,6 +324,11 @@ export class CanvasHistory {
       t.baseCommit = str(delivery.baseCommit) || str(data.baseCommit) || t.baseCommit
       t.headCommit = str(delivery.commit) || str(data.headCommit) || str(data.commit) || str(data.integratedHead) || t.headCommit
       t.dispatchId = str(delivery.dispatchId) || str(data.dispatchId) || t.dispatchId
+      if (t.dispatchId) {
+        const ids = this.dispatches.get(id) ?? new Set<string>()
+        ids.add(t.dispatchId)
+        this.dispatches.set(id, ids)
+      }
       if (kind === 'lease.heartbeat') t.heartbeat = at
       let text = kind === 'task.transitioned' ? '转为' + (labels[to] || '等待处理') : eventLabels[kind]
       if (!text) continue
@@ -364,6 +369,8 @@ export class CanvasHistory {
       if (t.timeline.length > 20) t.timeline.length = 20
     }
   }
+
+  readonly dispatches = new Map<string, Set<string>>()
 }
 
 export function actionsFor(status: string): CanvasAction[] {

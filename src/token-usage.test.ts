@@ -7,6 +7,8 @@ import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { CanvasProject } from './protocol'
 import { agentBindings, day, summarize } from './token-usage.ts'
+import { sessionBindings } from './token-sessions.ts'
+import { CanvasHistory } from './canvas-core.ts'
 import { tokenReader } from './token-reader.ts'
 
 const now = new Date(2026, 11, 19, 0, 30).getTime()
@@ -77,4 +79,60 @@ test('Token 同一会话按明确时间边界换任务，内核不使用模糊�
   assert.equal(result.unassigned.today, 120)
   assert.equal(result.projects[0].tasks[0].stats.today, 120)
   assert.equal(result.projects[0].tasks[1].stats.today, 120)
+})
+test('Token 真实结构投影、复用冲突、重派、旧计价字段与只读降级', async () => {
+  // @ts-ignore Node built-in
+  const { DatabaseSync } = await import('node:sqlite')
+  const dir = mkdtempSync(join(tmpdir(), 'token-domain-'))
+  const file = join(dir, 'sessions.db')
+  const trees = [{ worktreeId: 'w', agents: [{ orcaSessionId: 'direct' }] }]
+  const worker = (dispatchId: string, taskId: string) => ({
+    dispatchId, taskId, resource: { endpointIncarnation: 'structured:direct', worktreeId: 'w' }
+  })
+  const workers = [worker('first', 'orca1'), worker('second', 'orca2')]
+  const history = new CanvasHistory()
+  history.append(['first', 'second'].map((dispatchId, i) => ({
+    seq: i + 1, eventId: 'e' + i, entityId: 'k', taskId: 'k', eventType: 'task.dispatched',
+    ts: now - 1000 + i, payload: { dispatchId }
+  })))
+  const lanes = [{ id: 'lane', tasks: [
+    { id: 'k', source: 'kernel', dispatchId: 'second' },
+    { id: 'session:w', source: 'session', sessionAddress: 'orca_session_id:direct' }
+  ] }] as CanvasProject[]
+  try {
+    const db = new DatabaseSync(file)
+    try {
+      db.exec(`CREATE TABLE agent_session_records(session_id TEXT PRIMARY KEY,record_json TEXT);
+        CREATE TABLE proxy_request_logs(request_id TEXT, session_id TEXT, data_source TEXT, created_at INTEGER,
+          input_tokens INTEGER,output_tokens INTEGER,cache_read_tokens INTEGER);
+        INSERT INTO proxy_request_logs VALUES ('a','thread','codex_session',${now / 1000},100,20,80)`)
+      const save = db.prepare('INSERT INTO agent_session_records VALUES (?,?)')
+      const record = JSON.stringify({ options: { serviceTier: 'priority' }, location: { workspaceId: 'w' },
+        providerHandleChain: ['codex', 'codex', 'claude'].map(provider => ({
+          handle: { provider, threadId: provider === 'codex' ? 'thread' : 'ignored' }
+        })) })
+      save.run('direct', record)
+      save.run('other', record)
+      const links = await sessionBindings(file, trees, [...workers, workers[0]])
+      assert.equal(links.length, 3)
+      assert.equal(summarize(lanes, links, [r], now).unassigned.today, 120)
+      const u = summarize(lanes, links, [{ ...r, tier: 'fast' }, { ...r, id: 'next' }], now, {}, false, history.dispatches)
+      assert.equal(u.projects[0].tasks.length, 1)
+      assert.equal(u.projects[0].tasks[0].id, 'k')
+      assert.equal(u.total.fast, 1)
+      assert.equal(u.total.setting, 1)
+      const read = tokenReader(file, join(dir, 'missing'), { file, workers: async () => workers })
+      const old = await read(lanes, trees, now, history.dispatches)
+      assert.equal(old?.total.fast, 0)
+      assert.equal(old?.total.setting, 1)
+      assert.equal(old?.projects[0].stats.today, 120)
+      const shared = await sessionBindings(file, [{ worktreeId: 'w', agents: [{ orcaSessionId: 'direct' }, { orcaSessionId: 'other' }] }], [])
+      assert.equal(summarize(lanes, shared, [r], now).unassigned.today, 120)
+      assert.equal((await sessionBindings(file, [{ ...trees[0], worktreeId: 'wrong' }], [])).length, 0)
+      db.exec('DROP TABLE agent_session_records')
+      const degraded = await read(lanes, trees, now + 60000)
+      assert.equal(degraded?.mappingLimited, true)
+      assert.equal(degraded?.unassigned.today, 120)
+    } finally { db.close() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

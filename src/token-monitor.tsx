@@ -19,7 +19,7 @@ export function TokenMonitor({ state }: { state?: CanvasState & UsageState }) {
       <h3>Token 用量 <small>只读 · 不代表实际额度</small></h3>
       {!u ? '本地用量源暂不可用' : <>
         <p>CC Switch · {new Date(u.at).toLocaleTimeString('zh-CN')} 更新
-          {u.partial && <em>仅部分记录</em>}</p>
+          {u.partial && <em>仅部分记录</em>}{u.mappingLimited && <em>会话映射受限</em>}</p>
         {!u.total.today && !u.total.rolling ? '暂无请求记录' : <>
           <div className="usageRow"><span>项目 / 任务</span><span>今日</span><span>近 24 小时</span><span>缓存率</span></div>
           <UsageRow name="全部请求" stats={u.total}/>

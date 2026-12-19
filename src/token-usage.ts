@@ -7,7 +7,7 @@ export type RequestUsage = {
 }
 export type Binding = {
   session: string; task?: string; dispatch?: string; address?: string; fastSetting?: boolean
-  from?: number; until?: number
+  from?: number; until?: number; origin?: string
 }
 export type Limits = { budget?: number; context?: number; growth?: number }
 function counters() {
@@ -16,13 +16,13 @@ function counters() {
 }
 type Stats = ReturnType<typeof counters>
 export type Usage = {
-  at: number; partial: boolean; total: Stats; unassigned: Stats
+  at: number; partial: boolean; mappingLimited?: boolean; total: Stats; unassigned: Stats
   projects: { id: string; stats: Stats; tasks: { id: string; stats: Stats }[] }[]
 }
 export type UsageState = { usage?: Usage }
 
 export function agentBindings(trees: Row[]): Binding[] {
-  return trees.flatMap(tree => rows(tree.agents).map(agent => ({
+  return trees.flatMap(tree => rows(tree.agents).filter(a => !a.agentType || a.agentType === 'codex').map(agent => ({
     session: str(agent.codexThreadId) || str(agent.providerSessionId) || str(agent.codexSessionId),
     address: str(agent.address) || (agent.orcaSessionId ? 'orca_session_id:' + str(agent.orcaSessionId) : ''),
     dispatch: str(agent.dispatchId), task: str(agent.taskId),
@@ -31,7 +31,7 @@ export function agentBindings(trees: Row[]): Binding[] {
 }
 
 export function summarize(projects: CanvasProject[], bindings: Binding[], requests: RequestUsage[],
-  now: number, limits: Limits = {}, partial = false): Usage {
+  now: number, limits: Limits = {}, partial = false, dispatches?: Map<string, Set<string>>): Usage {
   const midnight = new Date(now).setHours(0, 0, 0, 0)
   const total = counters(), unassigned = counters()
   const groups = projects.map(p => ({ id: p.id, stats: counters(),
@@ -47,9 +47,10 @@ export function summarize(projects: CanvasProject[], bindings: Binding[], reques
     }
     add('t', t.id)
     add('d', t.dispatchId)
+    if (t.source === 'kernel') dispatches?.get(t.id)?.forEach(id => add('d', id))
     t.workers?.forEach(w => add('d', w.dispatchId))
     // Kernel worktree selection can use prompt fragments. Require task or dispatch evidence there.
-    if (t.source !== 'kernel') add('a', t.sessionAddress)
+    if (t.source === 'session' || !t.source) add('a', t.sessionAddress)
   }))
   const links = new Map<string, Binding[]>()
   for (const b of bindings) {
@@ -69,17 +70,31 @@ export function summarize(projects: CanvasProject[], bindings: Binding[], reques
       || r.cached > r.input) { partial = true; continue }
     seen.add(r.id)
     const candidates = new Set<Owner | null>()
-    let setting = false
+    const direct = new Set<Owner | null>()
+    const origins = new Set<string>()
+    const claims = new Set<string>()
+    let missingClaim = false, setting = false
     const matches = links.get(r.session) ?? []
     if (matches.length > 32) partial = true
     for (const b of matches.length > 32 ? [] : matches) {
       if (r.at < (b.from ?? 0) || r.at >= (b.until ?? Infinity)) continue
+      if (b.origin) origins.add(b.origin)
+      if (b.origin && (b.task || b.dispatch)) {
+        claims.add(b.task || b.dispatch!)
+        if (!index.has('t' + b.task) && !index.has('d' + b.dispatch)) missingClaim = true
+      }
       setting ||= b.fastSetting === true
       for (const key of ['t' + (b.task || ''), 'd' + (b.dispatch || ''), 'a' + (b.address || '')]) {
-        if (index.has(key)) candidates.add(index.get(key)!)
+        if (index.has(key)) {
+          const matches = key.startsWith('a') && b.origin ? direct : candidates
+          matches.add(index.get(key)!)
+        }
       }
     }
-    const owner = candidates.size === 1 ? candidates.values().next().value : null
+    // Exact task/dispatch evidence supersedes the workspace's direct-session mirror.
+    const resolved = candidates.size ? candidates : direct
+    const reused = origins.size > 1 || (claims.size > 1 && missingClaim)
+    const owner = !reused && resolved.size === 1 ? resolved.values().next().value : null
     const tokens = r.input + r.output
     for (const c of owner ? [total, owner.project, owner.task] : [total, unassigned]) {
       if (r.at >= midnight) c.today += tokens

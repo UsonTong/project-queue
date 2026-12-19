@@ -1,6 +1,7 @@
 // @ts-ignore Node built-in provided by the trusted worker
 import { readFileSync, statSync } from 'node:fs'
 import type { CanvasProject } from './protocol'
+import { sessionBindings, type SessionSource } from './token-sessions.ts'
 import type { Row } from './queue-core'
 import { agentBindings, day, summarize, type Binding, type Limits, type RequestUsage, type Usage } from './token-usage.ts'
 
@@ -8,11 +9,11 @@ const cap = 20000
 type Options = Limits & { bindings?: Binding[] }
 type RecordRow = RequestUsage & { seq: number }
 
-export function tokenReader(file: string, optionsFile: string) {
+export function tokenReader(file: string, optionsFile: string, source?: SessionSource) {
   let last = -Infinity, reset = -Infinity, cursor = 0, partial = false
   let events: RecordRow[] = []
   let cached: Usage | undefined
-  return async (projects: CanvasProject[], trees: Row[], now: number) => {
+  return async (projects: CanvasProject[], trees: Row[], now: number, dispatches?: Map<string, Set<string>>) => {
     if (now >= last && now - last < 60000 && new Date(now).getDate() === new Date(last).getDate()) return cached
     last = now
     try {
@@ -51,7 +52,16 @@ export function tokenReader(file: string, optionsFile: string) {
         events = events.filter(r => r.at >= floor)
         if (events.length > cap) { partial = true; events.length = cap }
       } finally { db.close() }
-      cached = summarize(projects, [...agentBindings(trees), ...(options.bindings ?? [])], events, now, options, partial)
+      const bindings = agentBindings(trees)
+      let degraded = false
+      if (source) {
+        const workers = trees.length && events.length
+          ? await source.workers().catch(() => { degraded = true; return [] }) : []
+        try { if (events.length) bindings.push(...await sessionBindings(source.file, trees, workers)) }
+        catch { degraded = true }
+      }
+      cached = summarize(projects, [...bindings, ...(options.bindings ?? [])], events, now, options, partial, dispatches)
+      if (degraded) cached.mappingLimited = true
     } catch {
       cached = undefined
       reset = -Infinity
