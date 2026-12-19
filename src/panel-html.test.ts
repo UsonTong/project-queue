@@ -7,13 +7,51 @@ import { fileURLToPath } from 'node:url'
 // @ts-ignore Node built-in
 import { runInNewContext } from 'node:vm'
 import { assert as orcaAssert, test } from 'orca/testing'
-import { formatKernelDecisionContext } from './queue-core'
+import { aggregate, currentView, emptySources, formatKernelDecisionContext, localState } from './queue-core'
 
 // Orca re-exports node:assert/strict but declares only a subset of its methods.
 type PanelAssert = typeof orcaAssert & { doesNotMatch(value: string, pattern: RegExp): void }
 const assert: PanelAssert = orcaAssert as PanelAssert
 
 const htmlPath = join(fileURLToPath(new URL('.', import.meta.url)), 'panel.html')
+
+test('Bot 技术卡默认不渲染，展开后台显示折叠行，普通卡中文选项发回原文', async () => {
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const items = [
+    { number: 295, status: 'needs_you', title: '测试入口 run.ts 要改吗？' },
+    { number: 301, status: 'needs_you', title: '发布时间', question: '继续吗？\n- 等 review 结束\n- 直接发布' }
+  ]
+  const { snapshot } = aggregate({ ...emptySources(), items }, localState(), 5000, () => true, '项目')
+  const state = currentView(snapshot, { tab: 'queue' })
+  const root = { innerHTML: '' }
+  let click!: (event: Record<string, unknown>) => void
+  let answer = ''
+  const panel = runInNewContext(script + '\n({ loadView });', {
+    document: {
+      addEventListener(name: string, fn: typeof click) { if (name === 'click') click = fn },
+      getElementById: (id: string) => id === 'app' ? root : null
+    },
+    window: { orca: { on() {}, plugin: { on() {}, request: async (name: string, input: { responseText: string }) => {
+      if (name === 'queue.respond') answer = input.responseText
+      return state
+    } } } },
+    setInterval() {}
+  })
+  await panel.loadView()
+  assert.doesNotMatch(root.innerHTML, /run\.ts|#295/)
+  assert.match(root.innerHTML, /后台处理中 1/)
+  assert.match(root.innerHTML, /class="opt-lbl">等审查结束</)
+  assert.match(root.innerHTML, /查看技术细节[\s\S]*等 review 结束/)
+  const press = (dataset: Record<string, string>) => click({
+    target: { closest: (s: string) => s === '[data-act]' ? { dataset } : null }
+  })
+  press({ act: 'toggle-bg-repair' })
+  assert.match(root.innerHTML, /<details class="bg-repair-card bg-repair-bot">\s*<summary[^>]*>后台处理中 · 其他 \/ 未归类<\/summary>[\s\S]*run\.ts[\s\S]*data-act="takeover-bg-repair"[\s\S]*<\/details>/)
+  press({ act: 'choose', num: '301', opt: '0' })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(answer, '等 review 结束')
+})
 
 test('内核连接胶囊、来源与决策内容在单卡和总账视图中正确渲染', async () => {
   const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
