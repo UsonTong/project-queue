@@ -1,3 +1,4 @@
+import { tokenReader } from './token-reader.ts'
 import type { PluginPanelEvents, PluginRequests, PluginRequestInput, PluginRequestOutput } from 'orca/host'
 import type { OrcaWorkerApi, Disposable, PanelRequestContext } from 'orca/worker'
 // Orca supplies the Node runtime. Its generated author typings omit Node modules.
@@ -36,6 +37,7 @@ type ModelConfigResult = { config: ModelConfig; warning?: string }
 type CatalogLoader = (cached: ModelCatalog | null) => Promise<ModelCatalog>
 type BotLaunchLoader = (botName: string) => Promise<BotLaunch | null>
 type WorkerConfig = {
+  usageReader?: (runBackground: Execute) => ReturnType<typeof tokenReader>
   botMetaLoader?: (botName: string) => BotLayerInfo
   modelConfigLoader?: (botName: string) => ModelConfigResult
   modelConfigSaver?: (botName: string, config: ModelConfig) => void
@@ -332,10 +334,11 @@ export function createWorker(
   readConfig: ConfigLoader = loadProjectConfig,
   writeStage: StageSaver = saveProjectStage,
   writeArchived: ArchiveSaver = saveProjectArchived,
-  { botMetaLoader = loadBotMeta, modelConfigLoader = loadModelConfig, modelConfigSaver = saveModelConfig, kernelFetch,
+  { usageReader, botMetaLoader = loadBotMeta, modelConfigLoader = loadModelConfig, modelConfigSaver = saveModelConfig, kernelFetch,
     catalogLoader = loadOrcaCatalog, botLaunchLoader = loadBotLaunch }: WorkerConfig = {}
 ) {
   const run = limitCli(executeCommand)
+  const readUsage = usageReader?.(args => run(args, true))
   // Polling and stall scans can occupy both read slots for an entire panel RPC.
   const deliver = limitCli(executeCommand)
   const subscriptions: Disposable[] = []
@@ -1263,6 +1266,12 @@ export function createWorker(
         return utItemsCache
       })().finally(() => { utItemsLoading = undefined })
       return utItemsLoading
+    }
+    async function withUsage(result: CanvasState | Promise<CanvasState>) {
+      const state = await result
+      if (!readUsage) return state
+      const trees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
+      return { ...state, usage: await readUsage(state.projects, trees, clock(), history.dispatches, source.repos) }
     }
     function buildCanvas(data: KernelLedger, at: number, includeProbes: boolean, error?: string, collisions: CanvasCollision[] = canvasCollisions): CanvasState {
       const frontItems = source.items.filter(item => belongsTo(item, bot) === bot)
@@ -2254,12 +2263,12 @@ export function createWorker(
       handlePanel('canvas.getState', input => {
         const includeProbes = input?.includeProbes === true
         if (canvas && clock() - canvas.syncedAt < 3000) {
-          return canvasIncludeProbes === includeProbes || !canvasLedger
-            ? canvas : buildCanvas(canvasLedger, canvas.syncedAt, includeProbes, canvasError)
+          return withUsage(canvasIncludeProbes === includeProbes || !canvasLedger
+            ? canvas : buildCanvas(canvasLedger, canvas.syncedAt, includeProbes, canvasError))
         }
-        return refreshCanvas(includeProbes)
+        return withUsage(refreshCanvas(includeProbes))
       }),
-      handlePanel('canvas.refresh', input => refreshCanvas(input?.includeProbes === true, true)),
+      handlePanel('canvas.refresh', input => withUsage(refreshCanvas(input?.includeProbes === true, true))),
       handlePanel('canvas.taskAction', taskAction),
       handlePanel('canvas.setConcurrency', setConcurrency),
       handlePanel('canvas.batchDispatch', batchDispatch),
@@ -2460,7 +2469,19 @@ export function createWorker(
 
 let live: ReturnType<typeof createWorker> | undefined
 export default function activate(orca: OrcaWorkerApi) {
-  live = createWorker()
+  const usageCommand = executeWithin(2500)
+  const usageRepos = ['repo', 'list', '--json']
+  const local: Execute = args => args === usageRepos || (args[0] === 'orchestration' && args[1] === 'worker-list')
+    ? usageCommand(args) : execute(args)
+  live = createWorker(local, Date.now, loadProjectConfig, saveProjectStage, saveProjectArchived, {
+    usageReader: run => tokenReader(join(homedir(), '.cc-switch', 'cc-switch.db'), join(homedir(), '.orca', 'project-queue-usage.json'), {
+      file: join(orcaDataDir(), 'agent-session-domain.db'),
+      repos: async () => rows((await run(usageRepos)).repos),
+      workers: async () => rows((await run([
+        'orchestration', 'worker-list', '--limit', '100', '--full', '--json'
+      ])).workers)
+    })
+  })
   return live.default(orca)
 }
 export function deactivate() { live?.deactivate(); live = undefined }
