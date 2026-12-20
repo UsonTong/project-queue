@@ -6,7 +6,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 // @ts-ignore Node built-in
 import { randomUUID } from 'node:crypto'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, mockHost, mountWorker as mountRawWorker, test } from 'orca/testing'
+
+async function mountWorker<T extends Parameters<typeof mountRawWorker>[0]>(
+  worker: T & { whenInitialRefreshDone?: () => Promise<unknown> },
+  options?: Parameters<typeof mountRawWorker>[1]
+) {
+  const mounted = await mountRawWorker(worker, options)
+  await worker.whenInitialRefreshDone?.()
+  return mounted
+}
 import { botTechnicalFeatures as technicalFeatures } from './review-card'
 import { aggregate, classifyKernelEnvFault, cleanGoalTitle, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources, formatKernelDecisionContext, formatKernelDecisionQuestion, inferOptionConsequence, localState, parseProjectConfig, parseProjectGroups, parseQuestion } from './queue-core'
 import type { Row } from './queue-core'
@@ -612,10 +621,11 @@ function createTestWorker(run: NonNullable<WorkerArgs[0]>, {
   modelConfigSaver = () => { throw new Error('测试需要注入模型配置写入器') },
   kernelFetch = async () => { throw new Error('测试需要注入内核连接') },
   catalogLoader = async () => ({ agents: [], synced: true, fetchedAt: 0 }),
-  botLaunchLoader = async () => null
+  botLaunchLoader = async () => null,
+  worktreeTimeoutMs
 }: TestWorkerOptions = {}) {
   return createWorker(run, clock, readConfig, writeStage, writeArchived,
-    { botMetaLoader, modelConfigLoader, modelConfigSaver, kernelFetch, catalogLoader, botLaunchLoader })
+    { botMetaLoader, modelConfigLoader, modelConfigSaver, kernelFetch, catalogLoader, botLaunchLoader, worktreeTimeoutMs })
 }
 
 test('识别决策、验收、Grill 盘点与盘清确认四类卡片并提取推荐项', () => {
@@ -3313,5 +3323,111 @@ test('UT-351 即时推送、唤醒触发(兼容404)、WS重连、强制绕过tok
     await w.deactivate()
     assert.ok(wsInstances.every(inst => inst.closed || inst !== wsInstances.at(-1)) || wsInstances.at(-1)?.closed)
     kernel.cleanup()
+  }
+})
+
+test('activate 立即注册处理器并返回，不被慢 refresh 或慢 worktree ps 阻塞，且接口即时可用', async () => {
+  let releaseCli!: () => void
+  const hang = new Promise<void>(resolve => { releaseCli = resolve })
+  const kernel = fakeKernel()
+  const customFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url.includes('/api/analytics/usage')) {
+      return new Response(JSON.stringify({
+        summary: { runs: 2, tasks: 1, failures: 0, inputTokens: 1000, cacheReadTokens: 200, uncachedInputTokens: 800, outputTokens: 300, totalTokens: 1300, cacheHitRate: 0.2 },
+        byStage: [{ stage: 'coding', runs: 2, totalTokens: 1300, tokenShare: 1 }],
+        byRole: [],
+        byModel: [],
+        byProject: [],
+        topTasks: [],
+        anomalies: []
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return kernel.fetcher(input, init)
+  }
+  const worker = createTestWorker(async args => {
+    if (args[0] === 'worktree' || args[0] === 'repo' || args[0] === 'bot') {
+      await hang
+    }
+    return emptySources()
+  }, { kernelFetch: customFetch, worktreeTimeoutMs: 40 })
+  const startedAt = Date.now()
+  const w = await mountRawWorker(worker, { host: mockHost({ settings: kernel.settings }) })
+  const elapsedMs = Date.now() - startedAt
+  try {
+    assert.ok(elapsedMs < 300, `activate 应在后台异步刷新而不阻塞，实际耗时 ${elapsedMs}ms`)
+    const state = await w.request('queue.getState')
+    assert.equal(state.activeCount, 0)
+    const analytics = await w.request('canvas.getUsageAnalytics')
+    assert.equal(analytics.supported, true)
+    assert.equal(analytics.summary?.totalTokens, 1300)
+    assert.ok(!/costUsd|costCny|cost_usd|cost_cny|costShare|pricing/i.test(JSON.stringify(analytics)))
+  } finally {
+    releaseCli()
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
+test('慢或失败的 worktree ps 静默降级为缓存/空列表，不拖垮刷新且不让底栏误报同步异常', async () => {
+  let worktreeMode: 'ok' | 'slow' | 'error' = 'ok'
+  let releaseSlow!: () => void
+  const slowGate = new Promise<void>(resolve => { releaseSlow = resolve })
+  const cachedRow = {
+    id: 'repo-1::wt-1',
+    worktreeId: 'repo-1::wt-1',
+    repoId: 'repo-1',
+    displayName: 'wt-1',
+    branch: 'feat/demo',
+    workspaceKind: 'git',
+    agents: [{ agentType: 'Codex', state: 'working', taskTitle: '处理中' }]
+  }
+  let now = 100_000
+  const worker = createTestWorker(async args => {
+    if (args[0] === 'worktree') {
+      if (worktreeMode === 'ok') return { worktrees: [cachedRow] }
+      if (worktreeMode === 'slow') {
+        await slowGate
+        return { worktrees: [cachedRow] }
+      }
+      throw new Error('worktree ps timed out')
+    }
+    if (args[0] === 'repo') return { repos: [{ id: 'repo-1', kind: 'git', path: '/repos/demo', displayName: 'demo' }] }
+    if (args[1] === 'chats') return { chats: [{ home: true, id: 'front-home' }] }
+    return { items: [] }
+  }, { clock: () => now, worktreeTimeoutMs: 40 })
+  const w = await mountWorker(worker, { host: mockHost({ settings: { dataSourceMode: 'bots' } }) })
+  try {
+    const initial = await w.request('queue.getState', { tab: 'projects' })
+    assert.equal(initial.warnings.length, 0)
+    assert.equal(initial.projects[0]?.activeWorkers.length, 1)
+
+    // Slow worktree ps times out softly, keeps cached worktrees, zero warnings, status bar stays 已清空
+    worktreeMode = 'slow'
+    const slowStart = Date.now()
+    await w.request('queue.refresh')
+    assert.ok(Date.now() - slowStart < 500)
+    const afterSlow = await w.request('queue.getState', { tab: 'projects' })
+    assert.equal(afterSlow.warnings.length, 0)
+    assert.equal(afterSlow.projects[0]?.activeWorkers.length, 1)
+    assert.deepEqual(w.host.callsOf('statusBar.update').at(-1), {
+      id: 'queue-status', text: '已清空', icon: 'check', tone: 'success'
+    })
+
+    // Advance past cooldown and test throwing worktree ps: still degrades silently with cache & no 同步异常
+    releaseSlow()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    now += 35_000
+    worktreeMode = 'error'
+    await w.request('queue.refresh')
+    const afterError = await w.request('queue.getState', { tab: 'projects' })
+    assert.equal(afterError.warnings.length, 0)
+    assert.equal(afterError.projects[0]?.activeWorkers.length, 1)
+    assert.deepEqual(w.host.callsOf('statusBar.update').at(-1), {
+      id: 'queue-status', text: '已清空', icon: 'check', tone: 'success'
+    })
+  } finally {
+    releaseSlow()
+    await w.deactivate()
   }
 })

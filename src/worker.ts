@@ -55,8 +55,11 @@ type WorkerConfig = {
   catalogLoader?: CatalogLoader
   botLaunchLoader?: BotLaunchLoader
   usageReportDir?: string
+  worktreeTimeoutMs?: number
 }
 const DEFAULT_USAGE_REPORT_DIR = 'C:\\Users\\SC990785\\Documents\\UT\\归档\\token-reports'
+const WORKTREE_QUERY_TIMEOUT_MS = 4000
+const WORKTREE_FAILURE_COOLDOWN_MS = 30000
 const WS_RETRY_BASE_MS = 1000
 const WS_RETRY_MAX_MS = 30000
 const WS_EVENT_DEBOUNCE_MS = 150
@@ -280,7 +283,13 @@ function limitCli(executeCommand: Execute): (args: string[], lowPriority?: boole
   }
 }
 
-async function loadSources(run: Execute, frontBot: string, managerBot: string | null, previous: Sources) {
+async function loadSources(
+  run: Execute,
+  frontBot: string,
+  managerBot: string | null,
+  previous: Sources,
+  loadWorktrees?: (fallback: Row[]) => Promise<Row[]>
+) {
   const warnings: string[] = []
   let itemsComplete = true
   let managerMissing = false
@@ -316,7 +325,9 @@ async function loadSources(run: Execute, frontBot: string, managerBot: string | 
   const bots = managerBot ? [frontBot, managerBot] : [frontBot]
   const [repos, worktrees, botSources] = await Promise.all([
     load('repos', '仓库', ['repo', 'list', '--json']),
-    load('worktrees', '工作区', ['worktree', 'ps', '--since', '24h', '--limit', '100', '--json']),
+    loadWorktrees
+      ? loadWorktrees(previous.worktrees)
+      : load('worktrees', '工作区', ['worktree', 'ps', '--since', '24h', '--limit', '100', '--json']),
     Promise.all(bots.map(async bot => {
       const prefix = managerBot ? bot + ' · ' : ''
       const [items, chats] = await Promise.all([
@@ -362,7 +373,8 @@ export function createWorker(
   writeStage: StageSaver = saveProjectStage,
   writeArchived: ArchiveSaver = saveProjectArchived,
   { usageReader, botMetaLoader = loadBotMeta, modelConfigLoader = loadModelConfig, modelConfigSaver = saveModelConfig, kernelFetch,
-    wsFactory, catalogLoader = loadOrcaCatalog, botLaunchLoader = loadBotLaunch, usageReportDir = DEFAULT_USAGE_REPORT_DIR }: WorkerConfig = {}
+    wsFactory, catalogLoader = loadOrcaCatalog, botLaunchLoader = loadBotLaunch, usageReportDir = DEFAULT_USAGE_REPORT_DIR,
+    worktreeTimeoutMs = WORKTREE_QUERY_TIMEOUT_MS }: WorkerConfig = {}
 ) {
   const run = limitCli(executeCommand)
   const readUsage = usageReader?.(args => run(args, true))
@@ -374,6 +386,7 @@ export function createWorker(
   let debounce: ReturnType<typeof setTimeout> | undefined
   let afterAction: ReturnType<typeof setTimeout> | undefined
   let stopped = false, chain: Promise<unknown> = Promise.resolve()
+  let initialRefresh: Promise<unknown> = Promise.resolve()
   function serialize<T>(fn: () => Promise<T>) {
     const next = chain.then(() => { if (stopped) throw new Error('队列已关闭'); return fn() })
     chain = next.catch(() => {})
@@ -857,7 +870,7 @@ export function createWorker(
         return
       }
       const manager = separateManager()
-      const loaded = await loadSources(run, bot, manager, source)
+      const loaded = await loadSources(run, bot, manager, source, fallback => fetchWorktrees({ respectTtl: false, force: false, fallback }))
       if (loaded.managerMissing && manager) {
         absentManagers.add(manager)
         botLayers = botLayers.slice(0, 1)
@@ -1413,32 +1426,68 @@ export function createWorker(
     let utItemsLoading: Promise<Row[]> | undefined
     let canvasWorktreesCache: Row[] = []
     let canvasWorktreesFetchedAt = 0
+    let canvasWorktreesFailedAt = 0
     let canvasWorktreesLoading: Promise<Row[]> | undefined
     function invalidateCanvas() {
       canvas = reading = canvasClient = canvasLedger = canvasLimits = canvasError = undefined
       canvasCollisions = []
       history = new CanvasHistory()
     }
-    async function loadCanvasWorktrees(force = false): Promise<Row[]> {
+    async function fetchWorktrees({
+      respectTtl = true,
+      force = false,
+      fallback = source.worktrees
+    }: { respectTtl?: boolean; force?: boolean; fallback?: Row[] } = {}): Promise<Row[]> {
       if (simulated) return source.worktrees
+      const cached = () => canvasWorktreesCache.length ? canvasWorktreesCache : fallback
       const now = clock()
-      if (!force && canvasWorktreesFetchedAt && now - canvasWorktreesFetchedAt < WORKTREE_CACHE_TTL_MS) {
-        return canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
+      if (!force && respectTtl && canvasWorktreesFetchedAt && now - canvasWorktreesFetchedAt < WORKTREE_CACHE_TTL_MS) {
+        return cached()
       }
-      if (canvasWorktreesLoading) return canvasWorktreesLoading
-      canvasWorktreesLoading = (async () => {
-        try {
-          const result = await run(['worktree', 'ps', '--since', '24h', '--limit', '100', '--json'], true)
-          if (Array.isArray(result.worktrees)) {
-            canvasWorktreesCache = rows(result.worktrees)
-            canvasWorktreesFetchedAt = clock()
-          }
-        } catch {
-          // Fall back silently to previous cache or source.worktrees.
-        }
-        return canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
-      })().finally(() => { canvasWorktreesLoading = undefined })
-      return canvasWorktreesLoading
+      if (!force && canvasWorktreesFailedAt && now - canvasWorktreesFailedAt < WORKTREE_FAILURE_COOLDOWN_MS) {
+        return cached()
+      }
+      if (!canvasWorktreesLoading) {
+        const pending = run(['worktree', 'ps', '--since', '24h', '--limit', '100', '--json'], true)
+          .then(result => {
+            if (Array.isArray(result.worktrees)) {
+              canvasWorktreesCache = rows(result.worktrees)
+              canvasWorktreesFetchedAt = clock()
+              canvasWorktreesFailedAt = 0
+              if (source.worktrees !== canvasWorktreesCache) source = { ...source, worktrees: canvasWorktreesCache }
+              return canvasWorktreesCache
+            }
+            canvasWorktreesFailedAt = clock()
+            return cached()
+          })
+          .catch(() => {
+            canvasWorktreesFailedAt = clock()
+            return cached()
+          })
+          .finally(() => {
+            if (canvasWorktreesLoading === pending) canvasWorktreesLoading = undefined
+          })
+        canvasWorktreesLoading = pending
+      }
+      const inflight = canvasWorktreesLoading
+      if (!(worktreeTimeoutMs > 0)) return inflight
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timedOut = new Promise<Row[]>(resolve => {
+        timer = setTimeout(() => {
+          canvasWorktreesFailedAt = clock()
+          resolve(cached())
+        }, worktreeTimeoutMs)
+        const maybeTimer = timer as { unref?: () => void }
+        maybeTimer.unref?.()
+      })
+      try {
+        return await Promise.race([inflight, timedOut])
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    function loadCanvasWorktrees(force = false): Promise<Row[]> {
+      return fetchWorktrees({ respectTtl: true, force, fallback: source.worktrees })
     }
     async function loadCanvasUtItems(force = false): Promise<Row[]> {
       if (simulated || mode === 'kernel') return utItemsCache
@@ -2611,7 +2660,26 @@ export function createWorker(
       return { message, opened, focused }
     }
 
-    await refresh()
+    loadLayerConfig()
+    if (!simulated) applyProjectGroupsConfig()
+    const { snapshot: initialSnapshot } = aggregate(
+      source, state, clock(),
+      simulated ? path => Array.isArray(fixture.rules) && fixture.rules.includes(path) : hasRules,
+      bot, itemsComplete, projectGroups, projectStages, staleDays, projectArchived,
+      { botLayers, modelConfig, useBots: mode !== 'kernel', watchdogRunning: false }
+    )
+    initialSnapshot.initialTab = initialTab
+    initialSnapshot.warnings = modelWarning ? [modelWarning] : []
+    initialSnapshot.modelCatalog = catalog
+    initialSnapshot.stallReport = stallReport
+    initialSnapshot.modelIssues = findModelIssues(modelConfig, catalog)
+    initialSnapshot.layerEngines = botLayers.map((layer): LayerEngine =>
+      !layer.exists ? describeEngine(layer.name, layer.agent, null, '待创建', catalog)
+        : describeEngine(layer.name, layer.agent, null, '正在读取', catalog)
+    )
+    initialSnapshot.revision = 0
+    snapshot = initialSnapshot
+
     if (stopped) return
     subscriptions.push(
       handlePanel('canvas.getState', input => {
@@ -2831,20 +2899,29 @@ export function createWorker(
       })
     )
     schedule(prefs.refreshSeconds)
-    if (!simulated) {
+    if (simulated) {
+      initialRefresh = refresh()
+      await initialRefresh
+    } else {
+      initialRefresh = refresh()
+      void initialRefresh.catch(error => { if (!stopped) orca.log('初始同步失败：' + errorText(error)) })
       stallPoll = setInterval(scanStalls, STALL_INTERVAL)
       scanStalls()
     }
   }
-  return { default: activate, deactivate }
+  return { default: activate, deactivate, whenInitialRefreshDone: () => initialRefresh.catch(() => {}) }
 }
 
 let live: ReturnType<typeof createWorker> | undefined
 export default function activate(orca: OrcaWorkerApi) {
   const usageCommand = executeWithin(2500)
+  const worktreeCommand = executeWithin(WORKTREE_QUERY_TIMEOUT_MS)
   const usageRepos = ['repo', 'list', '--json']
   const local: Execute = args => args === usageRepos || (args[0] === 'orchestration' && args[1] === 'worker-list')
-    ? usageCommand(args) : execute(args)
+    ? usageCommand(args)
+    : args[0] === 'worktree' && (args[1] === 'ps' || args[1] === 'list')
+    ? worktreeCommand(args)
+    : execute(args)
   live = createWorker(local, Date.now, loadProjectConfig, saveProjectStage, saveProjectArchived, {
     usageReader: run => tokenReader(join(homedir(), '.cc-switch', 'cc-switch.db'), join(homedir(), '.orca', 'project-queue-usage.json'), {
       file: join(orcaDataDir(), 'agent-session-domain.db'),
