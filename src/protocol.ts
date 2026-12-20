@@ -115,6 +115,7 @@ export type Project = {
   kernelProjectIds?: string[]
   botProjectName?: string
   ledgerArchived?: boolean
+  isHiddenOrTest?: boolean
 }
 
 export type ModelSpec = { agent: string; model: string; effort: string }
@@ -231,7 +232,7 @@ export type SetStage = ProjectReference & { stage: string }
 export type SetArchived = ProjectReference & { archived: boolean }
 
 export type QueueUpdate = { revision: number; activeCount: number }
-export type ViewRequest = { tab?: TabId; page?: number; query?: string; status?: string }
+export type ViewRequest = { tab?: TabId; page?: number; query?: string; status?: string; includeHidden?: boolean }
 export type ProjectCounts = {
   total: number
   needsYou: number
@@ -250,6 +251,10 @@ export type QueueView = Snapshot & QueueUpdate & {
   archivedProjects: Project[]
   backgroundRepair: QueueCard[]
   backgroundRepairCount: number
+  sunkQueue?: QueueCard[]
+  duplicateQueue?: Record<string, QueueCard[]>
+  hiddenProjectsCount?: number
+  hiddenQueueCount?: number
 }
 
 type Change<T> = { input: T; output: QueueUpdate }
@@ -433,12 +438,15 @@ export type CanvasState = {
   collisions?: CanvasCollision[]
   totals: { running: number; queued: number; delivered: number; decisions: number; stalled?: number }
   hiddenProbes?: number
+  hiddenProjects?: number
   schedulerLimits?: SchedulerLimits
+  modelIssues?: ModelIssue[]
+  modelWarnings?: string[]
 }
 
-export type CanvasStateRequest = { includeProbes?: boolean; forceUsage?: boolean } | undefined
+export type CanvasStateRequest = { includeProbes?: boolean; includeHidden?: boolean; forceUsage?: boolean } | undefined
 export type CanvasUpdatedEvent = { reason: string; at: number; policy?: CanvasPolicy }
-export type CanvasOpenQueueRequest = { decisionId?: string; itemNumber?: number; botName?: string } | undefined
+export type CanvasOpenQueueRequest = { decisionId?: string; itemNumber?: number; botName?: string; tab?: TabId } | undefined
 export type CanvasSetConcurrencyRequest = { projectId: string; maxConcurrency: number }
 export type CanvasSetConcurrencyResult = { projectId: string; previousMaxConcurrency: number; maxConcurrency: number; message: string }
 export type CanvasBatchDispatchRequest = {
@@ -805,7 +813,7 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'queue.updated': QueueUpdate
-    'queue.focus': { decisionId?: string }
+    'queue.focus': { decisionId?: string; tab?: TabId }
     'canvas.focusProject': { projectId: string | null }
     'canvas.updated': CanvasUpdatedEvent
   }

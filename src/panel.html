@@ -1304,6 +1304,51 @@ html.light {
   .prow-body { padding-left: 12px }
   .row-hover-btn { opacity: 1; pointer-events: auto }
 }
+.hidden-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+  margin-left: auto;
+  user-select: none;
+}
+.hidden-toggle input { accent-color: var(--blue); margin: 0 }
+.sunk-section {
+  margin-top: 12px;
+  border-top: 1px solid var(--line-soft);
+  padding-top: 10px;
+  display: grid;
+  gap: 8px;
+}
+.sunk-item {
+  display: grid;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line-soft);
+  background: var(--surface);
+  font-size: 12px;
+}
+.sunk-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sunk-item-title { color: var(--fg); font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.dup-fold {
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  padding: 6px 10px;
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--muted);
+}
+.dup-fold summary { cursor: pointer; user-select: none }
+.dup-fold-list { display: grid; gap: 6px; margin-top: 8px }
+.dup-fold-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--fg) }
 </style>
 </head>
 <body>
@@ -1336,6 +1381,8 @@ const ui = {
   filter: 'all',
   query: '',
   showFilter: false,
+  includeHidden: false,
+  showSunk: false,
   page: 0,
   busy: false,
   notice: '',
@@ -1798,6 +1845,7 @@ async function loadView() {
   const id = ++ui.loadId;
   const payload = { page: ui.page, query: ui.query, status: ui.filter };
   if (ui.selectedTab) payload.tab = ui.selectedTab;
+  if (ui.includeHidden) payload.includeHidden = true;
   const res = await request('queue.getState', payload);
   if (id !== ui.loadId) return;
   const prevCount = ui.view ? ui.view.activeCount : 0;
@@ -2033,10 +2081,20 @@ function stallLabel(d) {
   return parts.filter(Boolean).join(' · ');
 }
 
+function isDeadStall(d) {
+  if (!d) return true;
+  if (d.kind === 'expired' || d.expiry?.reason === 'closed-item') return true;
+  const st = String(d.expiry?.status || '').toLowerCase();
+  if (['done', 'cancelled', 'canceled', 'closed'].includes(st)) return true;
+  if (/已结案|已过期/.test(String(d.title || '')) || /已结案|已过期/.test(String(d.lastLine || ''))) return true;
+  return false;
+}
+
 function renderStalls(report) {
-  if (!report?.stalled.length) return '';
-  return `<section class="sec-wrap stall-list"><div class="sec-title"><span>停工任务</span><span class="sec-count">${report.stalled.length}</span></div>
-    <div class="row-list">${report.stalled.map(d => `<div class="stall-item" title="${esc(d.dispatchId)}">
+  const active = (report?.stalled || []).filter(d => !isDeadStall(d));
+  if (!active.length) return '';
+  return `<section class="sec-wrap stall-list"><div class="sec-title"><span>停工任务</span><span class="sec-count">${active.length}</span></div>
+    <div class="row-list">${active.map(d => `<div class="stall-item" title="${esc(d.dispatchId)}">
       <span>${esc(d.title)}</span>
       <span class="meta-txt">${esc(d.project)}</span>
       <span class="meta-txt coral">${esc(stallLabel(d))}</span>
@@ -2051,12 +2109,18 @@ function renderProjectsView(s) {
     { key: 'planned', label: '排队', n: c.planned },
     { key: 'stale', label: '久未动', n: c.stale },
   ];
+  const hiddenCount = Number(s.hiddenProjectsCount || 0);
+  const hiddenToggle = `<label class="hidden-toggle" title="默认隐藏 (hidden)、Temp 临时仓、onboard-live / repo / e2e-sandbox 测试仓及纯冒烟探针">
+    <input type="checkbox" data-act="toggle-hidden" ${ui.includeHidden ? 'checked' : ''}>
+    <span>显示测试/隐藏仓${hiddenCount > 0 ? ` (${hiddenCount})` : ''}</span>
+  </label>`;
 
-  const filterDrawer = (ui.showFilter || ui.filter !== 'all' || ui.query.trim())
+  const filterDrawer = (ui.showFilter || ui.filter !== 'all' || ui.query.trim() || ui.includeHidden)
     ? `<div class="filter-drawer">
         <div class="search-box">${SEARCH}<input class="search-inp" id="proj-search" type="search" value="${esc(ui.query)}" placeholder="搜索项目和阶段"></div>
         <div class="filter-tabs">
           ${filters.map(f => `<button type="button" class="ftab ${ui.filter === f.key ? 'active' : ''}" data-filter="${f.key}"><span>${f.label}</span><span class="n">${f.n}</span></button>`).join('')}
+          ${hiddenToggle}
         </div>
       </div>` : '';
 
@@ -2099,10 +2163,31 @@ function renderProjectsView(s) {
   return `${renderStalls(s.stallReport)}${filterDrawer}${listSections}${pager}${archSection}`;
 }
 
+function cardIdentity(c) {
+  return c.decisionId ? 'kernel:' + c.decisionId : `bot:${c.botName}:${c.number}:${c.eventId}`;
+}
+
+function renderSunkSection(sunk) {
+  if (!Array.isArray(sunk) || !sunk.length) return '';
+  return `<section class="sunk-section">
+    <button type="button" class="arch-toggle" data-act="toggle-sunk-queue">
+      <span>已沉降 / 稍后（超过 3 天未处理）</span><span class="sec-count">${sunk.length}</span>
+    </button>
+    ${ui.showSunk ? `<div class="row-list">${sunk.map(c => `<div class="sunk-item">
+      <div class="sunk-item-top">
+        <span class="sunk-item-title">${esc(c.projectName)} · ${esc(cleanTitle(c.title || c.question))}</span>
+        <span class="meta-txt">${esc(relTime(c.at))}</span>
+      </div>
+      ${c.question ? `<div class="repo-txt">${esc(c.question)}</div>` : ''}
+    </div>`).join('')}</div>` : ''}
+  </section>`;
+}
+
 function renderQueueView(s) {
   const cur = s.activeQueue && s.activeQueue[0];
   const next = s.activeQueue && s.activeQueue[1];
-  if (!cur) return `<div class="empty-block">暂无事项需要你</div>`;
+  const sunk = s.sunkQueue || [];
+  if (!cur) return `<div class="empty-block">暂无事项需要你</div>${renderSunkSection(sunk)}`;
 
   const key = draftKey(cur);
   const draft = ui.drafts[key] || '';
@@ -2236,6 +2321,17 @@ function renderQueueView(s) {
       </div>
     </div>
     ${mainBody}
+    ${(() => {
+      const dups = (s.duplicateQueue && s.duplicateQueue[cardIdentity(cur)]) || [];
+      if (!dups.length) return '';
+      return `<details class="dup-fold">
+        <summary>同项目另有 ${dups.length} 条较旧待办（已自动折叠，优先处理最新）</summary>
+        <div class="dup-fold-list">${dups.map(d => `<div class="dup-fold-item">
+          <span>${esc(cleanTitle(d.title || d.question))}</span>
+          <span class="meta-txt">${esc(relTime(d.at))}</span>
+        </div>`).join('')}</div>
+      </details>`;
+    })()}
     <div class="q-foot">
       <span>${next ? `下一条 · ${esc(next.projectName)}` : '最后一条'}</span>
       <div class="shortcuts">
@@ -2244,6 +2340,7 @@ function renderQueueView(s) {
         ${s.activeCount > 1 ? '<span><span class="kbd">Alt+Shift+S</span>跳过</span>' : ''}
       </div>
     </div>
+    ${renderSunkSection(sunk)}
   </div>`;
 }
 
@@ -2325,6 +2422,17 @@ function suggestedEffortFor(model) {
   return model.efforts[0].value;
 }
 
+const EFFORT_RANK_MAP = { none: 0, off: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6, ultra: 7 };
+function isGeminiModel(modelId) {
+  return /(?:^|\/)gemini-/i.test(String(modelId || '').trim());
+}
+function isEffortSupportedForModel(modelId, effort) {
+  if (!effort || effort === 'default') return true;
+  if (!isGeminiModel(modelId)) return true;
+  const rank = EFFORT_RANK_MAP[String(effort).trim().toLowerCase()];
+  return rank === undefined || rank <= EFFORT_RANK_MAP.high;
+}
+
 function findEffortIssues(cfg) {
   const issues = [];
   if (!cfg || !cfg.roles) return issues;
@@ -2332,6 +2440,19 @@ function findEffortIssues(cfg) {
   const check = (path, label, spec) => {
     if (!spec || !spec.effort || spec.effort === 'default') return;
     const model = catalogModel(spec.agent, spec.model);
+    if (!isEffortSupportedForModel(spec.model, spec.effort)) {
+      issues.push({
+        path,
+        label,
+        agent: spec.agent,
+        model: spec.model,
+        modelLabel: (model && model.label) || spec.model,
+        effort: spec.effort,
+        suggest: 'high',
+        hardBlock: true
+      });
+      return;
+    }
     if (!model || !Array.isArray(model.efforts)) return;
     if (!model.efforts.some(e => e.value === spec.effort)) {
       issues.push({
@@ -2409,7 +2530,8 @@ function modelLabel(agentId, modelId) {
 }
 
 function modelEfforts(agentId, modelId) {
-  return catalogModel(agentId, modelId)?.efforts || [];
+  const list = catalogModel(agentId, modelId)?.efforts || [];
+  return list.filter(e => isEffortSupportedForModel(modelId, e.value));
 }
 
 function effortTitle(agentId, modelId, effortId) {
@@ -2421,7 +2543,7 @@ function effortTitle(agentId, modelId, effortId) {
 }
 
 function effortFor(model, current) {
-  const efforts = model ? model.efforts : [];
+  const efforts = model ? (model.efforts || []).filter(e => isEffortSupportedForModel(model.id, e.value)) : [];
   if (!efforts.length) return 'default';
   if (efforts.some(e => e.value === current)) return current;
   if (model.defaultEffort && efforts.some(e => e.value === model.defaultEffort)) return model.defaultEffort;
@@ -2429,13 +2551,15 @@ function effortFor(model, current) {
 }
 
 function specIssue(spec) {
+  if (!spec) return '';
+  if (!isEffortSupportedForModel(spec.model, spec.effort)) return spec.model + ' 不支持强度 ' + spec.effort + '（最高支持 high）';
   const agents = catalogAgents();
-  if (!agents.length || !spec) return '';
+  if (!agents.length) return '';
   const agent = catalogAgent(spec.agent);
   if (!agent) return 'Orca 当前没有 ' + spec.agent + ' 这个 Agent';
   const model = agent.models.find(m => m.id === spec.model);
   if (!model) return 'Orca 当前目录中已没有 ' + spec.model;
-  if (spec.effort !== 'default' && !model.efforts.some(e => e.value === spec.effort)) return model.label + ' 不支持强度 ' + spec.effort;
+  if (spec.effort !== 'default' && !modelEfforts(spec.agent, spec.model).some(e => e.value === spec.effort)) return model.label + ' 不支持强度 ' + spec.effort;
   return '';
 }
 
@@ -2704,16 +2828,19 @@ function renderModelsView(s) {
           : modelLabel(issue.agent, issue.model) + ' 不支持强度 ' + issue.effort + '（可能被 worker-start 拒单，建议改为 ' + suggest + '）')}，请重新选择</li>`;
   }).join('')}</ul>` : '';
   const confirm = ui.pendingEffortConfirm;
-  const confirmHtml = confirm ? `<div class="model-effort-confirm" role="alertdialog" aria-label="思考强度兼容性确认">
+  const confirmHtml = confirm ? (() => {
+    const hasHardBlock = confirm.issues.some(i => i.hardBlock);
+    return `<div class="model-effort-confirm" role="alertdialog" aria-label="思考强度兼容性确认">
     <div class="model-effort-confirm-title">检测到当前 Orca 模型目录不支持的思考强度，已暂停保存</div>
-    <div>以下配置继续保存可能导致新派单被 <code>worker-start</code> 拒单（不会自动降级）：</div>
+    <div>以下配置继续保存可能导致新派单被 <code>worker-start</code> 拒单${hasHardBlock ? '（gemini-* 最高支持 high，不可强制保存 xhigh）' : '（不会自动降级）'}：</div>
     <ul>${confirm.issues.map(issue => `<li>${esc(issue.label)}：${esc(issue.modelLabel)} 不支持 <code>${esc(issue.effort)}</code>（建议改为 <code>${esc(issue.suggest)}</code>）</li>`).join('')}</ul>
     <div class="model-effort-confirm-acts">
       <button type="button" class="btn solid xs" data-act="confirm-effort-fix" ${ui.busy ? 'disabled' : ''}>一键改为建议强度并保存</button>
-      <button type="button" class="btn xs" data-act="confirm-effort-save" ${ui.busy ? 'disabled' : ''}>仍要强制保存</button>
+      ${hasHardBlock ? '' : `<button type="button" class="btn xs" data-act="confirm-effort-save" ${ui.busy ? 'disabled' : ''}>仍要强制保存</button>`}
       <button type="button" class="btn ghost xs" data-act="cancel-effort-confirm" ${ui.busy ? 'disabled' : ''}>取消</button>
     </div>
-  </div>` : '';
+  </div>`;
+  })() : '';
   return `<div class="sections model-list">
     <section class="sec-wrap">
       <h2 class="sec-title">对话与编排层（Orca Bot 设置）</h2>
@@ -3263,6 +3390,13 @@ document.addEventListener('click', (e) => {
         await acceptUpdate(upd);
         showNotice(archived ? `已归档「${p.name}」` : `已恢复「${p.name}」`);
       });
+    } else if (act === 'toggle-hidden') {
+      ui.includeHidden = Boolean(actBtn.checked);
+      ui.page = 0;
+      void loadView().catch(err => { ui.error = String(err); render(); });
+    } else if (act === 'toggle-sunk-queue') {
+      ui.showSunk = !ui.showSunk;
+      render();
     } else if (act === 'toggle-archived') {
       ui.showArchived = !ui.showArchived;
       render();
@@ -3475,11 +3609,11 @@ document.addEventListener('keydown', (e) => {
 }, true);
 
 window.orca.plugin.on('queue.updated', (upd) => { void acceptUpdate(upd); });
-window.orca.plugin.on('queue.focus', () => {
+window.orca.plugin.on('queue.focus', (payload) => {
   ui.omOpen = null;
   ui.omSearch = '';
   ui.ddOpen = null;
-  ui.selectedTab = 'queue';
+  ui.selectedTab = (payload && (payload.tab === 'models' || payload.tab === 'projects' || payload.tab === 'queue')) ? payload.tab : 'queue';
   ui.returnTab = null;
   ui.error = '';
   if (typeof window.focus === 'function') window.focus();

@@ -322,15 +322,19 @@ test('内核项目没有匹配的 Bot 时，三个标签的视图和面板响应
     const standalone = { ...kernel.decision('独立问题', null, 100), projectId: sandbox.id }
     const violations = [...views(snapshotFor([])), ...views(snapshotFor([standalone]))]
     for (const tab of tabs) {
-      const view = await w.request('queue.getState', { tab })
-      assert.equal(view.tab, tab)
-      assert.equal(view.kernelStatus?.connected, true)
+      const defaultView = await w.request('queue.getState', { tab })
+      assert.equal(defaultView.tab, tab)
+      assert.equal(defaultView.kernelStatus?.connected, true)
+      if (tab !== 'queue') assert.deepEqual(defaultView.projects, [])
+      const view = await w.request('queue.getState', { tab, includeHidden: true })
       if (tab !== 'queue') assert.deepEqual(view.projects.map(project => project.name), ['e2e-sandbox'])
       violations.push(...nonJsonPaths(view, `queue.getState/${tab}`))
     }
     kernel.decisions.push(standalone)
     await w.request('queue.refresh')
-    const queue = await w.request('queue.getState', { tab: 'queue' })
+    const defaultQueue = await w.request('queue.getState', { tab: 'queue' })
+    assert.deepEqual(defaultQueue.activeQueue, [])
+    const queue = await w.request('queue.getState', { tab: 'queue', includeHidden: true })
     assert.equal(queue.activeQueue[0].decisionId, standalone.id)
     violations.push(...nonJsonPaths(queue, 'queue.getState/queue'))
     assert.deepEqual(violations, [])

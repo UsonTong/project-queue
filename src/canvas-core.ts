@@ -4,7 +4,7 @@ import type {
   CanvasProject, CanvasReviewInfo, CanvasReworkGuide, CanvasSource, CanvasStageItem, CanvasState, CanvasTask,
   CanvasTaskSpec, CanvasWorkerSummary, Project, VerifyProfile, WorkflowMode
 } from './protocol'
-import { belongsTo, formatKernelDecisionQuestion, kernelReplies, object, parseQuestion, rows, short, str, type Row } from './queue-core.ts'
+import { belongsTo, formatKernelDecisionQuestion, isHiddenOrTestRepo, isSmokeProbeText, kernelReplies, object, parseQuestion, rows, short, str, type Row } from './queue-core.ts'
 
 import { health, observe, presentHealth, reportingFault, safeText, workerBalanceWarning, type ReportHistory } from './canvas-health.ts'
 
@@ -1271,6 +1271,7 @@ function describeSessionWorktree(wt: ParsedWorktree, laneProjectId: string, now:
 
 export type CanvasStateOptions = {
   includeProbes?: boolean
+  includeHidden?: boolean
   botItems?: Row[]
   frontBotName?: string
   utBotName?: string
@@ -1410,12 +1411,15 @@ export function canvasState(
   options: CanvasStateOptions = {}
 ): CanvasState {
   const includeProbes = options.includeProbes === true
+  const includeHidden = options.includeHidden === true
   const frontBot = options.frontBotName || '项目'
   const utBot = options.utBotName || 'UT'
   // Strictly ingest ONLY frontBot ('项目') and utBot ('UT'); never '项目经理'.
   const allowedBotItems = (options.botItems ?? []).filter(item => {
     const owner = belongsTo(item, frontBot)
-    return owner === frontBot || owner === utBot
+    if (owner !== frontBot && owner !== utBot) return false
+    if (!includeHidden && !includeProbes && isSmokeProbeText(str(item.title))) return false
+    return true
   })
   const frontBotItems = allowedBotItems.filter(item => belongsTo(item, frontBot) === frontBot)
   const waitingBotItems = allowedBotItems.filter(item => botStatusOf(item) === 'waiting')
@@ -1423,7 +1427,18 @@ export function canvasState(
 
   const reworkGuides = options.reworkGuides ?? {}
   const eligibleWorktrees = (options.worktrees ?? [])
-    .filter(w => !isBotHomeWorktree(w) && !isManagerBotWorktree(w))
+    .filter(w => {
+      if (isBotHomeWorktree(w) || isManagerBotWorktree(w)) return false
+      if (!includeHidden && isHiddenOrTestRepo({
+        id: str(w.repoId),
+        name: str(w.repo),
+        displayName: str(w.displayName),
+        path: str(w.path),
+        hidden: w.hidden === true,
+        isHidden: w.isHidden === true
+      })) return false
+      return true
+    })
     .map(parseWorktree)
     .filter(w => Boolean(w.worktreeId))
   const consumedWorktrees = new Set<string>()
@@ -1461,8 +1476,36 @@ export function canvasState(
   const totals = { running: 0, queued: 0, decisions: 0, delivered: 0 }
   const projects = new Map<string, CanvasProject>()
   const projectHasKernelDecision = new Set<string>()
+  let hiddenProjects = 0
+  const hiddenKernelProjectIds = new Set<string>()
+  if (!includeHidden) {
+    for (const row of ledger.projects) {
+      if (isHiddenOrTestRepo({ id: row.id, name: row.name, path: row.repoPath, status: row.status })) {
+        hiddenKernelProjectIds.add(row.id)
+      }
+    }
+    for (const repo of options.repos ?? []) {
+      const path = str(repo.path).replace(/\\/g, '/')
+      const leaf = path.replace(/\/+$/, '').split('/').pop() || ''
+      if (isHiddenOrTestRepo({
+        id: str(repo.id),
+        name: leaf,
+        displayName: str(repo.displayName),
+        path,
+        hidden: repo.hidden === true,
+        isHidden: repo.isHidden === true,
+        status: str(repo.status)
+      })) {
+        if (leaf) hiddenKernelProjectIds.add(leaf.toLowerCase())
+      }
+    }
+  }
 
   for (const row of ledger.projects) {
+    if (!includeHidden && hiddenKernelProjectIds.has(row.id)) {
+      hiddenProjects++
+      continue
+    }
     const group = groups.find(p => p.kernelProjectIds?.includes(row.id) || p.projectId === row.id)
     const id = group && group.kernelProjectIds?.length ? 'group/' + group.name : row.id
     const project: CanvasProject = projects.get(id) ?? {
@@ -1606,6 +1649,10 @@ export function canvasState(
 
     const matched = matchLane(item)
     const target = matched ?? { id: GENERAL_LANE_ID, name: GENERAL_LANE_NAME }
+    if (!includeHidden && isHiddenOrTestRepo({ id: target.id, name: target.name })) {
+      hiddenProjects++
+      continue
+    }
 
     // Minimal mirror needs_you (no question/description/doneMeans) on a lane that already has a kernel decision.
     if (status === 'needs_you' && projectHasKernelDecision.has(target.id) &&
@@ -1712,6 +1759,7 @@ export function canvasState(
     totals: finalTotals,
     ...(allCollisions.length > 0 ? { collisions: allCollisions } : {}),
     hiddenProbes,
+    hiddenProjects,
     projects: [...projects.values()].sort((a, b) =>
       Number(a.id === GENERAL_LANE_ID) - Number(b.id === GENERAL_LANE_ID) ||
       Number(a.id === ADHOC_LANE_ID) - Number(b.id === ADHOC_LANE_ID) ||
