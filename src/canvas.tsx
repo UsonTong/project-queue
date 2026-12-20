@@ -1,4 +1,5 @@
 import { TokenMonitor } from './token-monitor'
+import { WorkbenchView } from './workbench'
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Background, Controls, Handle, MiniMap, Position, ReactFlow, useNodesState,
@@ -2467,8 +2468,10 @@ function SingleProjectCockpit({
 
 function App() {
   const [state, setState] = useState<CanvasState>()
+  const [viewMode, setViewMode] = useState<'workbench' | 'dag'>('workbench')
   const [all, setAll] = useState(false)
   const [showProbes, setShowProbes] = useState(false)
+  const [includeHidden, setIncludeHidden] = useState(false)
   const [activeProjId, setActiveProjId] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const [selected, select] = useState('')
@@ -2494,6 +2497,8 @@ function App() {
   const includeProbes = all && showProbes
   const includeProbesRef = useRef(includeProbes)
   includeProbesRef.current = includeProbes
+  const includeHiddenRef = useRef(includeHidden)
+  includeHiddenRef.current = includeHidden
 
   // Hard lock: drop any position/selection mutation so cards can never drift or overlap.
   const onNodesChange = useCallback((changes: NodeChange<FlowNode>[]) => {
@@ -2517,13 +2522,14 @@ function App() {
     void loadPolicy()
   }, [loadPolicy])
 
-  const load = useCallback(async (force = false, probesOverride?: boolean, silent = false, forceUsage?: boolean) => {
+  const load = useCallback(async (force = false, probesOverride?: boolean, silent = false, forceUsage?: boolean, hiddenOverride?: boolean) => {
     const probes = probesOverride ?? includeProbesRef.current
-    if (syncing.current && !force && probesOverride === undefined) return
+    const hidden = hiddenOverride ?? includeHiddenRef.current
+    if (syncing.current && !force && probesOverride === undefined && hiddenOverride === undefined) return
     syncing.current = true
     const n = ++generation.current
     try {
-      const req: { includeProbes: boolean; forceUsage?: boolean } = { includeProbes: probes }
+      const req: { includeProbes: boolean; includeHidden: boolean; forceUsage?: boolean } = { includeProbes: probes, includeHidden: hidden }
       if (forceUsage !== undefined) req.forceUsage = forceUsage
       const next = await rpc.request(force ? 'canvas.refresh' : 'canvas.getState', req)
       if (n !== generation.current) return
@@ -2564,6 +2570,14 @@ function App() {
       void load(false, includeProbes)
     }
   }, [includeProbes, load])
+
+  const prevHidden = useRef(includeHidden)
+  useEffect(() => {
+    if (prevHidden.current !== includeHidden) {
+      prevHidden.current = includeHidden
+      void load(false, undefined, true, undefined, includeHidden)
+    }
+  }, [includeHidden, load])
 
   useEffect(() => {
     if (!message) return
@@ -2855,6 +2869,36 @@ function App() {
   )
   const limitInfo = formatSchedulerLimits(state?.schedulerLimits)
 
+  const openModels = useCallback(() => {
+    void act('queue', { decisionReq: { tab: 'models' } })
+  }, [act])
+
+  if (viewMode === 'workbench') {
+    return (
+      <CanvasContext.Provider value={contextValue}>
+        <WorkbenchView
+          state={state}
+          online={online}
+          busy={busy}
+          includeHidden={includeHidden}
+          onToggleHidden={next => setIncludeHidden(next)}
+          onSwitchToDag={() => setViewMode('dag')}
+          onOpenModels={openModels}
+          onRefresh={() => void load(true)}
+          onOpenQueue={openDecision}
+          onTaskAction={(action, targetTask) => void act(action, { targetTask })}
+          onForceCancel={handleForceCancel}
+          onPinToTop={handlePinToTop}
+          onSteer={handleSteer}
+          cancelingMap={cancelingMap}
+          pinBusyMap={pinBusyMap}
+          notify={notify}
+        />
+        {(message || failure) && <output>{message || '同步失败，保留上次数据'}</output>}
+      </CanvasContext.Provider>
+    )
+  }
+
   return <CanvasContext.Provider value={contextValue}>
     <header>
       <div className="metrics">
@@ -2915,6 +2959,7 @@ function App() {
         {activeProjId === null && (
           <button onClick={() => { userMovedRef.current = false; fitSafeViewport(arrange(projects, expanded)) }}><Icon name="fit"/>适配视野</button>
         )}
+        <button onClick={() => setViewMode('workbench')} title="返回默认两栏统一指挥工作台">工作台视图</button>
         <button onClick={() => load(true)}><Icon name="refresh"/>立即刷新</button>
       </div>
       <div className={'sync ' + (online ? 'done' : 'decision')}><i/>{online ? '内核在线' : failure || state ? '内核离线' : '连接中'}

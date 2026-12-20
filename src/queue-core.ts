@@ -1,4 +1,4 @@
-import type { BackgroundRepairReceipt, BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueContextSummary, QueueLocalState, QueueTechDetails, QueueTimelineStep, Reply, QueueView, TabId, ViewRequest, Snapshot } from './protocol'
+import type { BackgroundRepairReceipt, BotLayerInfo, CardKind, ItemSummary, ModelConfig, ModelSpec, Project, ProjectModelOverride, QueueCard, QueueContextSummary, QueueLocalState, QueueTechDetails, QueueTimelineStep, Reply, QueueView, StallReport, StalledDispatch, TabId, ViewRequest, Snapshot } from './protocol'
 // @ts-ignore Node built-in
 import { createHash } from 'node:crypto'
 import type { KernelDecision, KernelLedger, KernelTask } from './kernel-client'
@@ -232,6 +232,161 @@ export function parseProjectConfig(raw: unknown): ProjectConfig {
     parsed.push({ name, members: [...new Set(members)], terms })
   }
   return { groups: parsed, stages, archived }
+}
+
+const TEST_REPO_NAMES = new Set(['onboard-live', 'repo', 'e2e-sandbox', 'proj-e2e-sandbox', 'onboard-e2e'])
+const CLOSED_STATUSES = new Set(['done', 'cancelled', 'canceled', 'closed'])
+export const SUNK_AFTER_MS = 3 * 86_400_000
+
+export function isSmokeProbeText(text: string): boolean {
+  const trimmed = str(text)
+  if (!trimmed) return false
+  return /\bread-only pilot smoke probe\b/i.test(trimmed) || /^只读冒烟/.test(trimmed)
+}
+
+export function isSmokeProbeTask(id: string, title: string): boolean {
+  const normId = str(id).toLowerCase()
+  const normTitle = str(title)
+  return normId.startsWith('probe-') || /\bread-only\b/i.test(normTitle) || /只读冒烟/.test(normTitle)
+}
+
+export function isHiddenOrTestRepo(info: {
+  id?: string
+  name?: string
+  displayName?: string
+  path?: string
+  hidden?: boolean
+  isHidden?: boolean
+  status?: string
+}): boolean {
+  if (info.hidden === true || info.isHidden === true || str(info.status).toLowerCase() === 'hidden') return true
+  const path = str(info.path).replace(/\\/g, '/')
+  if (/\/temp(?:\/|$)/i.test(path)) return true
+  const pathLeaf = path ? (path.replace(/\/+$/, '').split('/').pop() || '').toLowerCase() : ''
+  if (pathLeaf && TEST_REPO_NAMES.has(pathLeaf)) return true
+  const labels = [info.id, info.name, info.displayName].map(str).filter(Boolean)
+  for (const raw of labels) {
+    if (/\(hidden\)/i.test(raw)) return true
+    if (TEST_REPO_NAMES.has(raw.toLowerCase())) return true
+  }
+  return false
+}
+
+export function isProjectHiddenOrTest(project: Pick<Project, 'name' | 'projectId' | 'repos' | 'isHiddenOrTest' | 'runningItems' | 'plannedItems' | 'recentClosed' | 'stage'>): boolean {
+  if (project.isHiddenOrTest) return true
+  if (isHiddenOrTestRepo({ id: project.projectId, name: project.name })) return true
+  if (project.repos.length > 0 && project.repos.every(r => isHiddenOrTestRepo({ name: r.name }))) return true
+  // Filter projects whose sole record/title is just the smoke probe.
+  const allItems = [...project.runningItems, ...project.plannedItems, ...project.recentClosed]
+  if (allItems.length > 0 && allItems.every(i => isSmokeProbeText(i.title)) && !project.stage) return true
+  if (project.stage && isSmokeProbeText(project.stage) && allItems.every(i => isSmokeProbeText(i.title))) return true
+  return false
+}
+
+const DEAD_CARD_MARKER_RE = /(?:已结案|已过期\s*[·:：]\s*.*已结案|(?:^|[\s·:：\[（(])(?:done|cancelled|canceled)(?:$|[\s·\]）)]))/i
+
+export function isDeadStalledDispatch(d: StalledDispatch): boolean {
+  if (d.kind === 'expired') return true
+  if (d.expiry?.reason === 'closed-item') return true
+  if (/已结案|已过期/.test(d.title) || /已结案|已过期/.test(d.lastLine)) return true
+  if (/^(?:\[?(?:done|cancelled|canceled)\]?)$/i.test(d.title.trim())) return true
+  return false
+}
+
+export function filterActiveStalls(report: StallReport | undefined): StallReport | undefined {
+  if (!report) return undefined
+  const active = report.stalled.filter(d => !isDeadStalledDispatch(d))
+  if (active.length === report.stalled.length) return report
+  return { ...report, stalled: active }
+}
+
+export function isDeadQueueCard(card: Pick<QueueCard, 'status' | 'title' | 'question' | 'summary'>): boolean {
+  if (card.status && CLOSED_STATUSES.has(card.status.toLowerCase())) return true
+  const title = str(card.title)
+  const summary = str(card.summary)
+  const question = str(card.question)
+  if (/已结案/.test(title) || /已结案/.test(question)) return true
+  if (/已过期\s*[·:：]/.test(title) || /已过期\s*[·:：]/.test(summary)) return true
+  if (DEAD_CARD_MARKER_RE.test(title) && !/[?？]/.test(question)) return true
+  return false
+}
+
+export function isSmokeProbeCard(card: Pick<QueueCard, 'title' | 'question' | 'summary' | 'taskId'>): boolean {
+  if (card.taskId && card.taskId.toLowerCase().startsWith('probe-')) return true
+  return isSmokeProbeText(card.title) || isSmokeProbeText(card.summary) || isSmokeProbeText(card.question)
+}
+
+export function queueCardIdentity(card: QueueCard): string {
+  return card.decisionId ? 'kernel:' + card.decisionId : `bot:${card.botName}:${card.number}:${card.eventId}`
+}
+
+export type OrganizedQueue = {
+  alive: QueueCard[]
+  primary: QueueCard[]
+  sunk: QueueCard[]
+  duplicateByPrimary: Record<string, QueueCard[]>
+  hiddenCount: number
+  deadCount: number
+}
+
+export function organizeQueueCards(
+  cards: QueueCard[],
+  now: number,
+  options: { includeHidden?: boolean; hiddenProjectNames?: Set<string>; staleMs?: number } = {}
+): OrganizedQueue {
+  const includeHidden = options.includeHidden === true
+  const hiddenProjects = options.hiddenProjectNames ?? new Set<string>()
+  const staleMs = options.staleMs ?? SUNK_AFTER_MS
+  let hiddenCount = 0
+  let deadCount = 0
+  const freshAlive: QueueCard[] = []
+  const sunk: QueueCard[] = []
+  for (const card of cards) {
+    if (isDeadQueueCard(card)) {
+      deadCount++
+      continue
+    }
+    const isHiddenProj = (card.projectName && hiddenProjects.has(card.projectName)) ||
+      isHiddenOrTestRepo({ id: card.projectId, name: card.projectName })
+    if (!includeHidden && (isHiddenProj || isSmokeProbeCard(card))) {
+      hiddenCount++
+      continue
+    }
+    const isUrgent = card.kind === 'grill_confirm' || card.backgroundRepairEscalated === true || card.grillWaiting === true
+    const comparableTime = !(now >= 1_000_000_000_000 && card.at < 1_000_000_000_000)
+    const isOld = comparableTime && card.at > 0 && now > card.at && (now - card.at) > staleMs
+    if (!isUrgent && isOld) sunk.push(card)
+    else freshAlive.push(card)
+  }
+
+  // Group fresh alive cards by project; keep the newest card as the visible head and fold older duplicates.
+  const byProject = new Map<string, QueueCard[]>()
+  const projectOrder: string[] = []
+  for (const card of freshAlive) {
+    const pKey = (card.projectId || card.projectName || 'unknown').toLowerCase()
+    if (!byProject.has(pKey)) {
+      byProject.set(pKey, [])
+      projectOrder.push(pKey)
+    }
+    byProject.get(pKey)!.push(card)
+  }
+
+  const primary: QueueCard[] = []
+  const duplicateByPrimary: Record<string, QueueCard[]> = {}
+  for (const pKey of projectOrder) {
+    const group = byProject.get(pKey)!
+    if (group.length === 1) {
+      primary.push(group[0])
+      continue
+    }
+    const sorted = [...group].sort((a, b) =>
+      b.at - a.at || queueCardIdentity(b).localeCompare(queueCardIdentity(a)))
+    const head = sorted[0]
+    primary.push(head)
+    duplicateByPrimary[queueCardIdentity(head)] = sorted.slice(1)
+  }
+
+  return { alive: freshAlive, primary, sunk, duplicateByPrimary, hiddenCount, deadCount }
 }
 
 function newProject(name: string, primaryBotName: string): Project {
@@ -1189,6 +1344,13 @@ function mergeKernel(
       archivedLookup.has(row.id.toLowerCase()) ||
       archivedLookup.has(row.name.toLowerCase()) ||
       matchedRepos.some(r => archivedLookup.has(r.name.toLowerCase()))
+    const projectHiddenOrTest = matched?.isHiddenOrTest === true || isHiddenOrTestRepo({
+      id: row.id,
+      name: row.name,
+      displayName,
+      path: row.repoPath,
+      status: row.status
+    })
     const project: Project = {
       ...(matched ?? newProject(displayName, snapshot.botName)), name: displayName, source: 'kernel', projectId: row.id,
       runningItems: [...(matched?.runningItems ?? [])], plannedItems: [...(matched?.plannedItems ?? [])],
@@ -1197,7 +1359,8 @@ function mergeKernel(
       stage: projectStage,
       lastActiveAt: Math.max(row.createdAt, row.updatedAt, matched?.lastActiveAt ?? 0),
       archived: projectArchived,
-      ledgerArchived: row.status === 'archived'
+      ledgerArchived: row.status === 'archived',
+      ...(projectHiddenOrTest ? { isHiddenOrTest: true } : {})
     }
     kernelProjects.set(row.id, project)
     if (matched) {
@@ -1348,6 +1511,17 @@ export function aggregate(
     const labels = [name.toLowerCase(), display.toLowerCase()]
     const group = projectGroups.find(g => g.members.some(member => labels.includes(member)))
     const project = getProject(group?.name || display)
+    if (isHiddenOrTestRepo({
+      id: str(repo.id),
+      name,
+      displayName: str(repo.displayName),
+      path,
+      hidden: repo.hidden === true,
+      isHidden: repo.isHidden === true,
+      status: str(repo.status)
+    })) {
+      project.isHiddenOrTest = true
+    }
     project.repos.push({ name, hasAgentsMd: pathExists(path + '/AGENTS.md') })
     const key = repoKey(path), samePath = botPaths.get(key) ?? new Set<Project>()
     samePath.add(project)
@@ -1570,11 +1744,16 @@ function pageIndex(index: number | undefined, length: number) {
 }
 
 export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
-  const autoTab: TabId = s.initialTab === 'models' ? 'models' : s.activeQueue.length > 0 ? 'queue' : 'projects'
+  const includeHidden = input.includeHidden === true
+  const hiddenProjects = s.projects.filter(p => isProjectHiddenOrTest(p))
+  const hiddenProjectNames = new Set(hiddenProjects.map(p => p.name))
+  const visibleProjectPool = includeHidden ? s.projects : s.projects.filter(p => !isProjectHiddenOrTest(p))
+  const organized = organizeQueueCards(s.activeQueue, Date.now(), { includeHidden, hiddenProjectNames })
+  const autoTab: TabId = s.initialTab === 'models' ? 'models' : organized.alive.length > 0 ? 'queue' : 'projects'
   const tab: TabId = input.tab === 'projects' || input.tab === 'queue' || input.tab === 'models' ? input.tab : autoTab
   const query = str(input.query).toLowerCase(), status = input.status
-  const activeAll = s.projects.filter(p => !p.archived)
-  const archivedAll = s.projects.filter(p => p.archived)
+  const activeAll = visibleProjectPool.filter(p => !p.archived)
+  const archivedAll = visibleProjectPool.filter(p => p.archived)
 
   const matchQuery = (p: Project) =>
     !query || [p.name, p.stage, ...p.repos.map(r => r.name)].some(name => name.toLowerCase().includes(query))
@@ -1589,7 +1768,7 @@ export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
   })
   const filteredArchived = tab === 'projects' ? archivedAll.filter(matchQuery) : []
   const page = tab === 'projects' ? pageIndex(input.page, filteredActive.length) : 0
-  const visibleProjects = tab === 'models' ? s.projects : filteredActive.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)
+  const visibleProjects = tab === 'models' ? visibleProjectPool : filteredActive.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)
 
   const projectCounts = {
     total: activeAll.length,
@@ -1606,11 +1785,17 @@ export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
   return {
     ...s,
     ...counts(s),
+    activeCount: organized.alive.length,
+    ...(s.stallReport ? { stallReport: filterActiveStalls(s.stallReport) } : {}),
     tab,
     page,
     projectCount: filteredActive.length,
     projectCounts,
-    activeQueue: tab === 'queue' ? s.activeQueue.slice(0, 2) : [],
+    activeQueue: tab === 'queue' ? organized.alive.slice(0, 2) : [],
+    sunkQueue: tab === 'queue' ? organized.sunk : [],
+    duplicateQueue: tab === 'queue' ? organized.duplicateByPrimary : {},
+    hiddenProjectsCount: hiddenProjects.length,
+    hiddenQueueCount: organized.hiddenCount,
     backgroundRepair: bgRepair,
     backgroundRepairCount: bgRepair.length,
     projects: visibleProjects,

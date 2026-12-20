@@ -15,12 +15,15 @@ import { dirname, join } from 'node:path'
 import { env, execPath, platform } from 'node:process'
 import {
   aggregate, belongsTo, botCardPrefix, cardKey, counts, currentView, DEFAULT_GROUPS, defaultModelConfig, deferItem, emptySources,
-  homeChatFor, isBotMissingError, itemKey, localState, object, parseModelConfig, parseProjectConfig, rows, short, str
+  homeChatFor, isBotMissingError, isProjectHiddenOrTest, itemKey, localState, object, organizeQueueCards, parseModelConfig, parseProjectConfig, rows, short, str
 } from './queue-core.ts'
 import type { ProjectConfig, ProjectGroup, Row, Sources } from './queue-core'
 import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, CanvasPolicy, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SchedulerLimits, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
 import type { QueueCard, QueueUpdate } from './protocol'
-import { botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues, parseCachedCatalog } from './model-catalog.ts'
+import {
+  botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues,
+  formatEffortFixesWarning, parseCachedCatalog, sanitizeModelConfigEfforts
+} from './model-catalog.ts'
 import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
 import { CanvasHistory, canvasState, isBotHomeWorktree, stripAnsi } from './canvas-core.ts'
@@ -117,7 +120,13 @@ export function loadModelConfig(botName: string, botsRoot = join(homedir(), '.or
     const dir = findBotDir(botName, botsRoot)
     if (dir) {
       const file = join(dir, 'model-config.json')
-      if (existsSync(file)) return { config: parseModelConfig(JSON.parse(readFileSync(file, 'utf8'))) }
+      if (existsSync(file)) {
+        const parsed = parseModelConfig(JSON.parse(readFileSync(file, 'utf8')))
+        const { config, fixes } = sanitizeModelConfigEfforts(parsed)
+        return fixes.length
+          ? { config, warning: formatEffortFixesWarning(fixes) }
+          : { config }
+      }
     }
     return { config: defaultModelConfig() }
   } catch (error) {
@@ -131,7 +140,8 @@ export function loadModelConfig(botName: string, botsRoot = join(homedir(), '.or
 export function saveModelConfig(botName: string, config: ModelConfig, botsRoot = join(homedir(), '.orca', 'bots')) {
   const dir = findBotDir(botName, botsRoot)
   if (!dir) throw new Error('未找到前台 Bot 目录，无法保存模型配置')
-  writeFileSync(join(dir, 'model-config.json'), JSON.stringify(config, null, 2) + '\n', 'utf8')
+  const { config: safeConfig } = sanitizeModelConfigEfforts(config)
+  writeFileSync(join(dir, 'model-config.json'), JSON.stringify(safeConfig, null, 2) + '\n', 'utf8')
 }
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : '请稍后刷新'
@@ -771,8 +781,11 @@ export function createWorker(
       } catch {
         next.warnings.push('队列状态暂未保存，当前窗口已记住你的操作，下次同步会重试。')
       }
-      const active = next.activeQueue.length
-      const hasWarnings = next.warnings.length > 0 || Boolean(next.forwardStats?.alerts.length)
+      const hiddenProjectNames = new Set(next.projects.filter(p => isProjectHiddenOrTest(p)).map(p => p.name))
+      const organized = organizeQueueCards(next.activeQueue, clock(), { includeHidden: false, hiddenProjectNames })
+      const active = organized.alive.length
+      const actionableWarnings = next.warnings.filter(w => !w.includes('工作区没有读全'))
+      const hasWarnings = actionableWarnings.length > 0 || Boolean(next.forwardStats?.alerts.length)
       const badge = {
         id: 'queue-status',
         icon: active ? 'bell' as const : hasWarnings ? 'warning' as const : 'check' as const,
@@ -1390,10 +1403,11 @@ export function createWorker(
 
     function updateModels(input: unknown) {
       return serialize(async () => {
-        const config = parseModelConfig(input)
+        const parsed = parseModelConfig(input)
+        const { config, fixes } = sanitizeModelConfigEfforts(parsed)
         if (!simulated) modelConfigSaver(bot, config)
         modelConfig = config
-        modelWarning = ''
+        modelWarning = fixes.length ? formatEffortFixesWarning(fixes) : ''
         const upd = counts(await publish(true))
         postCanvasUpdated('model-config')
         if (!simulated && mode !== 'bots') {
@@ -1421,6 +1435,7 @@ export function createWorker(
     let canvasCollisions: CanvasCollision[] = []
     let canvasError: string | undefined
     let canvasIncludeProbes = false
+    let canvasIncludeHidden = false
     let utItemsCache: Row[] = []
     let utItemsFetchedAt = 0
     let utItemsLoading: Promise<Row[]> | undefined
@@ -1515,11 +1530,20 @@ export function createWorker(
       const trees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
       return { ...state, usage: await readUsage(state.projects, trees, clock(), history.dispatches, source.repos, force) }
     }
-    function buildCanvas(data: KernelLedger, at: number, includeProbes: boolean, error?: string, collisions: CanvasCollision[] = canvasCollisions, limits: SchedulerLimits | undefined = canvasLimits): CanvasState {
+    function buildCanvas(
+      data: KernelLedger,
+      at: number,
+      includeProbes: boolean,
+      error?: string,
+      collisions: CanvasCollision[] = canvasCollisions,
+      limits: SchedulerLimits | undefined = canvasLimits,
+      includeHidden = false
+    ): CanvasState {
       const frontItems = source.items.filter(item => belongsTo(item, bot) === bot)
       const activeWorktrees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
       const next = canvasState(data, history, at, snapshot.projects, {
         includeProbes,
+        includeHidden,
         botItems: [...frontItems, ...utItemsCache],
         frontBotName: bot,
         utBotName: UT_BOT,
@@ -1530,7 +1554,11 @@ export function createWorker(
       })
       if (error) next.error = error
       if (limits) next.schedulerLimits = limits
+      const issues = findModelIssues(modelConfig, catalog)
+      if (issues.length) next.modelIssues = issues
+      if (modelWarning) next.modelWarnings = [modelWarning]
       canvasIncludeProbes = includeProbes
+      canvasIncludeHidden = includeHidden
       canvas = next
       return next
     }
@@ -1538,7 +1566,7 @@ export function createWorker(
       return { projects: [], syncedAt: 0, totals: { running: 0, queued: 0, decisions: 0, delivered: 0 },
         ...canvas, connected: false, error }
     }
-    async function readCanvas(events: CanvasHistory, includeProbes: boolean, forceUt = false) {
+    async function readCanvas(events: CanvasHistory, includeProbes: boolean, forceUt = false, includeHidden = false) {
       if (mode === 'bots') return offlineCanvas('当前仅使用机器人数据，请在设置中启用内核')
       const version = kernelWrites
       try {
@@ -1573,7 +1601,7 @@ export function createWorker(
         canvasCollisions = collisions
         canvasError = data.truncated ? '决策卡列表已达上限' : eventError || undefined
         ensureKernelWs(client)
-        return buildCanvas(data.ledger, clock(), includeProbes, canvasError, collisions, limits)
+        return buildCanvas(data.ledger, clock(), includeProbes, canvasError, collisions, limits, includeHidden)
       } catch (error) {
         if (events === history && version === kernelWrites) {
           canvasClient = undefined
@@ -1582,13 +1610,13 @@ export function createWorker(
         return canvas ?? offlineCanvas('等待同步')
       }
     }
-    function refreshCanvas(includeProbes = false, forceUt = false) {
+    function refreshCanvas(includeProbes = false, forceUt = false, includeHidden = false) {
       if (!reading) {
-        const pending = readCanvas(history, includeProbes, forceUt).finally(() => { if (reading === pending) reading = undefined })
+        const pending = readCanvas(history, includeProbes, forceUt, includeHidden).finally(() => { if (reading === pending) reading = undefined })
         reading = pending
       }
-      return reading.then(result => canvasLedger && canvasIncludeProbes !== includeProbes
-        ? buildCanvas(canvasLedger, result.syncedAt || clock(), includeProbes, canvasError) : result)
+      return reading.then(result => canvasLedger && (canvasIncludeProbes !== includeProbes || canvasIncludeHidden !== includeHidden)
+        ? buildCanvas(canvasLedger, result.syncedAt || clock(), includeProbes, canvasError, canvasCollisions, canvasLimits, includeHidden) : result)
     }
     function taskAction({ taskId, action, reason }: PluginRequestInput<'canvas.taskAction'>) {
       return interact('canvas/' + taskId, async () => {
@@ -2642,7 +2670,13 @@ export function createWorker(
           refreshAfterAction()
         }
       }
-      try { postPanel('queue.focus', targetId ? { decisionId: targetId } : {}) }
+      const targetTab = input?.tab === 'models' || input?.tab === 'projects' || input?.tab === 'queue' ? input.tab : undefined
+      try {
+        postPanel('queue.focus', {
+          ...(targetId ? { decisionId: targetId } : {}),
+          ...(targetTab ? { tab: targetTab } : {})
+        })
+      }
       catch (error) { if (!stopped) orca.log('队列聚焦推送失败：' + errorText(error)) }
 
       let opened = true
@@ -2684,13 +2718,14 @@ export function createWorker(
     subscriptions.push(
       handlePanel('canvas.getState', input => {
         const includeProbes = input?.includeProbes === true
+        const includeHidden = input?.includeHidden === true
         if (canvas && clock() - canvas.syncedAt < 3000) {
-          return withUsage(canvasIncludeProbes === includeProbes || !canvasLedger
-            ? canvas : buildCanvas(canvasLedger, canvas.syncedAt, includeProbes, canvasError))
+          return withUsage((canvasIncludeProbes === includeProbes && canvasIncludeHidden === includeHidden) || !canvasLedger
+            ? canvas : buildCanvas(canvasLedger, canvas.syncedAt, includeProbes, canvasError, canvasCollisions, canvasLimits, includeHidden))
         }
-        return withUsage(refreshCanvas(includeProbes))
+        return withUsage(refreshCanvas(includeProbes, false, includeHidden))
       }),
-      handlePanel('canvas.refresh', input => withUsage(refreshCanvas(input?.includeProbes === true, true), input?.forceUsage !== false)),
+      handlePanel('canvas.refresh', input => withUsage(refreshCanvas(input?.includeProbes === true, true, input?.includeHidden === true), input?.forceUsage !== false)),
       handlePanel('canvas.taskAction', taskAction),
       handlePanel('canvas.setConcurrency', setConcurrency),
       handlePanel('canvas.batchDispatch', batchDispatch),

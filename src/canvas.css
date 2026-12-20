@@ -2577,3 +2577,689 @@ main.withDrawer .singleCockpit {
 }
 .wfTokenLine b { color: var(--ink-strong); font-weight: 600 }
 .wfStepTotal { color: var(--ink-soft) }
+
+/* ── Unified Command Workbench (Default Two-Column View) ── */
+.wbRoot {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--base);
+  color: var(--ink);
+}
+.wbTopbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+.wbTopbarL, .wbTopbarR {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.wbStatusTabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--base);
+  border: 1px solid var(--line);
+}
+.wbStatusBtn {
+  padding: 3px 9px;
+  font-size: 12px;
+  color: var(--sub);
+  border-radius: 5px;
+  gap: 5px;
+}
+.wbStatusBtn b {
+  font: 600 11px var(--mono);
+  color: inherit;
+  opacity: .8;
+}
+.wbStatusBtn.isActive {
+  background: var(--soft);
+  color: var(--ink-strong);
+  font-weight: 600;
+}
+.wbStatusBtn.isWarn b { color: var(--gold) }
+.wbProjSelect {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--base);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  max-width: 190px;
+}
+.wbHiddenToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--sub);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.wbHiddenToggle input { margin: 0; accent-color: var(--blue) }
+.wbModelAlertWrap { position: relative }
+.wbModelAlertBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--red) 52%, var(--line));
+  background: color-mix(in srgb, var(--red) 14%, var(--surface));
+  color: var(--red);
+  font-size: 11.5px;
+  font-weight: 600;
+  max-width: 280px;
+}
+.wbModelAlertBtn span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wbAlertLamp {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--red);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--red) 28%, transparent);
+  flex: none;
+}
+.wbAlertPopover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  min-width: 300px;
+  max-width: 420px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--red) 38%, var(--line));
+  background: var(--surface);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, .42);
+  display: grid;
+  gap: 8px;
+}
+.wbAlertPopHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.wbAlertPopover ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+.wbAlertPopover li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.wbAlertPopover li code {
+  flex: none;
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+.wbConnDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+}
+.wbConnDot.isOn { background: var(--green) }
+.wbConnDot.isOff { background: var(--gold) }
+.wbToolBtn {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--base);
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 500;
+}
+.wbToolBtn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink-strong);
+  border-color: var(--line-strong);
+}
+.wbBtnPrimary {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--blue) 50%, var(--line));
+  background: color-mix(in srgb, var(--blue) 18%, var(--surface));
+  color: var(--ink-strong);
+  font-size: 12px;
+  font-weight: 600;
+}
+.wbBtnDanger {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--red) 45%, var(--line));
+  background: color-mix(in srgb, var(--red) 10%, var(--base));
+  color: var(--red);
+  font-size: 12px;
+}
+.wbBtnDangerSolid {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  background: var(--red);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+}
+.wbLinkBtn {
+  padding: 0;
+  font-size: 11.5px;
+  color: var(--blue);
+  background: transparent;
+}
+.wbLinkBtn:hover:not(:disabled) { text-decoration: underline; background: transparent; color: var(--blue) }
+.wbMuted { font-size: 11.5px; color: var(--sub) }
+.wbDot { width: 7px; height: 7px; border-radius: 999px; flex: none }
+.wbDot.amber { background: var(--gold) }
+.wbDot.muted { background: var(--sub) }
+
+/* Compact Decision Bar */
+.wbDecisionBar {
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.wbDecisionBar.hasUrgent {
+  border-bottom-color: color-mix(in srgb, var(--gold) 36%, var(--line));
+  background: color-mix(in srgb, var(--gold) 7%, var(--surface));
+}
+.wbDecisionHead {
+  width: 100%;
+  justify-content: space-between;
+  padding: 7px 14px;
+  border-radius: 0;
+  font-size: 12.5px;
+}
+.wbDecisionHead:hover { background: color-mix(in srgb, var(--gold) 10%, transparent) }
+.wbDecisionHeadL {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.wbDecisionHeadL strong { color: var(--gold); white-space: nowrap }
+.wbDecisionPreview {
+  color: var(--ink-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wbDecisionToggle { font-size: 11.5px; color: var(--sub); white-space: nowrap }
+.wbDecisionBody {
+  padding: 0 14px 12px;
+  display: grid;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.wbDecisionCard {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line));
+  background: var(--base);
+  display: grid;
+  gap: 7px;
+}
+.wbDecisionMeta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+}
+.wbDecisionMeta .wbLinkBtn { margin-left: auto }
+.wbDecisionQ { font-size: 13px; font-weight: 600; color: var(--ink-strong) }
+.wbDecisionSum { font-size: 12px; color: var(--sub); line-height: 1.45 }
+.wbDecisionOpts { display: flex; flex-wrap: wrap; gap: 6px }
+.wbOptBtn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--ink);
+}
+.wbOptBtn.isRec {
+  border-color: color-mix(in srgb, var(--blue) 45%, var(--line));
+  background: color-mix(in srgb, var(--blue) 12%, var(--surface));
+}
+.wbOptBtn em { font-style: normal; font-size: 10.5px; color: var(--blue); margin-left: 2px }
+.wbDecisionReply { display: flex; gap: 6px }
+.wbInput {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--base);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+}
+.wbDupFold { font-size: 11.5px; color: var(--sub) }
+.wbDupFold ul { margin: 4px 0 0 16px; padding: 0; display: grid; gap: 2px }
+.wbSunkWrap { display: grid; gap: 6px; font-size: 12px }
+.wbSunkList { display: grid; gap: 4px }
+.wbSunkItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--base);
+  border: 1px solid var(--line-soft);
+  color: var(--sub);
+}
+
+/* Global Stage Token Share Bar */
+.wbTokenStrip {
+  flex: none;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 70%, var(--base));
+  display: grid;
+  gap: 6px;
+}
+.wbTokenStripHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+.wbTokenStripTitle { font-weight: 600; color: var(--ink-soft) }
+.wbStackBar {
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  align-items: stretch;
+  background: var(--soft);
+  gap: 0;
+}
+.wbStackBar > i {
+  height: 100%;
+  border-radius: 0;
+  display: block;
+  flex: none;
+  min-width: 2px;
+}
+.wbStageLegend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 11.5px; color: var(--sub) }
+.wbLegendItem { display: inline-flex; align-items: center; gap: 5px }
+.wbLegendItem > i { flex: none }
+.wbLegendItem b { font-family: var(--mono); color: var(--ink-strong) }
+.wbLegendItem small { font-family: var(--mono); color: var(--sub) }
+
+/* Two-Column Workbench Grid */
+.wbGrid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(420px, 1.15fr) minmax(360px, 0.85fr);
+  overflow: hidden;
+}
+.wbListCol {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-right: 1px solid var(--line);
+}
+.wbMicroCol {
+  min-height: 0;
+  overflow-y: auto;
+  background: color-mix(in srgb, var(--surface) 55%, var(--base));
+}
+.wbEmpty {
+  padding: 36px 20px;
+  text-align: center;
+  color: var(--sub);
+  font-size: 13px;
+}
+
+/* Task Pipeline Card */
+.wbTaskCard {
+  padding: 11px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: grid;
+  gap: 9px;
+  cursor: pointer;
+  transition: border-color .12s, background .12s;
+}
+.wbTaskCard:hover { border-color: var(--line-strong) }
+.wbTaskCard.isSelected {
+  border-color: color-mix(in srgb, var(--blue) 60%, var(--line));
+  background: color-mix(in srgb, var(--blue) 5%, var(--surface));
+}
+.wbTaskCard.isDanger {
+  border-color: color-mix(in srgb, var(--red) 55%, var(--line));
+  box-shadow: inset 3px 0 0 var(--red);
+}
+.wbTaskCardHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.wbTaskMetaL {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.wbTaskMetaL h3 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.wbProjTag {
+  flex: none;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--soft);
+  color: var(--sub);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wbKindTag {
+  font-size: 11px;
+  color: var(--gold);
+}
+.wbToneBadge {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.wbToneBadge.tone-running { color: var(--blue); background: color-mix(in srgb, var(--blue) 14%, transparent) }
+.wbToneBadge.tone-decision { color: var(--gold); background: color-mix(in srgb, var(--gold) 15%, transparent) }
+.wbToneBadge.tone-done { color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent) }
+.wbToneBadge.tone-failed { color: var(--red); background: color-mix(in srgb, var(--red) 15%, transparent) }
+.wbToneBadge.tone-queued { color: var(--violet); background: color-mix(in srgb, var(--violet) 14%, transparent) }
+.wbToneBadge.tone-paused { color: var(--slate); background: color-mix(in srgb, var(--slate) 14%, transparent) }
+.wbElapsed { flex: none; font: 11px var(--mono); color: var(--sub) }
+
+.wbPipelineRow {
+  display: flex;
+  align-items: stretch;
+  gap: 3px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.wbStageCell {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1 1 0;
+  min-width: 84px;
+}
+.wbStageArrow { color: var(--sub); opacity: .55; font-size: 12px; flex: none }
+.wbStageNode {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line-soft);
+  background: var(--base);
+  text-align: left;
+  white-space: normal;
+  min-height: 52px;
+}
+.wbStageNode:hover { border-color: var(--line-strong); background: var(--soft) }
+.wbStageNode.isFocus {
+  border-color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 12%, var(--base));
+}
+.wbStageNode.st-failed { border-color: color-mix(in srgb, var(--red) 50%, var(--line)) }
+.wbStageNode.st-stalled { border-color: color-mix(in srgb, var(--gold) 50%, var(--line)) }
+.wbStageNode.st-pending { opacity: .62 }
+.wbStageTop {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+}
+.wbStageTop strong { font-weight: 600; color: var(--ink-strong) }
+.wbStageShare {
+  margin-left: auto;
+  font: 600 10.5px var(--mono);
+  color: var(--sub);
+}
+.wbStageSub {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font: 10px var(--mono);
+  color: var(--sub);
+}
+.wbStageSub span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wbStageDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--slate);
+}
+.wbStageDot.st-done { background: var(--green) }
+.wbStageDot.st-active { background: var(--blue) }
+.wbStageDot.st-failed { background: var(--red) }
+.wbStageDot.st-stalled { background: var(--gold) }
+.wbStageDot.st-pending { background: var(--line-strong) }
+
+.wbTaskHeadline {
+  font-size: 12px;
+  color: var(--sub);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wbTaskHeadline.isDanger { color: var(--red) }
+
+/* Right Microscope */
+.wbMicroBody {
+  padding: 14px 16px 24px;
+  display: grid;
+  gap: 14px;
+}
+.wbMicroHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.wbMicroCrumb {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--sub);
+  margin-bottom: 3px;
+}
+.wbMicroCrumb strong { color: var(--blue) }
+.wbMicroHead h2 { font-size: 15px; font-weight: 600; color: var(--ink-strong); line-height: 1.38 }
+.wbKpiGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.wbKpi {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line-soft);
+  background: var(--base);
+  display: grid;
+  gap: 3px;
+}
+.wbKpi span { font-size: 11px; color: var(--sub) }
+.wbKpi strong {
+  font: 600 12.5px var(--mono);
+  color: var(--ink-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wbStateTxt.st-done { color: var(--green) }
+.wbStateTxt.st-active { color: var(--blue) }
+.wbStateTxt.st-failed { color: var(--red) }
+.wbStateTxt.st-stalled { color: var(--gold) }
+.wbSection {
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+  display: grid;
+  gap: 8px;
+}
+.wbSection h4 { font-size: 12px; font-weight: 600; color: var(--ink-soft) }
+.wbSecHead { display: flex; align-items: center; justify-content: space-between }
+.wbNoData { font-size: 12px; color: var(--sub) }
+.wbTokenDetailRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--sub);
+}
+.wbTokenDetailRow b { font-family: var(--mono); color: var(--ink-strong) }
+.wbActions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center }
+.wbConfirmInline { display: inline-flex; gap: 6px; align-items: center }
+.wbSteerRow { display: flex; align-items: center; gap: 6px; margin-top: 2px }
+.wbInlineCheck { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--sub); white-space: nowrap }
+.wbInlineCheck input { margin: 0 }
+.wbTimeline, .wbFileList, .wbCheckList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+.wbTimeline li {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: baseline;
+}
+.wbTimeline time { font: 11px var(--mono); color: var(--sub) }
+.wbTimeline small { font: 11px var(--mono); color: var(--sub); white-space: nowrap }
+.wbFileList li {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.wbFileKind {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--soft);
+  color: var(--sub);
+  flex: none;
+}
+.wbFileList code { max-width: 100%; overflow: hidden; text-overflow: ellipsis }
+.wbVerifyBox { display: grid; gap: 8px; font-size: 12px }
+.wbCmdRow { display: flex; gap: 12px; flex-wrap: wrap; color: var(--sub) }
+.wbCmdRow b { font-family: var(--mono); color: var(--ink-strong) }
+.wbDangerTxt { color: var(--red) !important }
+.wbCheckList li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: baseline;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: var(--base);
+}
+.wbCheckList li.chk-passed b { color: var(--green) }
+.wbCheckList li.chk-failed b { color: var(--red) }
+.wbCheckList li small { flex-basis: 100%; color: var(--sub) }
+.wbReviewBox {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line-soft);
+  background: var(--base);
+  display: grid;
+  gap: 5px;
+}
+.wbReviewBox > div { display: flex; align-items: center; gap: 8px; font-size: 12px }
+.wbReviewBox p { font-size: 12px; color: var(--ink-soft); white-space: pre-wrap; line-height: 1.48 }
+.wbFaultBanner {
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--red) 45%, var(--line));
+  background: color-mix(in srgb, var(--red) 10%, var(--base));
+  color: var(--red);
+  font-size: 12px;
+  display: grid;
+  gap: 3px;
+}
+.wbLogPre {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--line-soft);
+  background: var(--base);
+  font: 11px/1.5 var(--mono);
+  color: var(--ink-soft);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
+}
+@media (max-width: 900px) {
+  .wbGrid { grid-template-columns: 1fr; overflow-y: auto }
+  .wbListCol { border-right: 0; border-bottom: 1px solid var(--line); max-height: 46vh }
+}

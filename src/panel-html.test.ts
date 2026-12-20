@@ -102,8 +102,8 @@ test('内核连接胶囊、来源与决策内容在单卡和总账视图中正�
   assert.match(root.innerHTML, /停工巡检：运行中（仅识别）/)
   assert.match(root.innerHTML, /已停工 · 额度用完/)
   assert.match(root.innerHTML, /已停工 · 被中断 · 已自动续做 1\/2/)
-  assert.match(root.innerHTML, /已过期 · 项目经理 #113已结案/)
-  assert.match(root.innerHTML, /已过期 · 同一工作区已有后续派发/)
+  assert.doesNotMatch(root.innerHTML, /已过期 · 项目经理 #113已结案/)
+  assert.doesNotMatch(root.innerHTML, /已过期 · 同一工作区已有后续派发/)
 
   state = { ...state, projects: [bot], kernelStatus: { mode: 'hybrid', connected: false, error: '暂时连不上编排内核' } }
   await panel.loadView()
@@ -1138,13 +1138,15 @@ test('UT-351 模型设置页 projectOverrides 键名改为 projectId 并兼容�
   assert.equal(savedConfigs.length, 2)
   assert.equal((savedConfigs[1] as { roles: { backend: { effort: string } } }).roles.backend.effort, 'high')
 
-  // Force save allows explicit confirmation of unsupported effort
+  // Gemini models hard-block force-saving xhigh (must auto-fix to high).
   state.modelConfig.roles.backend.effort = 'xhigh'
   await panel.loadView()
   press({ act: 'save-models' })
   await flush()
-  press({ act: 'confirm-effort-save' })
+  assert.match(root.innerHTML, /gemini-\* 最高支持 high，不可强制保存 xhigh/)
+  assert.doesNotMatch(root.innerHTML, /data-act="confirm-effort-save"/)
+  press({ act: 'confirm-effort-fix' })
   await flush()
   assert.equal(savedConfigs.length, 3)
-  assert.equal((savedConfigs[2] as { roles: { backend: { effort: string } } }).roles.backend.effort, 'xhigh')
+  assert.equal((savedConfigs[2] as { roles: { backend: { effort: string } } }).roles.backend.effort, 'high')
 })
