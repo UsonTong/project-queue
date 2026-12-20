@@ -1743,15 +1743,16 @@ function pageIndex(index: number | undefined, length: number) {
   return Number.isSafeInteger(index) ? Math.min(last, Math.max(0, index!)) : 0
 }
 
-export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
-  const includeHidden = input.includeHidden === true
+export function currentView(s: Snapshot, input?: ViewRequest | null): QueueView {
+  const req = input && typeof input === 'object' ? input : {}
+  const includeHidden = req.includeHidden === true
   const hiddenProjects = s.projects.filter(p => isProjectHiddenOrTest(p))
   const hiddenProjectNames = new Set(hiddenProjects.map(p => p.name))
   const visibleProjectPool = includeHidden ? s.projects : s.projects.filter(p => !isProjectHiddenOrTest(p))
   const organized = organizeQueueCards(s.activeQueue, Date.now(), { includeHidden, hiddenProjectNames })
   const autoTab: TabId = s.initialTab === 'models' ? 'models' : organized.alive.length > 0 ? 'queue' : 'projects'
-  const tab: TabId = input.tab === 'projects' || input.tab === 'queue' || input.tab === 'models' ? input.tab : autoTab
-  const query = str(input.query).toLowerCase(), status = input.status
+  const tab: TabId = req.tab === 'projects' || req.tab === 'queue' || req.tab === 'models' ? req.tab : autoTab
+  const query = str(req.query).toLowerCase(), status = req.status
   const activeAll = visibleProjectPool.filter(p => !p.archived)
   const archivedAll = visibleProjectPool.filter(p => p.archived)
 
@@ -1767,7 +1768,7 @@ export function currentView(s: Snapshot, input: ViewRequest = {}): QueueView {
     return p.status === status
   })
   const filteredArchived = tab === 'projects' ? archivedAll.filter(matchQuery) : []
-  const page = tab === 'projects' ? pageIndex(input.page, filteredActive.length) : 0
+  const page = tab === 'projects' ? pageIndex(req.page, filteredActive.length) : 0
   const visibleProjects = tab === 'models' ? visibleProjectPool : filteredActive.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)
 
   const projectCounts = {
