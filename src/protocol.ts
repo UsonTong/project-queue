@@ -638,8 +638,7 @@ export type TaskUsageStep = {
   outputTokens: number
   totalTokens: number
   cacheHitRate?: number
-  costUsd: number
-  costCny: number
+  tokenShare?: number
   source: UsageSource
   startedAt?: number
   endedAt?: number
@@ -658,8 +657,6 @@ export type TaskUsageTotals = {
   outputTokens: number
   totalTokens: number
   cacheHitRate: number
-  costUsd: number
-  costCny: number
 }
 
 export type TaskUsageAnomaly = {
@@ -693,10 +690,7 @@ export type UsageBreakdownRow = {
   outputTokens: number
   totalTokens: number
   cacheHitRate: number
-  costUsd: number
-  costCny: number
   tokenShare?: number
-  costShare?: number
 }
 
 export type UsageTopTaskRow = {
@@ -708,8 +702,7 @@ export type UsageTopTaskRow = {
   reworkCount?: number
   totalTokens: number
   cacheHitRate?: number
-  costUsd: number
-  costCny: number
+  tokenShare?: number
 }
 
 export type UsageAnalyticsSummary = {
@@ -723,8 +716,6 @@ export type UsageAnalyticsSummary = {
   outputTokens: number
   totalTokens: number
   cacheHitRate: number
-  costUsd: number
-  costCny: number
 }
 
 export type CanvasUsageRange = 'today' | '7d' | '30d' | 'all'
@@ -767,30 +758,6 @@ export type CanvasExportUsageResult = {
   message: string
 }
 
-export type ModelPricingEntry = {
-  inputPer1M: number
-  cacheReadPer1M: number
-  outputPer1M: number
-  multiplier?: number
-  note?: string
-}
-export type ModelPricingConfig = {
-  version: number
-  usdToCny: number
-  defaultMultiplier: number
-  models: Record<string, ModelPricingEntry>
-}
-export type CanvasPricingResponse = {
-  supported: boolean
-  pricing?: ModelPricingConfig
-  message?: string
-}
-export type CanvasSavePricingResponse = {
-  supported: boolean
-  pricing?: ModelPricingConfig
-  message: string
-}
-
 declare module 'orca' {
   interface PluginRequests {
     'canvas.getState': { input: CanvasStateRequest; output: CanvasState }
@@ -812,8 +779,6 @@ declare module 'orca' {
     'canvas.getTaskUsage': { input: CanvasTaskUsageRequest; output: CanvasTaskUsageResult }
     'canvas.getUsageAnalytics': { input: CanvasUsageAnalyticsRequest | undefined; output: CanvasUsageAnalyticsResult }
     'canvas.exportUsage': { input: CanvasExportUsageRequest; output: CanvasExportUsageResult }
-    'canvas.getPricing': { input: undefined; output: CanvasPricingResponse }
-    'canvas.savePricing': { input: ModelPricingConfig; output: CanvasSavePricingResponse }
     'canvas.openWorkspace': { input: CanvasOpenWorkspaceRequest; output: CanvasOpenWorkspaceResult }
     'canvas.openChat': { input: { projectId: string; botName?: string; chatId?: string }; output: { message: string } }
     'canvas.openQueue': { input: CanvasOpenQueueRequest; output: { message: string; opened?: boolean; focused?: boolean } }

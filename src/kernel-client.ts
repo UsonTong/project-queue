@@ -262,8 +262,7 @@ export type KernelTaskUsageStep = {
   outputTokens: number
   totalTokens: number
   cacheHitRate?: number
-  costUsd: number
-  costCny: number
+  tokenShare?: number
   source: string
   startedAt?: number
   endedAt?: number
@@ -282,8 +281,6 @@ export type KernelTaskUsageTotals = {
   outputTokens: number
   totalTokens: number
   cacheHitRate: number
-  costUsd: number
-  costCny: number
 }
 
 export type KernelUsageAnomaly = {
@@ -314,10 +311,7 @@ export type KernelUsageBreakdownRow = {
   outputTokens: number
   totalTokens: number
   cacheHitRate: number
-  costUsd: number
-  costCny: number
   tokenShare?: number
-  costShare?: number
 }
 
 export type KernelUsageTopTaskRow = {
@@ -329,8 +323,7 @@ export type KernelUsageTopTaskRow = {
   reworkCount?: number
   totalTokens: number
   cacheHitRate?: number
-  costUsd: number
-  costCny: number
+  tokenShare?: number
 }
 
 export type KernelUsageAnalyticsSummary = {
@@ -344,8 +337,6 @@ export type KernelUsageAnalyticsSummary = {
   outputTokens: number
   totalTokens: number
   cacheHitRate: number
-  costUsd: number
-  costCny: number
 }
 
 export type KernelUsageAnalyticsParams = {
@@ -366,21 +357,6 @@ export type KernelUsageAnalytics = {
   byProject: KernelUsageBreakdownRow[]
   topTasks: KernelUsageTopTaskRow[]
   anomalies: KernelUsageAnomaly[]
-}
-
-export type KernelModelPricingEntry = {
-  inputPer1M: number
-  cacheReadPer1M: number
-  outputPer1M: number
-  multiplier?: number
-  note?: string
-}
-
-export type KernelModelPricing = {
-  version: number
-  usdToCny: number
-  defaultMultiplier: number
-  models: Record<string, KernelModelPricingEntry>
 }
 
 export class KernelHttpError extends Error {
@@ -599,7 +575,6 @@ function parseUsageAnomaly(row: unknown): KernelUsageAnomaly | null {
 function parseTaskUsageStep(row: unknown, idx: number): KernelTaskUsageStep {
   const raw = fields(row)
   const tokens = fields(raw.tokens)
-  const cost = fields(raw.cost)
   const inputTokens = Math.max(0, num(raw.inputTokens ?? raw.input_tokens ?? tokens.input ?? tokens.inputTokens))
   const cacheReadTokens = Math.max(0, num(raw.cacheReadTokens ?? raw.cache_read_tokens ?? raw.cachedTokens ?? tokens.cacheRead ?? tokens.cached))
   const uncachedInputTokens = Math.max(
@@ -647,8 +622,7 @@ function parseTaskUsageStep(row: unknown, idx: number): KernelTaskUsageStep {
     outputTokens,
     totalTokens,
     cacheHitRate,
-    costUsd: Math.max(0, num(raw.costUsd ?? raw.cost_usd ?? cost.usd)),
-    costCny: Math.max(0, num(raw.costCny ?? raw.cost_cny ?? cost.cny)),
+    ...(optNum(raw.tokenShare ?? raw.token_share) !== undefined ? { tokenShare: optNum(raw.tokenShare ?? raw.token_share) } : {}),
     source,
     ...(optNum(raw.startedAt ?? raw.started_at) !== undefined ? { startedAt: optNum(raw.startedAt ?? raw.started_at) } : {}),
     ...(optNum(raw.endedAt ?? raw.ended_at) !== undefined ? { endedAt: optNum(raw.endedAt ?? raw.ended_at) } : {}),
@@ -686,9 +660,7 @@ function parseTaskUsage(value: unknown, fallbackTaskId: string): KernelTaskUsage
       uncachedInputTokens,
       outputTokens,
       totalTokens,
-      cacheHitRate: optNum(t.cacheHitRate ?? t.cache_hit_rate) ?? (inputTokens > 0 ? cacheReadTokens / inputTokens : 0),
-      costUsd: Math.max(0, optNum(t.costUsd ?? t.cost_usd) ?? steps.reduce((acc, s) => acc + s.costUsd, 0)),
-      costCny: Math.max(0, optNum(t.costCny ?? t.cost_cny) ?? steps.reduce((acc, s) => acc + s.costCny, 0))
+      cacheHitRate: optNum(t.cacheHitRate ?? t.cache_hit_rate) ?? (inputTokens > 0 ? cacheReadTokens / inputTokens : 0)
     },
     anomalies: anomaliesRaw.map(parseUsageAnomaly).filter((a): a is KernelUsageAnomaly => a !== null)
   }
@@ -721,10 +693,7 @@ function parseBreakdownRow(row: unknown): KernelUsageBreakdownRow {
     outputTokens,
     totalTokens,
     cacheHitRate: optNum(raw.cacheHitRate ?? raw.cache_hit_rate) ?? (inputTokens > 0 ? cacheReadTokens / inputTokens : 0),
-    costUsd: Math.max(0, num(raw.costUsd ?? raw.cost_usd)),
-    costCny: Math.max(0, num(raw.costCny ?? raw.cost_cny)),
-    ...(optNum(raw.tokenShare ?? raw.token_share) !== undefined ? { tokenShare: optNum(raw.tokenShare ?? raw.token_share) } : {}),
-    ...(optNum(raw.costShare ?? raw.cost_share) !== undefined ? { costShare: optNum(raw.costShare ?? raw.cost_share) } : {})
+    ...(optNum(raw.tokenShare ?? raw.token_share) !== undefined ? { tokenShare: optNum(raw.tokenShare ?? raw.token_share) } : {})
   }
 }
 
@@ -739,8 +708,7 @@ function parseTopTaskRow(row: unknown): KernelUsageTopTaskRow {
     ...(optNum(raw.reworkCount ?? raw.rework_count) !== undefined ? { reworkCount: Math.max(0, num(raw.reworkCount ?? raw.rework_count)) } : {}),
     totalTokens: Math.max(0, num(raw.totalTokens ?? raw.total_tokens)),
     ...(optNum(raw.cacheHitRate ?? raw.cache_hit_rate) !== undefined ? { cacheHitRate: optNum(raw.cacheHitRate ?? raw.cache_hit_rate) } : {}),
-    costUsd: Math.max(0, num(raw.costUsd ?? raw.cost_usd)),
-    costCny: Math.max(0, num(raw.costCny ?? raw.cost_cny))
+    ...(optNum(raw.tokenShare ?? raw.token_share) !== undefined ? { tokenShare: optNum(raw.tokenShare ?? raw.token_share) } : {})
   }
 }
 
@@ -764,9 +732,7 @@ function parseUsageAnalytics(value: unknown): KernelUsageAnalytics {
       uncachedInputTokens,
       outputTokens,
       totalTokens,
-      cacheHitRate: optNum(s.cacheHitRate ?? s.cache_hit_rate) ?? (inputTokens > 0 ? cacheReadTokens / inputTokens : 0),
-      costUsd: Math.max(0, num(s.costUsd ?? s.cost_usd)),
-      costCny: Math.max(0, num(s.costCny ?? s.cost_cny))
+      cacheHitRate: optNum(s.cacheHitRate ?? s.cache_hit_rate) ?? (inputTokens > 0 ? cacheReadTokens / inputTokens : 0)
     },
     byStage: arrayOrEmpty(raw.byStage ?? raw.by_stage).map(parseBreakdownRow),
     byRole: arrayOrEmpty(raw.byRole ?? raw.by_role).map(parseBreakdownRow),
@@ -774,36 +740,6 @@ function parseUsageAnalytics(value: unknown): KernelUsageAnalytics {
     byProject: arrayOrEmpty(raw.byProject ?? raw.by_project).map(parseBreakdownRow),
     topTasks: arrayOrEmpty(raw.topTasks ?? raw.top_tasks).map(parseTopTaskRow).filter(r => r.taskId),
     anomalies: arrayOrEmpty(raw.anomalies).map(parseUsageAnomaly).filter((a): a is KernelUsageAnomaly => a !== null)
-  }
-}
-
-function parseModelPricing(value: unknown): KernelModelPricing {
-  const raw = fields(value)
-  const usdToCny = num(raw.usdToCny ?? raw.usd_to_cny, NaN)
-  const defaultMultiplier = num(raw.defaultMultiplier ?? raw.default_multiplier, 1)
-  const rawModels = raw.models
-  if (!Number.isFinite(usdToCny) || usdToCny <= 0 || !rawModels || typeof rawModels !== 'object' || Array.isArray(rawModels)) {
-    throw new Error('内核返回的模型单价格式异常')
-  }
-  const models: Record<string, KernelModelPricingEntry> = {}
-  for (const [modelName, entryVal] of Object.entries(rawModels as Record<string, unknown>)) {
-    const e = fields(entryVal)
-    const entry: KernelModelPricingEntry = {
-      inputPer1M: Math.max(0, num(e.inputPer1M ?? e.input_per_1m)),
-      cacheReadPer1M: Math.max(0, num(e.cacheReadPer1M ?? e.cache_read_per_1m)),
-      outputPer1M: Math.max(0, num(e.outputPer1M ?? e.output_per_1m))
-    }
-    const mult = optNum(e.multiplier)
-    if (mult !== undefined && mult > 0) entry.multiplier = mult
-    const note = strVal(e.note)
-    if (note) entry.note = note
-    models[modelName] = entry
-  }
-  return {
-    version: Math.max(1, Math.floor(num(raw.version, 1))),
-    usdToCny,
-    defaultMultiplier: defaultMultiplier > 0 ? defaultMultiplier : 1,
-    models
   }
 }
 
@@ -1140,13 +1076,5 @@ export class KernelClient {
     if (params.until !== undefined && params.until !== '') query.set('until', String(params.until))
     if (params.projectId) query.set('projectId', params.projectId)
     return this.requestText('/api/analytics/usage/export?' + query.toString(), { timeoutMs: 15000 })
-  }
-
-  async getPricing(): Promise<KernelModelPricing> {
-    return parseModelPricing(await this.request('/api/pricing', undefined, { timeoutMs: 4000 }))
-  }
-
-  async savePricing(pricing: KernelModelPricing): Promise<KernelModelPricing> {
-    return parseModelPricing(await this.request('/api/pricing', undefined, { method: 'PUT', body: pricing, timeoutMs: 5000 }))
   }
 }

@@ -88,24 +88,216 @@ export function formatTokensCompact(n?: number): string {
   return Math.round(value).toLocaleString('zh-CN')
 }
 
-export function formatUsd(n?: number): string {
-  const v = typeof n === 'number' && Number.isFinite(n) ? Math.max(0, n) : 0
-  if (v === 0) return '$0.00'
-  if (v < 0.01) return `$${v.toFixed(4)}`
-  return `$${v.toFixed(3)}`
-}
-
-export function formatCny(n?: number): string {
-  const v = typeof n === 'number' && Number.isFinite(n) ? Math.max(0, n) : 0
-  if (v === 0) return '¥0.00'
-  if (v < 0.01) return `¥${v.toFixed(4)}`
-  return `¥${v.toFixed(2)}`
-}
-
 export function formatPct(rate?: number): string {
   if (typeof rate !== 'number' || !Number.isFinite(rate)) return '—'
   const pct = rate > 1 ? rate : rate * 100
   return `${Math.max(0, Math.min(100, pct)).toFixed(1)}%`
+}
+
+export function resolveTokenShare(explicit: number | undefined, value: number, total: number): number {
+  if (typeof explicit === 'number' && Number.isFinite(explicit)) {
+    const normalized = explicit > 1 ? explicit / 100 : explicit
+    return Math.max(0, Math.min(1, normalized))
+  }
+  const safeValue = typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0
+  const safeTotal = typeof total === 'number' && Number.isFinite(total) ? total : 0
+  if (safeTotal <= 0) return 0
+  return Math.max(0, Math.min(1, safeValue / safeTotal))
+}
+
+export function formatTokenSharePct(explicit: number | undefined, value: number, total: number): string {
+  const ratio = resolveTokenShare(explicit, value, total)
+  if (!Number.isFinite(ratio) || ratio <= 0) return '0%'
+  return `${(ratio * 100).toFixed(1)}%`
+}
+
+const STAGE_CANONICAL: Record<string, string> = {
+  plan: 'plan',
+  planning: 'plan',
+  coding: 'coding',
+  code: 'coding',
+  implement: 'coding',
+  rework: 'rework',
+  review: 'review',
+  cross_model_review: 'review',
+  verify: 'verify',
+  verification: 'verify',
+  test: 'verify',
+  handoff: 'handoff',
+  failover: 'handoff',
+  merge: 'merge',
+  deliver: 'merge'
+}
+
+export function normalizeUsageStageKey(stage: string): string {
+  const key = (stage || '').toLowerCase()
+  return STAGE_CANONICAL[key] || key || 'unknown'
+}
+
+export function usageStageColorClass(stage: string): string {
+  const key = normalizeUsageStageKey(stage)
+  if (key === 'plan' || key === 'coding' || key === 'rework' || key === 'review' || key === 'verify' || key === 'handoff') {
+    return `stg-${key}`
+  }
+  return 'stg-other'
+}
+
+export type TaskStageShareSummary = {
+  key: string
+  label: string
+  runs: number
+  inputTokens: number
+  cacheReadTokens: number
+  uncachedInputTokens: number
+  outputTokens: number
+  totalTokens: number
+  share: number
+}
+
+export function aggregateTaskStageShares(steps: TaskUsageStep[], totalTokens?: number): TaskStageShareSummary[] {
+  const map = new Map<string, TaskStageShareSummary & { explicitShareSum: number; allExplicit: boolean }>()
+  for (const step of steps) {
+    const key = normalizeUsageStageKey(step.stage)
+    const hasExplicit = typeof step.tokenShare === 'number' && Number.isFinite(step.tokenShare)
+    const clampedExplicit = hasExplicit ? Math.max(0, Math.min(1, step.tokenShare! > 1 ? step.tokenShare! / 100 : step.tokenShare!)) : 0
+    const existing = map.get(key)
+    if (existing) {
+      existing.runs += 1
+      existing.inputTokens += Math.max(0, step.inputTokens || 0)
+      existing.cacheReadTokens += Math.max(0, step.cacheReadTokens || 0)
+      existing.uncachedInputTokens += Math.max(0, step.uncachedInputTokens || 0)
+      existing.outputTokens += Math.max(0, step.outputTokens || 0)
+      existing.totalTokens += Math.max(0, step.totalTokens || 0)
+      existing.explicitShareSum += clampedExplicit
+      existing.allExplicit = existing.allExplicit && hasExplicit
+    } else {
+      map.set(key, {
+        key,
+        label: usageStageLabel(key, step.stageLabel),
+        runs: 1,
+        inputTokens: Math.max(0, step.inputTokens || 0),
+        cacheReadTokens: Math.max(0, step.cacheReadTokens || 0),
+        uncachedInputTokens: Math.max(0, step.uncachedInputTokens || 0),
+        outputTokens: Math.max(0, step.outputTokens || 0),
+        totalTokens: Math.max(0, step.totalTokens || 0),
+        share: 0,
+        explicitShareSum: clampedExplicit,
+        allExplicit: hasExplicit
+      })
+    }
+  }
+  const sumSteps = steps.reduce((acc, s) => acc + Math.max(0, s.totalTokens || 0), 0)
+  const denom = typeof totalTokens === 'number' && Number.isFinite(totalTokens) && totalTokens > 0 ? totalTokens : sumSteps
+  const entries = [...map.values()].map(item => ({
+    key: item.key,
+    label: item.label,
+    runs: item.runs,
+    inputTokens: item.inputTokens,
+    cacheReadTokens: item.cacheReadTokens,
+    uncachedInputTokens: item.uncachedInputTokens,
+    outputTokens: item.outputTokens,
+    totalTokens: item.totalTokens,
+    share: item.allExplicit
+      ? Math.max(0, Math.min(1, item.explicitShareSum))
+      : resolveTokenShare(undefined, item.totalTokens, denom)
+  }))
+  entries.sort((a, b) => b.totalTokens - a.totalTokens || b.share - a.share || b.runs - a.runs)
+  return entries
+}
+
+function isCostKey(key: string): boolean {
+  const k = key.trim()
+  return (
+    /^(?:cost|price|pricing)(?:_|-|\s|\(|$)/i.test(k) ||
+    /^(?:cost|price|pricing)[A-Z]/.test(k) ||
+    /费用|金额|单价/.test(k)
+  )
+}
+
+function stripJsonCostKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripJsonCostKeys)
+  if (!value || typeof value !== 'object') return value
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (isCostKey(k)) continue
+    out[k] = stripJsonCostKeys(v)
+  }
+  return out
+}
+
+function parseCsvRows(input: string): string[][] {
+  const rows: string[][] = []
+  let row: string[] = []
+  let cell = ''
+  let inQuotes = false
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (input[i + 1] === '"') {
+          cell += '"'
+          i += 1
+        } else {
+          inQuotes = false
+        }
+      } else {
+        cell += ch
+      }
+      continue
+    }
+    if (ch === '"') {
+      inQuotes = true
+    } else if (ch === ',') {
+      row.push(cell)
+      cell = ''
+    } else if (ch === '\r') {
+      if (input[i + 1] === '\n') i += 1
+      row.push(cell)
+      rows.push(row)
+      row = []
+      cell = ''
+    } else if (ch === '\n') {
+      row.push(cell)
+      rows.push(row)
+      row = []
+      cell = ''
+    } else {
+      cell += ch
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell)
+    rows.push(row)
+  }
+  return rows
+}
+
+function formatCsvCell(value: string): string {
+  if (/[",\r\n]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`
+  }
+  return value
+}
+
+export function stripCostFieldsFromExport(format: 'csv' | 'json', content: string): string {
+  const cleaned = content.replace(/^\uFEFF/, '')
+  if (!cleaned.trim()) return cleaned
+  if (format === 'json') {
+    try {
+      const parsed = JSON.parse(cleaned)
+      return JSON.stringify(stripJsonCostKeys(parsed), null, 2)
+    } catch {
+      return cleaned
+    }
+  }
+  const rows = parseCsvRows(cleaned).filter(r => r.some(c => c.length > 0))
+  if (rows.length === 0) return ''
+  const headers = rows[0]
+  const keepIndexes = headers.map((h, idx) => (isCostKey(h) ? -1 : idx)).filter(idx => idx >= 0)
+  if (keepIndexes.length === headers.length) return cleaned
+  return rows
+    .map(r => keepIndexes.map(idx => formatCsvCell(r[idx] ?? '')).join(','))
+    .join('\n') + '\n'
 }
 
 export function formatDurationMs(ms?: number): string {
