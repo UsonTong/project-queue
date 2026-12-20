@@ -4,8 +4,8 @@ import type {
 } from './protocol'
 import type { Usage, UsageState } from './token-usage'
 import {
-  formatCny, formatDurationMs, formatPct, formatTokens, formatTokensCompact, formatUsd,
-  usageRoleLabel, usageStageLabel
+  formatDurationMs, formatPct, formatTokens, formatTokensCompact, formatTokenSharePct,
+  resolveTokenShare, usageRoleLabel, usageStageColorClass, usageStageLabel
 } from './usage-format'
 
 const format = (n: number) => n.toLocaleString('zh-CN')
@@ -15,7 +15,7 @@ const RANGE_OPTIONS: { value: CanvasUsageRange; label: string }[] = [
   { value: '30d', label: '近 30 天' },
   { value: 'all', label: '全部' }
 ]
-type MonitorTab = 'reconcile' | 'stage' | 'role' | 'model' | 'top'
+type MonitorTab = 'stage' | 'role' | 'model' | 'top' | 'reconcile'
 
 function UsageRow({ name, stats: s, task }: { name: string; stats: Usage['total']; task?: boolean }) {
   return <div className={'usageRow' + (task ? ' usageTask' : '')}>
@@ -27,55 +27,129 @@ function UsageRow({ name, stats: s, task }: { name: string; stats: Usage['total'
   </div>
 }
 
-function sharePct(explicit: number | undefined, value: number, total: number): number {
-  if (typeof explicit === 'number' && Number.isFinite(explicit)) {
-    return Math.max(0, Math.min(100, explicit > 1 ? explicit : explicit * 100))
-  }
-  return total > 0 ? Math.max(0, Math.min(100, (value / total) * 100)) : 0
+function effectiveTotal(summaryTotal: number | undefined, items: { totalTokens: number }[]): number {
+  if (typeof summaryTotal === 'number' && Number.isFinite(summaryTotal) && summaryTotal > 0) return summaryTotal
+  return items.reduce((acc, item) => acc + Math.max(0, item.totalTokens || 0), 0)
+}
+
+function tokenDetailLine(row: { inputTokens: number; cacheReadTokens: number; outputTokens: number }): string {
+  return `入 ${formatTokensCompact(row.inputTokens)} · 缓 ${formatTokensCompact(row.cacheReadTokens)} · 出 ${formatTokensCompact(row.outputTokens)}`
+}
+
+function StageShareOverview({
+  rows,
+  totalTokens
+}: {
+  rows: UsageBreakdownRow[]
+  totalTokens: number
+}) {
+  const denom = effectiveTotal(totalTokens, rows)
+  const sorted = [...rows].sort((a, b) => {
+    const sa = resolveTokenShare(a.tokenShare, a.totalTokens, denom)
+    const sb = resolveTokenShare(b.tokenShare, b.totalTokens, denom)
+    return sb - sa || b.totalTokens - a.totalTokens
+  })
+  const hasTokenData = sorted.some(r => resolveTokenShare(r.tokenShare, r.totalTokens, denom) > 0)
+
+  return (
+    <div className="stageStackChart" aria-label="各环节 Token 用量占比汇总">
+      <div className="stageStackHead">
+        <strong>各环节 Token 用量占比</strong>
+        <span>{denom > 0 ? `总计 ${formatTokensCompact(denom)}` : '暂无数据'}</span>
+      </div>
+      {!hasTokenData ? (
+        <p className="stageEmptyHint">当前范围总 Token 为 0，占比暂为 0%</p>
+      ) : (
+        <>
+          <div className="stageStackBar" role="img" aria-label="各环节 Token 占比条形图">
+            {sorted.map(row => {
+              const pct = resolveTokenShare(row.tokenShare, row.totalTokens, denom) * 100
+              if (pct <= 0) return null
+              const label = usageStageLabel(row.key, row.label)
+              return (
+                <i
+                  key={row.key}
+                  className={usageStageColorClass(row.key)}
+                  style={{ width: `${pct}%` }}
+                  title={`${label}：${pct.toFixed(1)}% · ${formatTokens(row.totalTokens)} Token · ${row.runs} 次`}
+                />
+              )
+            })}
+          </div>
+          <div className="stageStackLegend">
+            {sorted.map(row => {
+              const label = usageStageLabel(row.key, row.label)
+              const pctText = formatTokenSharePct(row.tokenShare, row.totalTokens, denom)
+              return (
+                <span key={row.key} className="stageChip" title={`${label}：${formatTokens(row.totalTokens)} Token（${row.runs} 次）`}>
+                  <i className={'stageDot ' + usageStageColorClass(row.key)}/>
+                  <span>{label}</span>
+                  <b>{pctText}</b>
+                  <small>{row.runs}次</small>
+                </span>
+              )
+            })}
+          </div>
+        </>
+      )}
+    </div>
+  )
 }
 
 function BreakdownTable({
   rows,
   mode,
-  totalTokens,
-  totalCostUsd
+  totalTokens
 }: {
   rows: UsageBreakdownRow[]
   mode: 'stage' | 'role' | 'model'
   totalTokens: number
-  totalCostUsd: number
 }) {
   if (!rows.length) return <p className="analyticsEmpty">当前筛选范围暂无分项统计</p>
+  const denom = effectiveTotal(totalTokens, rows)
+  const sorted = [...rows].sort((a, b) => {
+    const sa = resolveTokenShare(a.tokenShare, a.totalTokens, denom)
+    const sb = resolveTokenShare(b.tokenShare, b.totalTokens, denom)
+    return sb - sa || b.totalTokens - a.totalTokens
+  })
+
   if (mode === 'stage') {
     return (
       <div className="analyticsList">
         <div className="analyticsRow analyticsHead stageCols">
           <span>环节</span>
-          <span>次数 / 失败</span>
+          <span>运行 / 失败</span>
           <span>平均耗时</span>
-          <span>Token（占比）</span>
-          <span>费用（占比）</span>
+          <span>总 Token（分项）</span>
+          <span>占比（%）</span>
         </div>
-        {rows.map(row => {
+        {sorted.map(row => {
           const label = usageStageLabel(row.key, row.label)
-          const tokPct = sharePct(row.tokenShare, row.totalTokens, totalTokens)
-          const costPct = sharePct(row.costShare, row.costUsd, totalCostUsd)
+          const ratio = resolveTokenShare(row.tokenShare, row.totalTokens, denom)
+          const pct = ratio * 100
+          const pctText = formatTokenSharePct(row.tokenShare, row.totalTokens, denom)
           const failTotal = (row.failures || 0) + (row.rejects || 0)
+          const colorCls = usageStageColorClass(row.key)
           return (
             <div key={row.key} className="analyticsRow stageCols">
-              <strong title={row.key}>{label}</strong>
+              <strong className="stageNameCell" title={row.key}>
+                <i className={'stageDot ' + colorCls}/>
+                <span>{label}</span>
+              </strong>
               <span className="numCell">
-                {row.runs}
-                {failTotal > 0 ? <em className="failMark"> / {failTotal}</em> : ' / 0'}
+                {row.runs}次
+                {failTotal > 0 ? <em className="failMark"> / {failTotal}</em> : ''}
               </span>
               <span className="numCell">{formatDurationMs(row.avgDurationMs)}</span>
-              <span className="numCell shareCell">
-                <span>{formatTokensCompact(row.totalTokens)} <b>{tokPct.toFixed(0)}%</b></span>
-                <span className="shareBar"><i style={{ width: `${tokPct}%` }}/></span>
+              <span className="tokenTotalCell" title={formatTokens(row.totalTokens)}>
+                <b>{formatTokensCompact(row.totalTokens)}</b>
+                <small className="tokenBreakSub">{tokenDetailLine(row)}</small>
               </span>
               <span className="numCell shareCell">
-                <span>{formatCny(row.costCny)} <b>{costPct.toFixed(0)}%</b></span>
-                <span className="shareBar costBar"><i style={{ width: `${costPct}%` }}/></span>
+                <span className="shareValueRow">
+                  <b className="sharePctStrong">{pctText}</b>
+                </span>
+                <span className={'shareBar ' + colorCls}><i style={{ width: `${pct}%` }}/></span>
               </span>
             </div>
           )
@@ -83,25 +157,35 @@ function BreakdownTable({
       </div>
     )
   }
+
   return (
     <div className="analyticsList">
       <div className="analyticsRow analyticsHead roleCols">
         <span>{mode === 'role' ? '角色' : '模型'}</span>
-        <span>次数</span>
+        <span>运行次数</span>
         <span>缓存率</span>
-        <span>Token</span>
-        <span>费用</span>
+        <span>总 Token（分项）</span>
+        <span>占比（%）</span>
       </div>
-      {rows.map(row => {
+      {sorted.map(row => {
         const label = mode === 'role' ? usageRoleLabel(row.label || row.key) : (row.label || row.key)
+        const ratio = resolveTokenShare(row.tokenShare, row.totalTokens, denom)
+        const pct = ratio * 100
+        const pctText = formatTokenSharePct(row.tokenShare, row.totalTokens, denom)
         return (
           <div key={row.key} className="analyticsRow roleCols">
             <strong title={row.key}>{label}</strong>
-            <span className="numCell">{row.runs}{row.failures > 0 ? <em className="failMark"> ({row.failures}败)</em> : ''}</span>
+            <span className="numCell">{row.runs}次{row.failures > 0 ? <em className="failMark"> ({row.failures}败)</em> : ''}</span>
             <span className="numCell">{formatPct(row.cacheHitRate)}</span>
-            <span className="numCell" title={formatTokens(row.totalTokens)}>{formatTokensCompact(row.totalTokens)}</span>
-            <span className="numCell" title={`${formatUsd(row.costUsd)} / ${formatCny(row.costCny)}`}>
-              {formatCny(row.costCny)}
+            <span className="tokenTotalCell" title={formatTokens(row.totalTokens)}>
+              <b>{formatTokensCompact(row.totalTokens)}</b>
+              <small className="tokenBreakSub">{tokenDetailLine(row)}</small>
+            </span>
+            <span className="numCell shareCell">
+              <span className="shareValueRow">
+                <b className="sharePctStrong">{pctText}</b>
+              </span>
+              <span className="shareBar"><i style={{ width: `${pct}%` }}/></span>
             </span>
           </div>
         )
@@ -112,20 +196,16 @@ function BreakdownTable({
 
 export function TokenMonitor({
   state,
-  pricingVersion = 0,
-  onOpenPricing,
   onSelectTask,
   notify
 }: {
   state?: CanvasState & UsageState
-  pricingVersion?: number
-  onOpenPricing?: () => void
   onSelectTask?: (taskId: string) => void
   notify?: (message: string) => void
 }) {
   const u = state?.usage
   const [open, setOpen] = useState(false)
-  const [tab, setTab] = useState<MonitorTab>('reconcile')
+  const [tab, setTab] = useState<MonitorTab>('stage')
   const [range, setRange] = useState<CanvasUsageRange>('7d')
   const [analytics, setAnalytics] = useState<{ loading: boolean; data?: CanvasUsageAnalyticsResult }>({ loading: false })
   const [exporting, setExporting] = useState<'csv' | 'json' | null>(null)
@@ -144,7 +224,7 @@ export function TokenMonitor({
         loading: false,
         data: {
           supported: false, byStage: [], byRole: [], byModel: [], byProject: [], topTasks: [], anomalies: [],
-          message: '当前内核暂未启用成本回溯分析'
+          message: '当前内核暂未启用 Token 用量分析'
         }
       })
     }
@@ -152,8 +232,8 @@ export function TokenMonitor({
 
   useEffect(() => {
     if (!open || tab === 'reconcile') return
-    void loadAnalytics(range, pricingVersion > 0)
-  }, [open, tab, range, pricingVersion, loadAnalytics])
+    void loadAnalytics(range, false)
+  }, [open, tab, range, loadAnalytics])
 
   const handleExport = async (fmt: 'csv' | 'json') => {
     if (exporting) return
@@ -190,16 +270,19 @@ export function TokenMonitor({
 
   const a = analytics.data
   const summary = a?.summary
+  const topTasksTotal = a ? effectiveTotal(summary?.totalTokens, a.topTasks) : 0
+  const sortedTopTasks = a ? [...a.topTasks].sort((x, y) => {
+    const sx = resolveTokenShare(x.tokenShare, x.totalTokens, topTasksTotal)
+    const sy = resolveTokenShare(y.tokenShare, y.totalTokens, topTasksTotal)
+    return sy - sx || y.totalTokens - x.totalTokens
+  }) : []
 
   return <details className="usageMonitor" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
     <summary>今日用量 {u ? format(u.total.today) : '—'}{u?.total.alerts.length ? ' ⚠' : ''}</summary>
     <section aria-label="用量监控" className="usagePopover">
       <div className="usageTopHead">
-        <h3>Token 用量与成本回溯 <small>只读 · 零差额核对</small></h3>
+        <h3>Token 用量与占比分析 <small>只读 · 零差额核对</small></h3>
         <div className="usageHeadBtns">
-          {onOpenPricing && (
-            <button type="button" className="btnXs usageActionBtn" onClick={onOpenPricing}>单价设置</button>
-          )}
           <button type="button" className="btnXs usageActionBtn" disabled={exporting !== null} onClick={() => void handleExport('csv')}>
             {exporting === 'csv' ? '导出中…' : '导出 CSV'}
           </button>
@@ -211,11 +294,11 @@ export function TokenMonitor({
 
       <div className="usageSubTabs" role="tablist" aria-label="Token 监控子视图">
         {([
-          ['reconcile', '四层核对'],
           ['stage', '按环节'],
           ['role', '按角色'],
           ['model', '按模型'],
-          ['top', 'Top 任务']
+          ['top', 'Top 任务'],
+          ['reconcile', '四层核对']
         ] as const).map(([key, label]) => (
           <button
             key={key}
@@ -287,21 +370,23 @@ export function TokenMonitor({
           </div>
 
           {analytics.loading && !a ? (
-            <p className="analyticsEmpty">正在读取分步成本回溯数据…</p>
+            <p className="analyticsEmpty">正在读取各环节 Token 用量数据…</p>
           ) : !a?.supported ? (
             <div className="analyticsMutedBox">
-              <strong>分步成本账本暂未开启</strong>
-              <p>{a?.message || '升级编排内核后自动显示环节/角色/模型成本分析。现有 CC Switch 四层核对不受影响。'}</p>
+              <strong>分步 Token 账本暂未开启</strong>
+              <p>{a?.message || '升级编排内核后自动显示环节/角色/模型 Token 占比分析。现有 CC Switch 四层核对不受影响。'}</p>
+              <button type="button" className="btnXs usageActionBtn" style={{ alignSelf: 'flex-start', marginTop: 4 }} onClick={() => setTab('reconcile')}>
+                查看四层核对
+              </button>
             </div>
           ) : (
             <>
               {summary && (
                 <div className="analyticsSummary">
                   <div><span>总步数</span><b>{summary.runs}</b></div>
-                  <div><span>失败/返工</span><b>{summary.failures}{summary.reworkCount ? ` / ${summary.reworkCount}` : ''}</b></div>
+                  <div><span>失败 / 返工</span><b>{summary.failures}{summary.reworkCount ? ` / ${summary.reworkCount}` : ''}</b></div>
                   <div><span>缓存命中</span><b>{formatPct(summary.cacheHitRate)}</b></div>
                   <div><span>总 Token</span><b title={formatTokens(summary.totalTokens)}>{formatTokensCompact(summary.totalTokens)}</b></div>
-                  <div><span>估算费用</span><b title={`${formatUsd(summary.costUsd)} / ${formatCny(summary.costCny)}`}>{formatCny(summary.costCny)}</b></div>
                 </div>
               )}
 
@@ -314,19 +399,20 @@ export function TokenMonitor({
               )}
 
               {tab === 'stage' && (
-                <BreakdownTable
-                  rows={a.byStage}
-                  mode="stage"
-                  totalTokens={summary?.totalTokens ?? 0}
-                  totalCostUsd={summary?.costUsd ?? 0}
-                />
+                <>
+                  <StageShareOverview rows={a.byStage} totalTokens={summary?.totalTokens ?? 0}/>
+                  <BreakdownTable
+                    rows={a.byStage}
+                    mode="stage"
+                    totalTokens={summary?.totalTokens ?? 0}
+                  />
+                </>
               )}
               {tab === 'role' && (
                 <BreakdownTable
                   rows={a.byRole}
                   mode="role"
                   totalTokens={summary?.totalTokens ?? 0}
-                  totalCostUsd={summary?.costUsd ?? 0}
                 />
               )}
               {tab === 'model' && (
@@ -334,42 +420,51 @@ export function TokenMonitor({
                   rows={a.byModel}
                   mode="model"
                   totalTokens={summary?.totalTokens ?? 0}
-                  totalCostUsd={summary?.costUsd ?? 0}
                 />
               )}
               {tab === 'top' && (
-                a.topTasks.length === 0 ? (
+                sortedTopTasks.length === 0 ? (
                   <p className="analyticsEmpty">当前筛选范围暂无消耗任务记录</p>
                 ) : (
                   <div className="analyticsList">
                     <div className="analyticsRow analyticsHead topCols">
-                      <span>任务（点击看瀑布账单）</span>
-                      <span>步数</span>
-                      <span>Token</span>
-                      <span>费用</span>
+                      <span>任务（点击看瀑布占比）</span>
+                      <span>运行次数</span>
+                      <span>总 Token</span>
+                      <span>占比（%）</span>
                     </div>
-                    {a.topTasks.map(row => (
-                      <button
-                        key={row.taskId}
-                        type="button"
-                        className="analyticsRow topCols topTaskBtn"
-                        onClick={() => {
-                          onSelectTask?.(row.taskId)
-                          setOpen(false)
-                        }}
-                      >
-                        <span className="topTaskInfo">
-                          <strong title={row.title || row.taskId}>{row.title || row.taskId}</strong>
-                          {(row.projectName || row.projectId) && <small>{row.projectName || row.projectId}</small>}
-                        </span>
-                        <span className="numCell">
-                          {row.runs}
-                          {row.reworkCount ? <em className="failMark"> 返{row.reworkCount}</em> : null}
-                        </span>
-                        <span className="numCell" title={formatTokens(row.totalTokens)}>{formatTokensCompact(row.totalTokens)}</span>
-                        <span className="numCell" title={formatUsd(row.costUsd)}>{formatCny(row.costCny)}</span>
-                      </button>
-                    ))}
+                    {sortedTopTasks.map(row => {
+                      const ratio = resolveTokenShare(row.tokenShare, row.totalTokens, topTasksTotal)
+                      const pct = ratio * 100
+                      const pctText = formatTokenSharePct(row.tokenShare, row.totalTokens, topTasksTotal)
+                      return (
+                        <button
+                          key={row.taskId}
+                          type="button"
+                          className="analyticsRow topCols topTaskBtn"
+                          onClick={() => {
+                            onSelectTask?.(row.taskId)
+                            setOpen(false)
+                          }}
+                        >
+                          <span className="topTaskInfo">
+                            <strong title={row.title || row.taskId}>{row.title || row.taskId}</strong>
+                            {(row.projectName || row.projectId) && <small>{row.projectName || row.projectId}</small>}
+                          </span>
+                          <span className="numCell">
+                            {row.runs}次
+                            {row.reworkCount ? <em className="failMark"> 返{row.reworkCount}</em> : null}
+                          </span>
+                          <span className="numCell" title={formatTokens(row.totalTokens)}>{formatTokensCompact(row.totalTokens)}</span>
+                          <span className="numCell shareCell">
+                            <span className="shareValueRow">
+                              <b className="sharePctStrong">{pctText}</b>
+                            </span>
+                            <span className="shareBar"><i style={{ width: `${pct}%` }}/></span>
+                          </span>
+                        </button>
+                      )
+                    })}
                   </div>
                 )
               )}

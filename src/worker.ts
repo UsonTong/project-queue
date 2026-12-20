@@ -1,4 +1,5 @@
 import { tokenReader } from './token-reader.ts'
+import { stripCostFieldsFromExport } from './usage-format.ts'
 import type { PluginPanelEvents, PluginRequests, PluginRequestInput, PluginRequestOutput } from 'orca/host'
 import type { OrcaWorkerApi, Disposable, PanelRequestContext } from 'orca/worker'
 // Orca supplies the Node runtime. Its generated author typings omit Node modules.
@@ -17,7 +18,7 @@ import {
   homeChatFor, isBotMissingError, itemKey, localState, object, parseModelConfig, parseProjectConfig, rows, short, str
 } from './queue-core.ts'
 import type { ProjectConfig, ProjectGroup, Row, Sources } from './queue-core'
-import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, CanvasPolicy, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, ModelPricingConfig, ModelPricingEntry, Project, ProjectAction, Respond, SchedulerLimits, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
+import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, CanvasPolicy, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SchedulerLimits, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
 import type { QueueCard, QueueUpdate } from './protocol'
 import { botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues, parseCachedCatalog } from './model-catalog.ts'
 import type { BotLaunch } from './model-catalog'
@@ -2209,52 +2210,12 @@ export function createWorker(
       }
     }
 
-    function validatePricingConfig(input: unknown): ModelPricingConfig {
-      const raw = object(input)
-      const usdToCny = Number(raw.usdToCny)
-      const defaultMultiplier = raw.defaultMultiplier === undefined ? 1 : Number(raw.defaultMultiplier)
-      if (!Number.isFinite(usdToCny) || usdToCny <= 0 || usdToCny > 100) {
-        throw new Error('汇率 usdToCny 必须是 0 到 100 之间的正数')
-      }
-      if (!Number.isFinite(defaultMultiplier) || defaultMultiplier <= 0 || defaultMultiplier > 20) {
-        throw new Error('默认折扣倍数必须是 0 到 20 之间的正数')
-      }
-      if (!raw.models || typeof raw.models !== 'object' || Array.isArray(raw.models)) {
-        throw new Error('模型单价列表格式无效')
-      }
-      const models: Record<string, ModelPricingEntry> = {}
-      for (const [rawKey, entryVal] of Object.entries(raw.models as Record<string, unknown>)) {
-        const key = rawKey.trim()
-        if (!key) throw new Error('模型名称不能为空')
-        const e = object(entryVal)
-        const inputPer1M = Number(e.inputPer1M)
-        const cacheReadPer1M = Number(e.cacheReadPer1M)
-        const outputPer1M = Number(e.outputPer1M)
-        if (!Number.isFinite(inputPer1M) || inputPer1M < 0) throw new Error(`模型 ${key} 输入单价必须为非负数`)
-        if (!Number.isFinite(cacheReadPer1M) || cacheReadPer1M < 0) throw new Error(`模型 ${key} 缓存读取单价必须为非负数`)
-        if (!Number.isFinite(outputPer1M) || outputPer1M < 0) throw new Error(`模型 ${key} 输出单价必须为非负数`)
-        const entry: ModelPricingEntry = { inputPer1M, cacheReadPer1M, outputPer1M }
-        if (e.multiplier !== undefined && e.multiplier !== null && e.multiplier !== '') {
-          const multiplier = Number(e.multiplier)
-          if (!Number.isFinite(multiplier) || multiplier <= 0 || multiplier > 20) {
-            throw new Error(`模型 ${key} 折扣倍数必须是 0 到 20 之间的正数`)
-          }
-          entry.multiplier = multiplier
-        }
-        const note = str(e.note)
-        if (note) entry.note = note
-        models[key] = entry
-      }
-      const version = Number.isFinite(Number(raw.version)) && Number(raw.version) >= 1 ? Math.floor(Number(raw.version)) : 1
-      return { version, usdToCny, defaultMultiplier, models }
-    }
-
     async function getTaskUsage(input: PluginRequestInput<'canvas.getTaskUsage'>) {
       const taskId = str(input.taskId)
       if (!taskId) return { supported: false, steps: [], anomalies: [], message: '缺少任务编号' }
       const task = canvas?.projects.flatMap(p => p.tasks).find(t => t.id === taskId)
       if (task && task.source && task.source !== 'kernel') {
-        return { supported: false, steps: [], anomalies: [], message: '非内核任务暂无分步 Token 账单' }
+        return { supported: false, steps: [], anomalies: [], message: '非内核任务暂无分步 Token 用量' }
       }
       const client = await resolveCanvasClient()
       if (!client) return { supported: false, steps: [], anomalies: [], message: '内核暂未连接' }
@@ -2276,7 +2237,7 @@ export function createWorker(
       if (mode === 'bots') {
         return {
           supported: false, byStage: [], byRole: [], byModel: [], byProject: [], topTasks: [], anomalies: [],
-          message: '当前仅使用机器人数据，成本回溯需在内核模式启用'
+          message: '当前仅使用机器人数据，Token 用量分析需在内核模式启用'
         }
       }
       const client = await resolveCanvasClient()
@@ -2301,7 +2262,7 @@ export function createWorker(
         if (error instanceof KernelHttpError && error.status === 404) {
           return {
             supported: false, byStage: [], byRole: [], byModel: [], byProject: [], topTasks: [], anomalies: [],
-            message: '当前内核暂未启用成本回溯分析'
+            message: '当前内核暂未启用 Token 用量分析'
           }
         }
         if (error instanceof Error && /连不上|配置/.test(error.message)) {
@@ -2329,6 +2290,7 @@ export function createWorker(
             ...timeRange,
             ...(input.projectId ? { projectId: str(input.projectId) } : {})
           })
+          content = stripCostFieldsFromExport(format, content)
           if (format === 'csv' && !content.startsWith('\uFEFF')) content = '\uFEFF' + content
           const rowCount = countExportRows(format, content)
           const filename = `token-usage-${formatReportTimestamp(clock())}.${format}`
@@ -2351,50 +2313,6 @@ export function createWorker(
           }
           if (error instanceof Error && /连不上|配置/.test(error.message)) {
             return { supported: false, format, message: error.message }
-          }
-          throw error
-        }
-      })
-    }
-
-    async function getPricing() {
-      if (mode === 'bots') {
-        return { supported: false, message: '当前仅使用机器人数据，单价管理需在内核模式启用' }
-      }
-      const client = await resolveCanvasClient()
-      if (!client) return { supported: false, message: '内核暂未连接' }
-      try {
-        const pricing = await client.getPricing()
-        return { supported: true, pricing }
-      } catch (error) {
-        if (error instanceof KernelHttpError && error.status === 404) {
-          return { supported: false, message: '当前内核暂未启用单价管理接口' }
-        }
-        if (error instanceof Error && /连不上|配置/.test(error.message)) {
-          return { supported: false, message: error.message }
-        }
-        throw error
-      }
-    }
-
-    function savePricing(input: PluginRequestInput<'canvas.savePricing'>) {
-      return interact('canvas/pricing', async () => {
-        if (mode === 'bots') return { supported: false, message: '当前仅使用机器人数据，无法保存模型单价' }
-        const client = await resolveCanvasClient()
-        if (!client) return { supported: false, message: '内核暂未连接，请稍后重试' }
-        const validated = validatePricingConfig(input)
-        try {
-          const pricing = await client.savePricing(validated)
-          canvas = undefined
-          reading = undefined
-          postCanvasUpdated('pricing')
-          return { supported: true, pricing, message: '模型单价已保存，已触发全量费用重算' }
-        } catch (error) {
-          if (error instanceof KernelHttpError && error.status === 404) {
-            return { supported: false, message: '当前内核暂未启用单价管理接口' }
-          }
-          if (error instanceof Error && /连不上|配置/.test(error.message)) {
-            return { supported: false, message: error.message }
           }
           throw error
         }
@@ -2722,8 +2640,6 @@ export function createWorker(
       handlePanel('canvas.getTaskUsage', getTaskUsage),
       handlePanel('canvas.getUsageAnalytics', input => getUsageAnalytics(input)),
       handlePanel('canvas.exportUsage', exportUsage),
-      handlePanel('canvas.getPricing', () => getPricing()),
-      handlePanel('canvas.savePricing', savePricing),
       handlePanel('canvas.openWorkspace', openWorkspace),
       handlePanel('canvas.openQueue', input => openQueue(input)),
       handlePanel('canvas.focusProject', input => {
