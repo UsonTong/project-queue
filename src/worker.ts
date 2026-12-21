@@ -32,6 +32,7 @@ import type { KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
 import { buildBackgroundRepairHandoff, buildBotCardHandoffs, checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
 import { emptyStallReport, STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
+import { BACKGROUND_CHAT_TITLE, createBackgroundChatSender } from './background-chat.ts'
 
 type Execute = (args: string[]) => Promise<Row>
 type ConfigLoader = (botName: string) => ProjectConfig
@@ -407,6 +408,10 @@ export function createWorker(
     for (const subscription of subscriptions.splice(0)) subscription.dispose()
   }
   async function activate(orca: OrcaWorkerApi) {
+    const sendBackground = createBackgroundChatSender(args => deliver(args), {
+      read: name => orca.storage.get('queueBackgroundChat:' + name),
+      write: (name, id) => orca.storage.set('queueBackgroundChat:' + name, id)
+    })
     function handlePanel<K extends keyof PluginRequests>(name: K, handler: (
       input: PluginRequestInput<K>, context: PanelRequestContext
     ) => PluginRequestOutput<K> | Promise<PluginRequestOutput<K>>) {
@@ -584,7 +589,6 @@ export function createWorker(
     let projectStages: Record<string, string> = {}
     let projectArchived: string[] = []
     let source = emptySources()
-    let resolvedHome: string | undefined
     let focusedDecisionId = ''
     const bgRepairInFlight = new Set<string>()
     let state: QueueLocalState, snapshot: Snapshot
@@ -723,15 +727,7 @@ export function createWorker(
         state.bgRepairDispatched[id] = receipt
         try {
           await enqueueWrite(persistState)
-          const result = await run([
-            'orchestration', 'send',
-            '--to', handoff.target,
-            '--type', 'handoff',
-            '--from', handoff.sender,
-            '--subject', handoff.subject,
-            '--body', handoff.body,
-            '--json'
-          ], true)
+          const result = await sendBackground(handoff)
           if (card.source === 'bot' && !str(result.messageId)) {
             throw Object.assign(new Error('缺少发送回执'), { uncertain: true, code: 'missing_receipt' })
           }
@@ -821,8 +817,8 @@ export function createWorker(
         }
         const number = Number(item.number), title = str(item.title) || '项目待办 ' + number
         try {
-          await run(['orchestration', 'send', '--to', 'bot:' + bot, '--type', 'handoff',
-            '--subject', '[完工兜底回传] ' + title, '--body', completionBody(item, owner, number, title), '--json'])
+          await sendBackground({ target: 'bot:' + bot, subject: '[完工兜底回传] ' + title,
+            body: completionBody(item, owner, number, title) })
         } catch (error) {
           warnings.push(owner + ' #' + number + ' 完工兜底回传失败，下次同步会重试：' + errorText(error))
           continue
@@ -888,7 +884,6 @@ export function createWorker(
         canvasWorktreesCache = loaded.data.worktrees
         canvasWorktreesFetchedAt = clock()
       }
-      resolvedHome = undefined
       applyProjectGroupsConfig(loaded.warnings)
       itemsComplete = loaded.itemsComplete
       await checkDone()
@@ -909,7 +904,7 @@ export function createWorker(
       forwardKey = key
       forwarding = forwardKernelEvents({
         client, active, clock, now: data.health.now, snapshot: data,
-        run: args => run(args, true), log: message => orca.log(message),
+        run: args => run(args, true), sendBackground, log: message => orca.log(message),
         onEvents: events => {
           const prevSize = queueHistory.traces.size
           const prevCursor = queueHistory.cursor
@@ -923,12 +918,12 @@ export function createWorker(
         storage: journalStorage(key)
       }).catch(error => ({
         running: false, sent: forwardStats?.sent ?? 0, alerts: forwardStats?.alerts ?? [],
-        error: '内核事件转发暂时中断（' + forwardErrorCode(error) + '），请检查内核连接、' + KERNEL_TARGET + ' 主聊天与本地回执。下次同步会重试。'
+        error: '内核事件转发暂时中断（' + forwardErrorCode(error) + '），请检查内核连接、' + KERNEL_TARGET + ' 的后台对话与本地回执。下次同步会重试。'
       })).then((stats: ForwardStats) => {
         if (!active()) return
         if (JSON.stringify(stats) === JSON.stringify(forwardStats)) return
         if (stats.error) orca.log(stats.error)
-        else if (!forwardStats?.running) orca.log('内核事件转发已启动 → ' + KERNEL_TARGET + '/Home，累计已转发 ' + stats.sent + ' 条')
+        else if (!forwardStats?.running) orca.log('内核事件转发已启动 → ' + KERNEL_TARGET + '/' + BACKGROUND_CHAT_TITLE + '，累计已转发 ' + stats.sent + ' 条')
         forwardStats = stats
         // Manual confirmations hold the UI queue while waiting for this writer.
         void serialize(() => publish()).catch(error => { if (!stopped) orca.log(errorText(error)) })
@@ -1075,7 +1070,20 @@ export function createWorker(
         return project?.name || str(repo?.name) || workspace.replaceAll('\\', '/').match(/\/workspaces\/([^/]+)\//)?.[1] || ''
       }
       stallScan = sweepStalls({
-        run: args => run(args, true), clock, mode: sampledMode, active: () => !stopped && watchMode === 'active',
+        run: args => run(args, true), sendBackground, clock, mode: sampledMode, active: () => !stopped && watchMode === 'active',
+        botForSession: async address => {
+          const id = address.slice('orca_session_id:'.length)
+          for (const name of new Set([bot, KERNEL_TARGET.slice(4)])) {
+            try {
+              const result = await run(['bot', 'chats', '--bot', name, '--json'], true)
+              if (!Array.isArray(result.chats)) throw new Error('无法核对停工通知的 Bot 对话')
+              if (rows(result.chats).some(chat => str(chat.id) === id)) return 'bot:' + name
+            } catch (error) {
+              if (!isBotMissingError(error)) throw error
+            }
+          }
+          return ''
+        },
         kernelWorkspace: isKernelWorkspace, projectName, fallback: bot,
         storage: { read: () => orca.storage.get(STALL_JOURNAL_KEY), write: record => orca.storage.set(STALL_JOURNAL_KEY, record) }
       }).then(report => {
@@ -1123,7 +1131,6 @@ export function createWorker(
         try {
           await Promise.allSettled(inFlight.values())
           await writes
-          resolvedHome = undefined
           await change()
         } finally { switchingSource = false }
       })
@@ -1151,9 +1158,8 @@ export function createWorker(
       const card = matches[0]
       return interact(cardKey(card, bot), () => action(card))
     }
-    const projectTarget = (project: Project) => ({ owner: project.primaryBotName, chatId: project.primaryChatId })
     const reportReminder = () => separateManager()
-      ? '\n落地完成后，在 bot:' + bot + ' 主聊天汇报结果，已在主聊天时无需另发回传。关闭待办时写明「已回传主聊天」。'
+      ? '\n落地完成后在待办中记录结果。若需回传给 bot:' + bot + '，请发到「队列后台执行」子聊天并在关闭待办时写明「已回传后台」。'
       : ''
     const projectFor = ({ projectName, projectId, source: targetSource }: ProjectAction, requireRepo = true) => {
       const matches = snapshot.projects.filter(p => p.name === projectName &&
@@ -1172,47 +1178,26 @@ export function createWorker(
       return { client: kernelClient, data: ledger, status: kernelStatus }
     }
     async function sendCard(card: QueueCard, message: string) {
-      // Only trust the worker's routing snapshot, never a panel-supplied chat ID.
-      if (card.botName !== bot || card.chatId) return send(card.botName, card.chatId, message)
-      const item = source.items.find(row => belongsTo(row, bot) === bot && Number(row.number) === card.number)
-      const target = str(object(item?.chat).id)
-      if (!target || target === snapshot.homeChatId) return send(bot, null, message)
-      // The item names a specific chat missing from the cached mapping. Never
-      // silently redirect a reply to Home if that chat no longer exists.
-      const chats = simulated ? source.chats : rows((await deliver(['bot', 'chats', '--bot', bot, '--json'])).chats)
-      if (!chats.some(chat => chat.id === target && !chat.closed && belongsTo(chat, bot) === bot))
-        throw new Error('没有找到负责人的对话，请刷新后重试')
-      return send(bot, target, message)
+      const item = card.number
+      await send(card.botName, '队列卡片 #' + item + ' · ' + card.projectName, message +
+        '\n请在当前后台子聊天用 orca bot item set ' + item + ' / orca bot item comment ' + item +
+        ' 更新原待办，并按需直接通知对应 worker。请勿将本投递转交主会话。')
     }
-    async function send(owner: string, sourceChatId: string | null, message: string) {
-      const chatId = owner === bot && sourceChatId ? sourceChatId : await frontChat()
-      if (owner !== bot) {
-        message = '来源：「' + owner + '」历史待办，请在前台接手，勿联系原 Bot。\n' + message
-      }
-      if (simulated) return
-      const args = ['agent', 'send', 'orca_session_id:' + chatId.replace(/^(?:chat:)?orca_session_id:/, ''), message, '--json']
-      try { await deliver(args) } catch (error) {
-        if (object(error).code !== 'agent_unknown') throw error
-        if (resolvedHome === chatId) resolvedHome = undefined
-        await deliver(['bot', 'chats', 'open', chatId, '--bot', bot, '--json'])
-        await deliver(args)
-      }
+    async function send(owner: string, subject: string, body: string) {
+      if (!simulated) await sendBackground({ target: 'bot:' + owner, subject, body })
+    }
+    async function frontChat() {
+      if (snapshot.homeChatId) return snapshot.homeChatId
+      if (simulated) throw new Error('没有找到前台 Bot 的主聊天')
+      const result = await deliver(['bot', 'chats', '--bot', bot, '--json'])
+      const id = homeChatFor(rows(result.chats), bot, bot)
+      if (!id) throw new Error('没有找到前台 Bot 的主聊天')
+      return id
     }
     function nonempty(value: unknown) {
       const text = str(value)
       if (!text) throw new Error('请先填写内容')
       return text
-    }
-
-    async function frontChat() {
-      if (snapshot.homeChatId) return snapshot.homeChatId
-      if (resolvedHome) return resolvedHome
-      if (simulated) throw new Error('没有找到前台 Bot 的主聊天')
-      const result = await deliver(['bot', 'chats', '--bot', bot, '--json'])
-      const chat = homeChatFor(rows(result.chats), bot, bot)
-      if (!chat) throw new Error('没有找到前台 Bot 的主聊天')
-      resolvedHome = chat
-      return chat
     }
 
     function respond(input: Respond) {
@@ -1282,7 +1267,7 @@ export function createWorker(
         if (card.eventId !== input.eventId || card.projectName !== input.projectName || card.title !== input.itemTitle)
           throw new Error('问题已更新，请先看看最新内容')
         if (card.decisionId !== undefined) {
-          await send(bot, await frontChat(), '【决策卡 Grill me 盘清】内核项目「' + card.projectName +
+          await send(bot, '决策卡 Grill Me · ' + card.projectName, '【决策卡 Grill me 盘清】内核项目「' + card.projectName +
             '」，项目 ID：' + card.projectId + '，决策 ID：' + card.decisionId + '。\n原问题：' + card.question +
             '\n背景：' + card.summary + '\n请结合现状在当前对话里每次问一个最关键的问题，帮助主人明确取舍。' +
             '保留原决策卡，等主人明确确认后再提交最终答复。')
@@ -1318,11 +1303,10 @@ export function createWorker(
           await publish()
           return { message: '已加入内核任务队列' }
         }
-        const { owner, chatId } = projectTarget(project)
-        await send(owner, chatId, '项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') +
-          '）。' + (chatId ? '' : '请先找到或创建这个项目的专属负责人子对话，将任务交给它。') +
+        await send(project.primaryBotName, '新任务 · ' + project.name, '项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') +
+          '）。请在此后台对话安排执行。' +
           '请把以下任务加入该项目的排队列表（Planned）。空闲且需求明确时直接开始，正在忙时按顺序排队。\n主人的任务：' + task + reportReminder())
-        return { message: '已将任务发给' + (chatId ? '项目负责人' : owner + ' Bot，请它安排负责人') }
+        return { message: '已将任务提交到 ' + project.primaryBotName + ' 的「' + BACKGROUND_CHAT_TITLE + '」' }
       })
     }
 
@@ -1330,16 +1314,14 @@ export function createWorker(
       const project = projectFor(input)
       return interact('grill/' + (project.projectId ?? project.name), async () => {
         if (project.projectId !== undefined) {
-          await send(bot, await frontChat(), '【盘一盘需求 Grill】内核项目「' + project.name + '」，项目 ID：' + project.projectId +
+          await send(bot, '需求 Grill Me · ' + project.name, '【盘一盘需求 Grill】内核项目「' + project.name + '」，项目 ID：' + project.projectId +
             '，仓库：' + project.repos.map(r => r.name).join('、') +
             '。请先只读了解仓库和内核账本，在当前对话里一次问一个最关键的问题，等主人确认方案后再把任务加入内核。')
           refreshAfterAction()
-          return { message: '已发起盘点，请到前台 Bot 对话继续' }
+          return { message: '已发起盘点，请在「' + BACKGROUND_CHAT_TITLE + '」继续' }
         }
-        const { owner, chatId } = projectTarget(project)
-        await send(owner, chatId,
+        await send(project.primaryBotName, '需求 Grill Me · ' + project.name,
           '【盘一盘需求 Grill】项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') + '）。' +
-          (chatId ? '' : '请先找到或创建这个项目的专属负责人子对话，将此需求盘点交由它接手。') +
           '主人目前对这个项目下一步想干什么还比较模糊，请你先用只读方式快速摸清仓库现状、最近提交和未完事项（不要擅自改代码），' +
           '然后像 grill-me 一样建立待办单，通过「需要你（Needs you）」卡片每次只问 1 个最关键的选择题（问题开头带「【盘一盘】」，附 2~3 个带推荐标记的选项），' +
           '花 2~3 轮帮主人盘清方向后推一张「【盘清确认】」确认卡，确认后拆成清晰排队任务并更新 project-groups.json 中本项目的当前大阶段。' + reportReminder())
@@ -1352,10 +1334,8 @@ export function createWorker(
       return serialize(async () => {
         const project = projectFor(input)
         const name = botProjectName(project)
-        const { owner, chatId } = projectTarget(project)
-        await send(owner, chatId,
+        await send(project.primaryBotName, '复盘现状 · ' + name,
           '【复盘现状·拉回掌控】项目「' + name + '」（仓库 ' + project.repos.map(r => r.name).join('、') + '）。' +
-          (chatId ? '' : '请先找到或创建这个项目的专属负责人子对话来接手复盘。') +
           '主人一段时间没盯这个项目，担心之前有些小任务被标了完成但实际大目标还没收尾。请你用只读方式快速核查仓库最新提交、未合并分支、本地未提交改动与近期待办，' +
           '把最新一句话进度写入 project-groups.json 的 stages，然后往「需要你（Needs you）」推送一张简洁的现状复盘卡，说清三件事：' +
           '1）上次实际做到哪一步；2）有没有其实没收尾的半成品或漏项；3）接下来最值得推进的 2~3 个方向选项（供主人一键选定入队）。' + reportReminder())
@@ -2536,6 +2516,15 @@ export function createWorker(
           }
         }
 
+        if (task.botName) {
+          const projectName = canvas?.projects.find(project => project.id === task.projectId)?.name || task.projectId
+          const item = task.itemNumber
+          await send(task.botName, '主人中途 Steer 纠偏 · ' + task.title,
+            '项目「' + projectName + '」的任务「' + task.title + '」' + (item ? '，待办 #' + item : '') + '。\n' + text +
+            '\n请直接通知对应 worker。' + (item ? '请用 orca bot item comment ' + item + ' 记录纠偏要求。' : ''))
+          return { message: '已向「' + BACKGROUND_CHAT_TITLE + '」发送 Steer 纠偏指引', mode: 'bot_chat' }
+        }
+
         // 2. Standalone local session with terminal handle (strictly never type into Bot home terminals)
         const protectedBotHome = isProtectedBotWorkspace(task.workspace || '')
         if (task.terminalHandle && !protectedBotHome) {
@@ -2561,24 +2550,6 @@ export function createWorker(
           return {
             message: interrupt ? '已向会话发送【立刻打断改向】指令' : '已向活跃会话发送纠偏指令',
             mode: interrupt ? 'agent_now' : 'agent'
-          }
-        }
-
-        // 4. Bot sub-chat (strictly never route to bot:项目经理)
-        if (task.botName && task.botName !== '项目经理' && task.chatId) {
-          const args = [
-            'orchestration', 'send',
-            '--to', 'bot:' + task.botName,
-            '--chat', task.chatId,
-            '--type', 'handoff',
-            '--subject', '主人中途 Steer 纠偏',
-            '--body', text,
-            '--json'
-          ]
-          if (!simulated) await deliver(args)
-          return {
-            message: `已向 ${task.botName} 关联对话发送 Steer 纠偏指引`,
-            mode: 'bot_chat'
           }
         }
 

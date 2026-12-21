@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { isBotMissingError, object, rows, short, str } from './queue-core.ts'
 import type { Row } from './queue-core'
 import type { StallExpiry, StallKind, StallMode, StallReceipt, StallReport, StalledDispatch } from './protocol'
+import { createBackgroundChatSender, type SendBotHandoff } from './background-chat.ts'
 
 export const STALL_INTERVAL = 5 * 60_000
 const IDLE_LIMIT = 20 * 60_000
@@ -24,6 +25,8 @@ type Entry = { resumes: StallReceipt[]; notification: StallReceipt | null; probe
 type Journal = Record<string, Entry>
 type Storage = { read(): Promise<unknown>; write(journal: Journal): Promise<void> }
 type Options = {
+  sendBackground?: SendBotHandoff
+  botForSession?: (address: string) => Promise<string>
   run: Execute
   storage: Storage
   clock: () => number
@@ -178,9 +181,10 @@ function coordinator(run: Row, detail: Row, brief: Row) {
   return /^[a-f\d-]{36}$/i.test(candidate) ? 'orca_session_id:' + candidate : ''
 }
 
-function command(stall: StalledDispatch) {
-  if (stall.action === 'continue') return ['orchestration', 'send', '--to', stall.recipient, '--subject', '继续', '--body',
-    '你上一轮停下了，没有发 worker_done。请从当前进度接着做完原任务，完成后按原要求发 worker_done。', '--json']
+async function sendStall(stall: StalledDispatch, options: Options, sendBackground: SendBotHandoff) {
+  const { run, botForSession } = options
+  if (stall.action === 'continue') return run(['orchestration', 'send', '--to', stall.recipient, '--subject', '继续', '--body',
+    '你上一轮停下了，没有发 worker_done。请从当前进度接着做完原任务，完成后按原要求发 worker_done。', '--json'])
   const lines = [
     `项目：${stall.project}\n任务：${stall.title}\nDispatch：${stall.dispatchId}\nRun：${stall.runId}`,
     `停工：${LABEL[stall.kind]}${stall.resumes.length >= RESUME_LIMIT ? '（已自动续做 2 次）' : ''}`,
@@ -188,12 +192,17 @@ function command(stall: StalledDispatch) {
     stall.kind === 'quota' ? `预计恢复：${stall.recovery || '工位未提供时间'}。建议换 Claude 或 Codex 工位重新派发。` :
       '请检查任务进度，换工位重新派发或处理。'
   ]
-  return ['orchestration', 'send', '--to', stall.recipient, '--type', 'handoff', '--subject', '[停工巡检] ' + stall.title,
-    '--body', lines.join('\n'), '--json']
+  const subject = '[停工巡检] ' + stall.title
+  const body = lines.join('\n')
+  const target = stall.recipient.startsWith('bot:') ? stall.recipient :
+    stall.recipient.startsWith('orca_session_id:') ? await botForSession?.(stall.recipient) : ''
+  if (target) return sendBackground({ target, subject, body })
+  return run(['orchestration', 'send', '--to', stall.recipient, '--type', 'handoff', '--subject', subject, '--body', body, '--json'])
 }
 
 export async function sweepStalls(options: Options): Promise<StallReport> {
   const { run, storage, clock } = options
+  const sendBackground = options.sendBackground ?? createBackgroundChatSender(run)
   const report = emptyStallReport(options.mode)
   const journal = object(await storage.read()) as Journal
   let saved = JSON.stringify(journal)
@@ -375,7 +384,7 @@ export async function sweepStalls(options: Options): Promise<StallReport> {
     await persist()
     try {
       if (!options.active()) break
-      await run(command(stall))
+      await sendStall(stall, options, sendBackground)
       receipt.state = 'sent'
     } catch { receipt.state = 'failed'; report.errors++ }
     stall.resumes = [...entry.resumes]

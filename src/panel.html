@@ -2839,7 +2839,7 @@ function renderModelsView(s) {
       <div class="model-override-bar"><div class="model-controls">${projectPicker}${rolePicker}${omPill('override', '项目覆写', overrideSpec(cfg))}${addButton}</div></div>
     </section>
     <footer class="model-footer repo-txt">防漏回传兜底：${s.watchdogStats.running ? '运行中' : '暂未运行'}（目标前台：${esc(s.botName)} · 已兜底 ${s.watchdogStats.triggeredCount} 次）
-      <div>内核事件转发：${s.forwardStats?.running ? '运行中' : '暂未运行'}（已转发 ${s.forwardStats?.sent ?? 0} 条） · 目标：bot:项目 主聊天${s.forwardCheck ? ' · 通道自检：' + esc(s.forwardCheck) : ''}</div>
+      <div>内核事件转发：${s.forwardStats?.running ? '运行中' : '暂未运行'}（已转发 ${s.forwardStats?.sent ?? 0} 条） · 目标：bot:项目「队列后台执行」${s.forwardCheck ? ' · 通道自检：' + esc(s.forwardCheck) : ''}</div>
     </footer>
     ${renderOmPopover(cfg)}
   </div>`;
