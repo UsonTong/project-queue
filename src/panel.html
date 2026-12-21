@@ -2422,17 +2422,6 @@ function suggestedEffortFor(model) {
   return model.efforts[0].value;
 }
 
-const EFFORT_RANK_MAP = { none: 0, off: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6, ultra: 7 };
-function isGeminiModel(modelId) {
-  return /(?:^|\/)gemini-/i.test(String(modelId || '').trim());
-}
-function isEffortSupportedForModel(modelId, effort) {
-  if (!effort || effort === 'default') return true;
-  if (!isGeminiModel(modelId)) return true;
-  const rank = EFFORT_RANK_MAP[String(effort).trim().toLowerCase()];
-  return rank === undefined || rank <= EFFORT_RANK_MAP.high;
-}
-
 function findEffortIssues(cfg) {
   const issues = [];
   if (!cfg || !cfg.roles) return issues;
@@ -2440,19 +2429,6 @@ function findEffortIssues(cfg) {
   const check = (path, label, spec) => {
     if (!spec || !spec.effort || spec.effort === 'default') return;
     const model = catalogModel(spec.agent, spec.model);
-    if (!isEffortSupportedForModel(spec.model, spec.effort)) {
-      issues.push({
-        path,
-        label,
-        agent: spec.agent,
-        model: spec.model,
-        modelLabel: (model && model.label) || spec.model,
-        effort: spec.effort,
-        suggest: 'high',
-        hardBlock: true
-      });
-      return;
-    }
     if (!model || !Array.isArray(model.efforts)) return;
     if (!model.efforts.some(e => e.value === spec.effort)) {
       issues.push({
@@ -2530,8 +2506,7 @@ function modelLabel(agentId, modelId) {
 }
 
 function modelEfforts(agentId, modelId) {
-  const list = catalogModel(agentId, modelId)?.efforts || [];
-  return list.filter(e => isEffortSupportedForModel(modelId, e.value));
+  return catalogModel(agentId, modelId)?.efforts || [];
 }
 
 function effortTitle(agentId, modelId, effortId) {
@@ -2543,7 +2518,7 @@ function effortTitle(agentId, modelId, effortId) {
 }
 
 function effortFor(model, current) {
-  const efforts = model ? (model.efforts || []).filter(e => isEffortSupportedForModel(model.id, e.value)) : [];
+  const efforts = model ? (model.efforts || []) : [];
   if (!efforts.length) return 'default';
   if (efforts.some(e => e.value === current)) return current;
   if (model.defaultEffort && efforts.some(e => e.value === model.defaultEffort)) return model.defaultEffort;
@@ -2552,7 +2527,6 @@ function effortFor(model, current) {
 
 function specIssue(spec) {
   if (!spec) return '';
-  if (!isEffortSupportedForModel(spec.model, spec.effort)) return spec.model + ' 不支持强度 ' + spec.effort + '（最高支持 high）';
   const agents = catalogAgents();
   if (!agents.length) return '';
   const agent = catalogAgent(spec.agent);
@@ -2828,19 +2802,16 @@ function renderModelsView(s) {
           : modelLabel(issue.agent, issue.model) + ' 不支持强度 ' + issue.effort + '（可能被 worker-start 拒单，建议改为 ' + suggest + '）')}，请重新选择</li>`;
   }).join('')}</ul>` : '';
   const confirm = ui.pendingEffortConfirm;
-  const confirmHtml = confirm ? (() => {
-    const hasHardBlock = confirm.issues.some(i => i.hardBlock);
-    return `<div class="model-effort-confirm" role="alertdialog" aria-label="思考强度兼容性确认">
+  const confirmHtml = confirm ? `<div class="model-effort-confirm" role="alertdialog" aria-label="思考强度兼容性确认">
     <div class="model-effort-confirm-title">检测到当前 Orca 模型目录不支持的思考强度，已暂停保存</div>
-    <div>以下配置继续保存可能导致新派单被 <code>worker-start</code> 拒单${hasHardBlock ? '（gemini-* 最高支持 high，不可强制保存 xhigh）' : '（不会自动降级）'}：</div>
+    <div>以下配置继续保存可能导致新派单被 <code>worker-start</code> 拒单（不会自动降级）：</div>
     <ul>${confirm.issues.map(issue => `<li>${esc(issue.label)}：${esc(issue.modelLabel)} 不支持 <code>${esc(issue.effort)}</code>（建议改为 <code>${esc(issue.suggest)}</code>）</li>`).join('')}</ul>
     <div class="model-effort-confirm-acts">
       <button type="button" class="btn solid xs" data-act="confirm-effort-fix" ${ui.busy ? 'disabled' : ''}>一键改为建议强度并保存</button>
-      ${hasHardBlock ? '' : `<button type="button" class="btn xs" data-act="confirm-effort-save" ${ui.busy ? 'disabled' : ''}>仍要强制保存</button>`}
+      <button type="button" class="btn xs" data-act="confirm-effort-save" ${ui.busy ? 'disabled' : ''}>仍要强制保存</button>
       <button type="button" class="btn ghost xs" data-act="cancel-effort-confirm" ${ui.busy ? 'disabled' : ''}>取消</button>
     </div>
-  </div>`;
-  })() : '';
+  </div>` : '';
   return `<div class="sections model-list">
     <section class="sec-wrap">
       <h2 class="sec-title">对话与编排层（Orca Bot 设置）</h2>

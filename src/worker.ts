@@ -22,7 +22,7 @@ import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, CanvasPolicy, Da
 import type { QueueCard, QueueUpdate } from './protocol'
 import {
   botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues,
-  formatEffortFixesWarning, parseCachedCatalog, sanitizeModelConfigEfforts
+  parseCachedCatalog
 } from './model-catalog.ts'
 import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
@@ -121,11 +121,7 @@ export function loadModelConfig(botName: string, botsRoot = join(homedir(), '.or
     if (dir) {
       const file = join(dir, 'model-config.json')
       if (existsSync(file)) {
-        const parsed = parseModelConfig(JSON.parse(readFileSync(file, 'utf8')))
-        const { config, fixes } = sanitizeModelConfigEfforts(parsed)
-        return fixes.length
-          ? { config, warning: formatEffortFixesWarning(fixes) }
-          : { config }
+        return { config: parseModelConfig(JSON.parse(readFileSync(file, 'utf8'))) }
       }
     }
     return { config: defaultModelConfig() }
@@ -140,8 +136,7 @@ export function loadModelConfig(botName: string, botsRoot = join(homedir(), '.or
 export function saveModelConfig(botName: string, config: ModelConfig, botsRoot = join(homedir(), '.orca', 'bots')) {
   const dir = findBotDir(botName, botsRoot)
   if (!dir) throw new Error('未找到前台 Bot 目录，无法保存模型配置')
-  const { config: safeConfig } = sanitizeModelConfigEfforts(config)
-  writeFileSync(join(dir, 'model-config.json'), JSON.stringify(safeConfig, null, 2) + '\n', 'utf8')
+  writeFileSync(join(dir, 'model-config.json'), JSON.stringify(config, null, 2) + '\n', 'utf8')
 }
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : '请稍后刷新'
@@ -1404,10 +1399,9 @@ export function createWorker(
     function updateModels(input: unknown) {
       return serialize(async () => {
         const parsed = parseModelConfig(input)
-        const { config, fixes } = sanitizeModelConfigEfforts(parsed)
-        if (!simulated) modelConfigSaver(bot, config)
-        modelConfig = config
-        modelWarning = fixes.length ? formatEffortFixesWarning(fixes) : ''
+        if (!simulated) modelConfigSaver(bot, parsed)
+        modelConfig = parsed
+        modelWarning = ''
         const upd = counts(await publish(true))
         postCanvasUpdated('model-config')
         if (!simulated && mode !== 'bots') {

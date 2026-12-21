@@ -5,9 +5,7 @@ import { tmpdir } from 'node:os'
 // @ts-ignore Node built-in
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import {
-  filterEffortsForModel, findModelIssues, isGeminiModel, parseAgentModels, sanitizeModelConfigEfforts
-} from './model-catalog'
+import { findModelIssues, parseAgentModels } from './model-catalog'
 import {
   aggregate, currentView, emptySources, filterActiveStalls, isDeadQueueCard,
   isDeadStalledDispatch, isHiddenOrTestRepo, isSmokeProbeText, localState, organizeQueueCards, SUNK_AFTER_MS
@@ -21,35 +19,29 @@ import {
 import type { CanvasTask, ModelConfig, QueueCard, StallReport, StalledDispatch } from './protocol'
 import type { KernelLedger } from './kernel-client'
 
-test('Gemini 模型过滤掉 xhigh 及以上强度，Codex 保留 medium/high/xhigh', () => {
-  assert.equal(isGeminiModel('gemini-helium'), true)
-  assert.equal(isGeminiModel('gemini-4-neon'), true)
-  assert.equal(isGeminiModel('gpt-6.3-astra'), false)
-
+test('完全信任 Orca 实时模型目录的 effort 列表（neon/helium/hydrogen 保留 xhigh，carbon 不含）', () => {
   const agy = parseAgentModels('antigravity', 'Antigravity', false, {
     models: [
       { id: 'gemini-helium', label: 'Gemini Helium', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh', label: 'Extra' }] },
-      { id: 'gemini-4-neon', label: 'Gemini 4 Neon', defaultEffort: 'xhigh', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] }
+      { id: 'gemini-4-neon', label: 'Gemini 4 Neon', defaultEffort: 'xhigh', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },
+      { id: 'gemini-4-hydrogen', label: 'Gemini Hydrogen', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },
+      { id: 'gemini-4-carbon', label: 'Gemini Carbon', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] }
     ]
   })
-  assert.deepEqual(agy.models[0].efforts.map(e => e.value), ['low', 'medium', 'high'])
-  assert.deepEqual(agy.models[1].efforts.map(e => e.value), ['low', 'medium', 'high'])
-  assert.equal(agy.models[1].defaultEffort, undefined)
+  assert.deepEqual(agy.models[0].efforts.map(e => e.value), ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(agy.models[1].efforts.map(e => e.value), ['low', 'medium', 'high', 'xhigh'])
+  assert.equal(agy.models[1].defaultEffort, 'xhigh')
+  assert.deepEqual(agy.models[2].efforts.map(e => e.value), ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(agy.models[3].efforts.map(e => e.value), ['low', 'medium', 'high'])
 
   const codex = parseAgentModels('codex', 'Codex', true, {
     models: [{ id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: [{ value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] }]
   })
   assert.deepEqual(codex.models[0].efforts.map(e => e.value), ['medium', 'high', 'xhigh'])
-  assert.deepEqual(filterEffortsForModel('gemini-helium', [
-    { value: 'low', label: 'Low', name: 'Low' },
-    { value: 'high', label: 'High', name: 'High' },
-    { value: 'xhigh', label: 'XHigh', name: 'Extra high' },
-    { value: 'max', label: 'Max', name: 'Max' }
-  ]).map(e => e.value), ['low', 'high'])
 })
 
-test('model-config.json 读取与保存时自动将 gemini-* + xhigh 安全收敛为 high', () => {
-  const dirty: ModelConfig = {
+test('model-config.json 读取与保存原样保留合法的 gemini-* + xhigh，仅按实时目录标记不支持强度', () => {
+  const cfg: ModelConfig = {
     version: 1,
     roles: {
       backend: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' },
@@ -65,37 +57,62 @@ test('model-config.json 读取与保存时自动将 gemini-* + xhigh 安全收�
       demo: { frontend: { agent: 'antigravity', model: 'gemini-helium', effort: 'xhigh' } }
     }
   }
-  const issues = findModelIssues(dirty, { agents: [], synced: false, fetchedAt: 0 })
-  assert.equal(issues.length, 4)
-  assert.ok(issues.every(i => i.reason === 'effort' && i.model.startsWith('gemini-')))
+  // Empty catalog does not falsely flag Gemini xhigh.
+  assert.deepEqual(findModelIssues(cfg, { agents: [], synced: false, fetchedAt: 0 }), [])
 
-  const sanitized = sanitizeModelConfigEfforts(dirty)
-  assert.equal(sanitized.fixes.length, 4)
-  assert.equal(sanitized.config.roles.backend.effort, 'xhigh')
-  assert.equal(sanitized.config.roles.frontend.effort, 'high')
-  assert.equal(sanitized.config.roles.planner?.effort, 'high')
-  assert.equal(sanitized.config.roles.council[0].effort, 'high')
-  assert.equal(sanitized.config.roles.council[1].effort, 'xhigh')
-  assert.equal(sanitized.config.projectOverrides.demo.frontend?.effort, 'high')
+  const liveCatalog = {
+    synced: true,
+    fetchedAt: 1000,
+    agents: [
+      parseAgentModels('codex', 'Codex', true, {
+        models: [
+          { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', efforts: [{ value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },
+          { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: [{ value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] }
+        ]
+      }),
+      parseAgentModels('antigravity', 'Antigravity', false, {
+        models: [
+          { id: 'gemini-helium', label: 'Gemini Helium', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },
+          { id: 'gemini-4-neon', label: 'Gemini Neon', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },
+          { id: 'gemini-4-hydrogen', label: 'Gemini Hydrogen', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },
+          { id: 'gemini-4-carbon', label: 'Gemini Carbon', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] }
+        ]
+      }),
+      parseAgentModels('grok', 'Grok', false, {
+        models: [{ id: 'grok-4.7', label: 'Grok 4.7', efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] }]
+      })
+    ]
+  }
+  assert.deepEqual(findModelIssues(cfg, liveCatalog), [])
+
+  const carbonXhigh: ModelConfig = {
+    ...cfg,
+    projectOverrides: { demo: { frontend: { agent: 'antigravity', model: 'gemini-4-carbon', effort: 'xhigh' } } }
+  }
+  assert.deepEqual(
+    findModelIssues(carbonXhigh, liveCatalog).map(i => [i.slot, i.model, i.reason]),
+    [['override:demo:frontend', 'gemini-4-carbon', 'effort']]
+  )
 
   const root = mkdtempSync(join(tmpdir(), 'pq-xhigh-'))
   try {
     const botDir = join(root, 'bot-3')
     mkdirSync(botDir, { recursive: true })
     writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'b3', name: '项目' }), 'utf8')
-    writeFileSync(join(botDir, 'model-config.json'), JSON.stringify(dirty), 'utf8')
+    writeFileSync(join(botDir, 'model-config.json'), JSON.stringify(cfg), 'utf8')
 
     const loaded = loadModelConfig('项目', root)
-    assert.equal(loaded.config.roles.frontend.effort, 'high')
-    assert.equal(loaded.config.roles.council[0].effort, 'high')
+    assert.equal(loaded.warning, undefined)
+    assert.equal(loaded.config.roles.frontend.effort, 'xhigh')
+    assert.equal(loaded.config.roles.planner?.effort, 'xhigh')
+    assert.equal(loaded.config.roles.council[0].effort, 'xhigh')
     assert.equal(loaded.config.roles.backend.effort, 'xhigh')
-    assert.match(loaded.warning ?? '', /已自动收敛为 high/)
 
-    saveModelConfig('项目', dirty, root)
+    saveModelConfig('项目', cfg, root)
     const onDisk = JSON.parse(readFileSync(join(botDir, 'model-config.json'), 'utf8')) as ModelConfig
-    assert.equal(onDisk.roles.frontend.effort, 'high')
-    assert.equal(onDisk.roles.planner?.effort, 'high')
-    assert.equal(onDisk.roles.council[0].effort, 'high')
+    assert.equal(onDisk.roles.frontend.effort, 'xhigh')
+    assert.equal(onDisk.roles.planner?.effort, 'xhigh')
+    assert.equal(onDisk.roles.council[0].effort, 'xhigh')
     assert.equal(onDisk.roles.council[1].effort, 'xhigh')
   } finally {
     rmSync(root, { recursive: true, force: true })
