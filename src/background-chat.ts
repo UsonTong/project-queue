@@ -1,9 +1,3 @@
-// @ts-ignore Node built-in
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-// @ts-ignore Node built-in
-import { tmpdir } from 'node:os'
-// @ts-ignore Node built-in
-import { join } from 'node:path'
 import { object, rows, str, type Row } from './queue-core.ts'
 
 export const BACKGROUND_CHAT_TITLE = '队列后台执行'
@@ -13,43 +7,41 @@ export type SendBotHandoff = (message: BotHandoff) => Promise<Row>
 type Run = (args: string[]) => Promise<Row>
 type Storage = { read(bot: string): Promise<unknown>; write(bot: string, id: string): Promise<void> }
 
-const chatId = (value: unknown) => str(value).replace(/^chat:/, '')
+const chatId = (value: unknown) => str(value).replace(/^(?:chat|orca_session_id):/, '')
+const lastActivity = (chat: Row) => typeof chat.lastActivityAt === 'number' && Number.isFinite(chat.lastActivityAt)
+  ? chat.lastActivityAt : 0
 const unknownDelivery = (error: unknown) => object(error).uncertain ||
   ['runtime_timeout', 'runtime_unavailable', 'operation_unknown'].includes(str(object(error).code))
+
+function createdChatId(receipt: Row) {
+  const addresses = [receipt.to, object(receipt.message).to_handle]
+    .filter(value => /^(?:chat|orca_session_id):/.test(str(value)))
+  const candidates = [receipt.chatId, receipt.sessionId, object(receipt.chat).id, ...addresses]
+  return candidates.map(chatId).find(id => id && id !== 'new' && id !== 'home' && !id.includes(':')) ?? ''
+}
 
 export function createBackgroundChatSender(run: Run, storage?: Storage): SendBotHandoff {
   const cached = new Map<string, string>()
   const pending = new Map<string, Promise<Row>>()
 
-  async function find(bot: string, preferred: string, exclude = '') {
+  async function find(bot: string, preferred: string) {
     const result = await run(['bot', 'chats', '--bot', bot, '--json'])
     if (!Array.isArray(result.chats)) throw new Error('Orca 未返回 Bot 对话列表')
-    const chats = rows(result.chats).filter(chat => chat.home === false && chat.closed === false &&
-      !chat.archived && !chat.archivedAt && !chat.homeOf && chat.title === BACKGROUND_CHAT_TITLE &&
-      chatId(chat.id) && chatId(chat.id) !== exclude && chatId(chat.id) !== 'new')
-    return chatId((chats.find(chat => chatId(chat.id) === preferred) ?? chats[0])?.id)
+    return rows(result.chats).filter(chat => {
+      const title = str(chat.title)
+      return chat.home === false && chat.closed === false && !chat.archived && !chat.archivedAt && !chat.homeOf &&
+        (title === BACKGROUND_CHAT_TITLE || title.endsWith(': ' + BACKGROUND_CHAT_TITLE)) &&
+        chatId(chat.id) && chatId(chat.id) !== 'new'
+    }).sort((a, b) =>
+      lastActivity(b) - lastActivity(a) ||
+      Number(chatId(b.id) === preferred) - Number(chatId(a.id) === preferred) ||
+      chatId(a.id).localeCompare(chatId(b.id))
+    ).map(chat => chatId(chat.id))
   }
 
   async function remember(bot: string, id: string) {
     cached.set(bot, id)
     try { await storage?.write(bot, id) } catch { /* discovery can recover the ID after restart */ }
-  }
-
-  async function create(target: string, bot: string, exclude = '') {
-    const dir = mkdtempSync(join(tmpdir(), 'project-queue-chat-'))
-    let receipt: Row
-    try {
-      const file = join(dir, 'body.txt')
-      writeFileSync(file, '这是项目待处理队列的后台执行对话。请在此接收后续派发，保持对话标题不变。', 'utf8')
-      receipt = await run(['orchestration', 'send', '--to', target, '--chat', 'new', '--type', 'handoff',
-        '--from', PLUGIN_SENDER, '--subject', BACKGROUND_CHAT_TITLE, '--body-file', file, '--json'])
-    } finally {
-      try { rmSync(join(dir, 'body.txt'), { force: true }); rmSync(dir) } catch { /* preserve the CLI result */ }
-    }
-    const hint = chatId(receipt.chatId) || chatId(object(receipt.chat).id)
-    const id = await find(bot, hint, exclude)
-    if (!id) throw new Error('无法确认专用后台对话，请刷新后重试')
-    return id
   }
 
   return message => {
@@ -61,23 +53,33 @@ export function createBackgroundChatSender(run: Run, storage?: Storage): SendBot
       if (preferred === undefined) {
         try { preferred = chatId(await storage?.read(bot)) } catch { /* discover by title */ }
       }
-      const existing = await find(bot, preferred ?? '')
-      const id = existing || await create(message.target, bot)
+      const send = (chat: string, subject: string, body: string) =>
+        run(['orchestration', 'send', '--to', message.target, '--chat', chat,
+          '--type', 'handoff', '--from', message.sender ?? PLUGIN_SENDER,
+          '--subject', subject, '--body', body, '--json'])
+      const createAndSend = async () => {
+        // Orca uses the subject as the new chat title. Keep the original subject with the message.
+        const receipt = await send('new', BACKGROUND_CHAT_TITLE, message.subject + '\n\n' + message.body)
+        const id = createdChatId(receipt) ||
+          (await find(bot, '').catch(() => []))[0]
+        // A failed lookup after delivery must not turn the successful send into a retry.
+        if (id) await remember(bot, id)
+        return receipt
+      }
+      const [id] = await find(bot, preferred ?? '')
+      if (!id) return createAndSend()
       if (cached.get(bot) !== id) await remember(bot, id)
-      const send = (chat: string) => run(['orchestration', 'send', '--to', message.target, '--chat', chat,
-        '--type', 'handoff', '--from', message.sender ?? PLUGIN_SENDER,
-        '--subject', message.subject, '--body', message.body, '--json'])
       try {
-        return await send(id)
+        return await send(id, message.subject, message.body)
       } catch (error) {
         // An ambiguous delivery may have reached the chat. Never replay it.
         if (unknownDelivery(error)) throw error
-        const replacement = await find(bot, id)
-        if (replacement === id) throw error
-        await remember(bot, '')
-        const fresh = replacement || await create(message.target, bot, id)
-        await remember(bot, fresh)
-        return await send(fresh)
+        const active = await find(bot, id)
+        if (active.includes(id)) throw error
+        const [replacement] = active
+        if (!replacement) return createAndSend()
+        await remember(bot, replacement)
+        return await send(replacement, message.subject, message.body)
       }
     })
     pending.set(bot, operation)
