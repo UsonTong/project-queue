@@ -23,6 +23,11 @@ import { createWorker, loadBotMeta, loadModelConfig, loadProjectConfig, loadProj
 import { fixture, scenarios } from './test-fixture'
 import { KernelClient, type KernelEvent, type KernelTask } from './kernel-client'
 import type { QueueCard } from './protocol'
+import { BACKGROUND_CHAT_TITLE } from './background-chat'
+
+const testChat = { id: 'queue-background', title: BACKGROUND_CHAT_TITLE, home: false, closed: false }
+const botSend = (args: string[]) => args[0] === 'orchestration' && args[1] === 'send' && args[3]?.startsWith('bot:')
+const sendBody = (args: string[]) => args[args.indexOf('--body') + 1]
 
 type WorkerArgs = Parameters<typeof createWorker>
 type TestWorkerOptions = NonNullable<WorkerArgs[5]> & {
@@ -213,8 +218,7 @@ test('内核转发随后台刷新启动，重启接续游标，不重发历史�
     await settled(2)
     assert.deepEqual(kernel.cursors, [0, 1, 2])
     assert.equal(sends.length, 2)
-    assert.deepEqual(sends[0].slice(0, 8), ['orchestration', 'send', '--to', 'bot:项目', '--type', 'handoff', '--from', 'plugin:local.project-queue'])
-    assert.ok(sends.every(args => !args.includes('--chat')))
+    assert.deepEqual(sends[0].slice(0, 10), ['orchestration', 'send', '--to', 'bot:项目', '--chat', testChat.id, '--type', 'handoff', '--from', 'plugin:local.project-queue'])
     assert.match(sends[0].join(' '), /done-2/)
     assert.match(sends[1].join(' '), /done-3/)
     assert.ok(kernel.seen.filter(call => call.route === 'GET /api/events').every(call => call.authenticated))
@@ -249,16 +253,15 @@ test('混合模式不打开面板也按时转发新卡，显式声明插件身�
       await new Promise(resolve => setTimeout(resolve, 100))
     assert.deepEqual(kernel.cursors.slice(0, 2), [673, 673])
     assert.equal(sends.length, 1)
-    assert.deepEqual(sends[0].slice(0, 8), ['orchestration', 'send', '--to', 'bot:项目',
-      '--type', 'handoff', '--from', 'plugin:local.project-queue'])
-    assert.ok(!sends[0].includes('--chat'))
+    assert.deepEqual(sends[0].slice(0, 10), ['orchestration', 'send', '--to', 'bot:项目',
+      '--chat', testChat.id, '--type', 'handoff', '--from', 'plugin:local.project-queue'])
     assert.ok(!sends[0].join(' ').includes('[内核 待决策]'))
     assert.ok(commands.every(args => !args.includes('bot:项目经理') && (!args.includes('项目经理') || args[1] === 'item')))
-    assert.match(worker.logs.join(' '), /内核事件转发 #675 → bot:项目\/Home 1\/3 sent/)
+    assert.match(worker.logs.join(' '), /内核事件转发 #675 → bot:项目\/队列后台执行 1\/3 sent/)
   } finally { await worker.deactivate(); kernel.cleanup() }
 })
 
-test('启动自检每次激活只发给 UT 一次，人工核对后刷新与重启均不恢复告警', async () => {
+test('启动自检每次激活只读探测 UT，人工核对后刷新与重启均不恢复告警', async () => {
   const kernel = fakeKernel()
   const host = mockHost({
     settings: { ...kernel.settings, dataSourceMode: 'kernel' },
@@ -271,7 +274,7 @@ test('启动自检每次激活只发给 UT 一次，人工核对后刷新与重�
   const start = () => mountWorker(createTestWorker(async args => {
     sends.push(args)
     if (sends.length > 1) throw Object.assign(new Error('失败'), { code: 'bot_not_found' })
-    return { messageId: 'msg_ut' }
+    return { chats: [] }
   }, { kernelFetch: kernel.fetcher }), { host })
   let worker = await start()
   const ready = async () => {
@@ -299,7 +302,7 @@ test('启动自检每次激活只发给 UT 一次，人工核对后刷新与重�
     assert.equal(second.forwardCheck, '失败（bot_not_found）')
     assert.match(worker.logs.join(' '), /转发通道自检 → bot:UT 失败（bot_not_found）/)
     assert.equal(sends.length, 2)
-    assert.ok(sends.every(a => a.includes('status') && a.includes('bot:UT') && a.includes('plugin:local.project-queue')))
+    assert.deepEqual(sends, Array.from({ length: 2 }, () => ['bot', 'chats', '--bot', 'UT', '--json']))
   } finally { await worker.deactivate(); kernel.cleanup() }
 })
 
@@ -463,13 +466,13 @@ test('仅内核模式只有一次启动通道自检，账本读写走 HTTP，回
     assert.equal(String(body?.title).length, 499)
     assert.deepEqual(body?.spec, { description: longTask })
     assert.equal(cli.length, 1)
-    assert.ok(cli[0].includes('bot:UT') && cli[0].includes('status'))
+    assert.deepEqual(cli[0], ['bot', 'chats', '--bot', 'UT', '--json'])
 
     await w.request('queue.grillItem', ref(first))
     await w.request('queue.grill', { projectName: 'alpha', projectId: 'k-alpha' })
     await w.request('queue.openChat', { source: 'kernel' })
-    assert.equal(cli.filter(args => args[1] === 'chats' && args[2] !== 'open').length, 1)
-    assert.equal(cli.filter(args => args[0] === 'agent' && args[2] === 'orca_session_id:kernel-front').length, 2)
+    assert.equal(cli.filter(botSend).length, 2)
+    assert.ok(cli.every(args => args[0] !== 'agent'))
     assert.ok(cli.some(args => args.includes('--focus')))
     assert.equal((await queue()).activeCount, 2)
   } finally {
@@ -571,7 +574,7 @@ test('默认混合模式按仓库合并、按 ID 去重，内核离线时保留�
     assert.equal(online.activeCount, 4)
     assert.deepEqual(online.activeQueue.map(card => card.source), ['bot', 'kernel'])
     assert.equal(cli.commands.length, 6)
-    assert.equal(cli.commands.filter(args => args.includes('bot:UT')).length, 1)
+    assert.equal(cli.commands.filter(args => args[0] === 'bot' && args[1] === 'chats' && args.includes('UT')).length, 1)
     assert.equal(cli.peak(), 2)
 
     await w.request('queue.addTask', { projectName: '双 Bot 项目', projectId: 'k-same-name', taskText: '指定内核项目' })
@@ -628,7 +631,17 @@ function createTestWorker(run: NonNullable<WorkerArgs[0]>, {
   botLaunchLoader = async () => null,
   worktreeTimeoutMs
 }: TestWorkerOptions = {}) {
-  return createWorker(run, clock, readConfig, writeStage, writeArchived,
+  return createWorker(async args => {
+    if (botSend(args)) {
+      assert.equal(args[args.indexOf('--chat') + 1], testChat.id)
+      assert.ok(args.includes('--chat') && !args.includes('--item'))
+    }
+    const result = await run(args)
+    if (args[0] === 'bot' && args[1] === 'chats' && args[2] === '--bot') {
+      return { ...result, chats: [...(Array.isArray(result.chats) ? result.chats : []), testChat] }
+    }
+    return result
+  }, clock, readConfig, writeStage, writeArchived,
     { botMetaLoader, modelConfigLoader, modelConfigSaver, kernelFetch, catalogLoader, botLaunchLoader, worktreeTimeoutMs })
 }
 
@@ -782,7 +795,8 @@ test('queue.respond 复用缓存，在两路刷新均阻塞时立即更新，随
     const result = await promptly(worker.request('queue.respond', { ...replyTo(card), chatId: 'untrusted' }))
     assert.equal(result.activeCount, 3)
     assert.deepEqual(worker.posts.at(-1)?.payload, result)
-    assert.deepEqual(calls.slice(start).map(args => args.slice(0, 3)), [['agent', 'send', 'orca_session_id:c-erp']])
+    assert.deepEqual(calls.slice(start).filter(botSend).map(args => args.slice(0, 6)),
+      [['orchestration', 'send', '--to', 'bot:项目', '--chat', testChat.id]])
     const [current, third] = (await worker.request('queue.getState')).activeQueue
     assert.equal(current.number, second.number)
     await promptly(worker.request('queue.defer', replyTo(second)))
@@ -833,23 +847,20 @@ test('queue.respond 不等慢速存储，连续回复按最新状态持久化', 
   } finally { blocked.release(); await worker.deactivate() }
 })
 
-test('queue.respond 缺失指定子对话时实时查找，找不到不改投主聊天', async () => {
+test('queue.respond 投递 Home 待办的答复到队列后台并立刻摘卡', async () => {
   const home = { id: 'front', home: true }
-  const sends: string[] = []
-  let lookups = 0
+  const sends: string[][] = []
   const worker = await mountWorker(createTestWorker(async args => {
-    if (args[1] === 'chats') return { chats: ++lookups < 3 ? [home] : [home, { id: 'c-erp' }] }
-    if (args[0] === 'agent') sends.push(args[2])
-    return { ...emptySources(), items: [fixture.items[0]] }
+    if (args[1] === 'chats') return { chats: [home] }
+    if (botSend(args)) sends.push(args)
+    return { ...emptySources(), items: [{ ...fixture.items[0], number: 381, chat: { id: home.id } }] }
   }), { host: mockHost({ settings: { dataSourceMode: 'bots' } }) })
   try {
     const answer = replyTo((await worker.request('queue.getState')).activeQueue[0])
-    await assert.rejects(worker.request('queue.respond', answer), /没有找到负责人的对话/)
-    assert.deepEqual(sends, [])
-    assert.equal((await worker.request('queue.getState')).activeCount, 1)
     assert.equal((await worker.request('queue.respond', answer)).activeCount, 0)
-    assert.deepEqual(sends, ['orca_session_id:c-erp'])
-    assert.equal(lookups, 3)
+    assert.equal(sends.length, 1)
+    assert.match(sendBody(sends[0]), /待办 #381[\s\S]*问题：[\s\S]*主人的回复：[\s\S]*orca bot item set 381[\s\S]*worker/)
+    assert.equal((await worker.request('queue.getState')).activeCount, 0)
   } finally { await worker.deactivate() }
 })
 
@@ -857,7 +868,7 @@ test('queue.respond 投递中不移卡且拒绝同卡并发，网络失败保留
   const sending = gate(), blocked = gate()
   let attempts = 0
   const worker = await mountWorker(createTestWorker(async args => {
-    if (args[0] !== 'agent') return fixture
+    if (!botSend(args)) return fixture
     if (++attempts === 1) {
       sending.release()
       await blocked.ready
@@ -915,8 +926,8 @@ test('内核答复失败保留卡片，重复点击只提交一次，旧刷新�
   } finally { blocked.release(); await worker.deactivate(); kernel.cleanup() }
 })
 
-test('注入命令执行器检查分页、重复提交、静默重开重试与负责人路由', async () => {
-  let eventId = 'first', failSend = false, failPage = false, unknown = true
+test('注入命令执行器检查分页、重复提交与后台路由', async () => {
+  let eventId = 'first', failSend = false, failPage = false
   const calls: string[][] = []
   const run = async (args: string[]): Promise<Row> => {
     calls.push(args)
@@ -928,9 +939,8 @@ test('注入命令执行器检查分页、重复提交、静默重开重试与�
       return { items: [{ number: 90, title: '工作笔记归档', status: 'needs_you', lastEventId: 'e90' }] }
     }
     if (args[1] === 'chats' && args[2] !== 'open') return { chats: fixture.chats }
-    if (args[0] === 'agent') {
+    if (botSend(args)) {
       if (failSend) throw new Error('发送失败')
-      if (unknown) { unknown = false; throw Object.assign(new Error('对话尚未打开'), { code: 'agent_unknown' }) }
     }
     return {}
   }
@@ -942,11 +952,9 @@ test('注入命令执行器检查分页、重复提交、静默重开重试与�
       itemTitle: c.title, responseText: '满意，标为完成', isApproveComplete: true }
     const results = await Promise.allSettled([w.request('queue.respond', answer), w.request('queue.respond', answer)])
     assert.deepEqual(results.map(r => r.status), ['fulfilled', 'rejected'])
-    const sends = calls.filter(a => a[0] === 'agent')
-    assert.equal(sends.length, 2)
-    assert.equal(sends[0][2], 'orca_session_id:c-design')
-    assert.match(sends[0][3], /#22[\s\S]*关闭这条待办[\s\S]*下一条/)
-    assert.ok(calls.some(a => a.join(' ') === 'bot chats open c-design --bot 项目 --json'))
+    const sends = calls.filter(botSend)
+    assert.equal(sends.length, 1)
+    assert.match(sendBody(sends[0]), /#22[\s\S]*关闭这条待办[\s\S]*下一条/)
     eventId = 'new-question'
     await w.request('queue.refresh')
     await assert.rejects(w.request('queue.respond', answer), /更新/)
@@ -956,10 +964,9 @@ test('注入命令执行器检查分页、重复提交、静默重开重试与�
     await w.request('queue.openChat', { chatId: 'c-design' })
     assert.ok(calls.at(-1)!.includes('--focus'))
     await w.request('queue.addTask', { projectName: c.projectName, chatId: 'c-design', taskText: '改导出' })
-    assert.equal(calls.at(-1)![2], 'orca_session_id:c-design')
+    assert.match(sendBody(calls.at(-1)!), /主人的任务：改导出/)
     await w.request('queue.addTask', { projectName: '工作笔记', taskText: '整理目录' })
-    assert.equal(calls.at(-1)![2], 'orca_session_id:home')
-    assert.match(calls.at(-1)![3], /创建.*专属负责人/)
+    assert.match(sendBody(calls.at(-1)!), /主人的任务：整理目录/)
     failPage = true
     await w.request('queue.refresh')
     const partial = await w.request('queue.getState')
@@ -1129,7 +1136,7 @@ test('卡内 Grill me 等待、跳过后新题自动回队头、多轮连续盘�
       await w.request('queue.grillItem', {
         itemNumber: 10, eventId: head0.eventId, projectName: 'alpha', itemTitle: head0.title, chatId: head0.chatId
       })
-      assert.match(calls.at(-1)![3], /决策卡 Grill me 盘清[\s\S]*保持待办 #10 开启/)
+      assert.match(sendBody(calls.at(-1)!), /决策卡 Grill me 盘清[\s\S]*保持待办 #10 开启/)
       const waitingView = await w.request('queue.getState')
       assert.equal(waitingView.activeQueue[0].number, 10)
       assert.equal(waitingView.activeQueue[0].grillWaiting, true)
@@ -1167,7 +1174,7 @@ test('卡内 Grill me 等待、跳过后新题自动回队头、多轮连续盘�
       await w.request('queue.respond', {
         itemNumber: 10, eventId: 'e10-3', projectName: 'alpha', itemTitle: confirmCard.title, chatId: confirmCard.chatId, responseText: '确认，立刻开始执行'
       })
-      assert.match(calls.at(-1)![3], /确认最终盘清方案，请立刻开始执行/)
+      assert.match(sendBody(calls.at(-1)!), /确认最终盘清方案，请立刻开始执行/)
       assert.equal((await w.request('queue.getState')).activeQueue[0].number, 11)
 
       // 6. 验收卡防假完成按钮
@@ -1175,7 +1182,7 @@ test('卡内 Grill me 等待、跳过后新题自动回队头、多轮连续盘�
       await w.request('queue.respond', {
         itemNumber: 11, eventId: rev.eventId, projectName: 'beta', itemTitle: rev.title, chatId: rev.chatId, responseText: '其实没做完', isNotDone: true
       })
-      assert.match(calls.at(-1)![3], /保持待办开启、不要关闭/)
+      assert.match(sendBody(calls.at(-1)!), /保持待办开启、不要关闭/)
 
       // 7. 结项归档：gamma 原本因 3 天前完工被标久未跟进，归档后移入 archivedProjects 且不再报 stale
       const beforeArch = await w.request('queue.getState', { tab: 'projects' })
@@ -1253,7 +1260,7 @@ test('五条历史单无对话列表仍能逐条展示，刷新和本地跳过�
   } finally { await worker.deactivate() }
 })
 
-test('双 Bot 聚合同号待办，历史单保留归属，回复、盘清、打开对话和派活只走前台', async () => {
+test('双 Bot 聚合同号待办，历史单回复按归属投递，派活走前台后台对话', async () => {
   const repos = ['alpha', 'beta', 'gamma'].map(name => ({ id: name, kind: 'git', path: '/sample/' + name }))
   const front = {
     items: [{ number: 10, title: 'alpha 前台决策', status: 'needs_you', createdAt: 1, lastEventId: 'front', chat: { id: 'front-alpha' } }],
@@ -1277,7 +1284,7 @@ test('双 Bot 聚合同号待办，历史单保留归属，回复、盘清、打
   const w = await mountWorker(createTestWorker(run, { botMetaLoader: dualBotMeta }))
   try {
     for (const operation of ['item', 'chats']) {
-      assert.deepEqual(calls.filter(args => args[1] === operation).map(args => args[args.indexOf('--bot') + 1]),
+      assert.deepEqual(calls.filter(args => args[1] === operation && !args.includes('UT')).map(args => args[args.indexOf('--bot') + 1]),
         operation === 'item' ? ['项目', '项目经理'] : ['项目'])
     }
     const queue = await w.request('queue.getState')
@@ -1312,18 +1319,14 @@ test('双 Bot 聚合同号待办，历史单保留归属，回复、盘清、打
     await w.request('queue.addTask', { projectName: 'gamma', taskText: '推进 gamma' })
 
     const actions = calls.slice(beforeActions)
-    const messages = actions.filter(args => args[0] === 'agent')
-    assert.deepEqual(messages.map(args => args.slice(0, 3)), [
-      ['agent', 'send', 'orca_session_id:front-home'], ['agent', 'send', 'orca_session_id:front-alpha'],
-      ['agent', 'send', 'orca_session_id:front-alpha'], ['agent', 'send', 'orca_session_id:front-beta'],
-      ['agent', 'send', 'orca_session_id:front-home']
-    ])
-    assert.match(messages[0][3], /Grill me 盘清[\s\S]*beta 后台决策/)
-    assert.match(messages[1][3], /alpha 前台决策[\s\S]*采用 A/)
-    assert.match(messages[2][3], /主人的任务：推进 alpha/)
-    assert.match(messages[3][3], /主人的任务：推进 beta/)
-    assert.match(messages[4][3], /创建这个项目的专属负责人[\s\S]*推进 gamma/)
-    assert.deepEqual(actions.filter(args => args[1] === 'chats'), [
+    const messages = actions.filter(botSend)
+    assert.deepEqual(messages.map(args => args[3]), ['bot:项目经理', 'bot:项目', 'bot:项目', 'bot:项目', 'bot:项目'])
+    assert.match(sendBody(messages[0]), /Grill me 盘清[\s\S]*beta 后台决策/)
+    assert.match(sendBody(messages[1]), /alpha 前台决策[\s\S]*采用 A/)
+    assert.match(sendBody(messages[2]), /主人的任务：推进 alpha/)
+    assert.match(sendBody(messages[3]), /主人的任务：推进 beta/)
+    assert.match(sendBody(messages[4]), /主人的任务：推进 gamma/)
+    assert.deepEqual(actions.filter(args => args[1] === 'chats' && args[2] === 'open'), [
       ['bot', 'chats', 'open', 'front-alpha', '--bot', '项目', '--focus', '--json'],
       ['bot', 'chats', 'open', 'front-home', '--bot', '项目', '--focus', '--json']
     ])
@@ -1436,7 +1439,8 @@ test('完工兜底静默记录两 Bot 的历史基线，只补发缺失回传的
     managerItems.push(missing)
     await w.request('queue.refresh')
     assert.deepEqual(sends, [[
-      'orchestration', 'send', '--to', 'bot:项目', '--type', 'handoff', '--subject', '[完工兜底回传] 新增导出',
+      'orchestration', 'send', '--to', 'bot:项目', '--chat', testChat.id, '--type', 'handoff',
+      '--from', 'plugin:local.project-queue', '--subject', '[完工兜底回传] 新增导出',
       '--body', '已完工待办：项目经理 #2「新增导出」\n关闭说明：验收通过\n施工回执：导出测试通过\nPR：https://github.com/example/alpha/pull/2', '--json'
     ]])
     assert.deepEqual((await w.request('queue.getState')).watchdogStats, { running: true, triggeredCount: 1 })
@@ -1474,7 +1478,7 @@ test('完工兜底发送失败会提示，下次刷新补发成功后停止重�
     await w.request('queue.refresh')
     assert.equal(sends.length, 2)
     assert.deepEqual(sends[1], sends[0])
-    assert.equal(sends[1][7], '[完工兜底回传] 前台项目完工')
+    assert.equal(sends[1][sends[1].indexOf('--subject') + 1], '[完工兜底回传] 前台项目完工')
     const recovered = await w.request('queue.getState')
     assert.deepEqual(recovered.warnings, [])
     assert.equal(recovered.watchdogStats.triggeredCount, 1)
@@ -1836,10 +1840,9 @@ test('v0.10.0 阶段自适应 Steer 路由与验货态返工指引持久化联�
     // 4. Bot sub-chat only -> orchestration send --to bot:项目 --chat ... --type handoff
     const botRes = await w.request('canvas.steerTask', { taskId: 'bot:project:301', text: '确认下边界' })
     assert.equal(botRes.mode, 'bot_chat')
-    assert.deepEqual(cliCalls.at(-1), [
-      'orchestration', 'send', '--to', 'bot:项目', '--chat', 'chat-sub-301', '--type', 'handoff',
-      '--subject', '主人中途 Steer 纠偏', '--body', '确认下边界', '--json'
-    ])
+    assert.ok(botSend(cliCalls.at(-1)!))
+    assert.equal(cliCalls.at(-1)![5], testChat.id)
+    assert.match(sendBody(cliCalls.at(-1)!), /确认下边界/)
 
     // 5. Kernel verifying stage: stop_verify truthfully refuses; rework_guide persists and surfaces in queue card!
     await assert.rejects(
@@ -2839,8 +2842,11 @@ test('项目经理 #295 技术卡不进主人队列：折叠为后台处理、�
   const replies: string[][] = []
   const sends: string[][] = []
   const run = async (args: string[]): Promise<Row> => {
-    if (args[0] === 'orchestration' && args[1] === 'send') { sends.push(args); return { messageId: 'msg_' + sends.length } }
-    if (args[0] === 'agent' && args[1] === 'send') replies.push(args)
+    if (botSend(args)) {
+      if (args[args.indexOf('--subject') + 1].startsWith('队列卡片')) replies.push(args)
+      else sends.push(args)
+      return { messageId: 'msg_' + sends.length }
+    }
     if (args[0] === 'repo') return { repos: [] }
     if (args[0] === 'worktree') return { worktrees: [] }
     if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
@@ -2906,8 +2912,8 @@ test('项目经理 #295 技术卡不进主人队列：折叠为后台处理、�
       itemTitle: c.title, chatId: c.chatId, responseText: c.replies[0].label
     })
     assert.equal(replies.length, 1)
-    assert.equal(replies[0][2], 'orca_session_id:home')
-    assert.match(replies[0][3], /待办 #295[\s\S]*主人的回复：允许只追加/)
+    assert.equal(replies[0][3], 'bot:项目经理')
+    assert.match(sendBody(replies[0]), /待办 #295[\s\S]*主人的回复：允许只追加/)
   } finally { await worker.deactivate() }
 })
 

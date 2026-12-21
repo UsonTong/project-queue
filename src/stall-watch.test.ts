@@ -29,6 +29,7 @@ function host() {
     const id = arg('--dispatch'), worker = workers.find(row => row.dispatchId === id)
     if (args[0] === 'bot') {
       if (args[1] === 'list') return { bots: [{ name: '项目经理' }, { name: '项目' }] }
+      if (args[1] === 'chats') return { chats: [{ id: 'background', title: '队列后台执行', home: false, closed: false }] }
       itemLookups.push(args)
       assert.ok(args.includes('--all'))
       return linkedItems(arg('--bot'), arg('--link'), arg('--cursor'))
@@ -52,6 +53,10 @@ function host() {
       case 'worker-read': return reads.get(id) ?? {}
       case 'brief': return id === 'quota' ? { preamble: `You are a dispatched worker.\nYour coordinator's Orca session ID is: ${session}` } : {}
       case 'send':
+        if (arg('--to').startsWith('bot:')) {
+          assert.equal(arg('--chat'), 'background')
+          assert.ok(!args.includes('--item'))
+        }
         sends.push(args)
         if (failSend) throw new Error('delivery timed out')
         return { messageId: 'message_' + sends.length }

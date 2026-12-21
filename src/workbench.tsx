@@ -473,6 +473,13 @@ export function WorkbenchView({
         chatId: card.chatId,
         responseText: text
       })
+      if (card.source === 'bot' && card.kind !== 'grill') {
+        setQueueView(view => view && {
+          ...view,
+          activeQueue: view.activeQueue.filter(current =>
+            current.botName !== card.botName || current.number !== card.number || current.eventId !== card.eventId)
+        })
+      }
       notify(card.source === 'kernel' ? '已答复内核决策卡' : '已发送回复')
       await loadQueue()
       onRefresh()

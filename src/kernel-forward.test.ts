@@ -2,6 +2,9 @@ import { assert, test } from 'orca/testing'
 import { checkForwardChannel, confirmForward, forwardKernelEvents, kernelHandoff } from './kernel-forward'
 import type { KernelEvent, KernelLedger } from './kernel-client'
 import type { Row } from './queue-core'
+import { BACKGROUND_CHAT_TITLE } from './background-chat'
+
+const queueChat = { id: 'queue-chat', title: BACKGROUND_CHAT_TITLE, home: false, closed: false }
 
 function ledger(): KernelLedger {
   const project = { id: 'halo-sfc', name: '哈啰', repoPath: '', status: 'active', createdAt: 0, updatedAt: 0, autopilotEnabled: true }
@@ -25,7 +28,7 @@ test('停发待决策聊天刷屏，交付优先用目标分支和提交，失�
   assert.equal(body('decision.opened', { question: '继续吗？', options: ['继续'], recommendedOption: '继续' }), '')
   assert.match(body('task.completed', { branch: 'ak-worker', commit: 'wrong', delivery: { branch: 'kernel/t1', commit: 'abc' },
     verdict: 'verified', reviewer: 'claude', review: 'review\nREVIEW_DECISION=APPROVE' }),
-    /t1 · 修复试用开关\n交付分支：kernel\/t1\n提交号：abc\n审查结论：verified · claude · APPROVE\n.*真机.*\n.*当前主聊天.*3~5 行/)
+    /t1 · 修复试用开关\n交付分支：kernel\/t1\n提交号：abc\n审查结论：verified · claude · APPROVE\n.*真机.*\n.*当前后台对话.*3~5 行/)
   assert.match(body('task.delivery_failed', { error: '冲突' }), /交付失败原因：冲突/)
   assert.match(body('circuit.tripped', { provider: 'codex', category: 'auth_invalid', detail: '需登录' }), /熔断原因：codex · auth_invalid · 需登录/)
   assert.match(body('task.transitioned', { toStatus: 'failed', reason: '验收失败' }), /任务失败原因：验收失败/)
@@ -47,20 +50,24 @@ test('仅转发明确开启自动派活的项目，sandbox 即使开启也排除
   assert.equal(kernelHandoff(event(1), data), undefined)
 })
 
-test('负责人对话缺少、唯一或重名时都不查询，所有内核通知直达项目主聊天', async () => {
+test('负责人对话缺少、唯一或重名时，所有内核通知复用指定后台子聊天', async () => {
   const chat = { title: '项目: halo-sfc 项目负责人', id: 'owner' }
   const others = [{ ...chat, closed: true }, { ...chat, home: true }, { ...chat, title: '项目: halo-sfc2 项目负责人' }]
   for (const chats of [others, [...others, chat], [chat, { ...chat, id: 'other' }]]) {
     const h = harness(['decision.opened', 'task.completed', 'task.delivery_failed', 'task.failed', 'circuit.tripped']
       .map((type, i) => event(i + 1, type)))
     const commands: string[][] = []
-    h.options.run = async args => { commands.push(args); return { chats } }
+    h.options.run = async args => {
+      if (args[0] === 'bot') return { chats: [...chats, queueChat] }
+      commands.push(args)
+      return {}
+    }
     assert.equal((await h.poll()).sent, 4)
     assert.equal(commands.length, 4)
     for (const args of commands) {
-      assert.deepEqual(args.slice(0, 8), ['orchestration', 'send', '--to', 'bot:项目', '--type', 'handoff',
+      assert.deepEqual(args.slice(0, 10), ['orchestration', 'send', '--to', 'bot:项目', '--chat', queueChat.id, '--type', 'handoff',
         '--from', 'plugin:local.project-queue'])
-      assert.ok(!args.includes('--chat') && !args.join(' ').includes('项目经理'))
+      assert.ok(!args.includes('--item') && !args.join(' ').includes('项目经理'))
       assert.match(args[args.indexOf('--body') + 1], /项目：哈啰（halo-sfc）\n状态：.+\n任务：t1 · 修复试用开关[\s\S]*3~5 行/)
     }
   }
@@ -83,6 +90,7 @@ function harness(events: KernelEvent[]) {
     active: () => true, clock: () => 999, now: new Date(999).toISOString(),
     run: async args => {
       if (args[1] === 'inbox') return { messages: inbox }
+      if (args[0] === 'bot') return { chats: [queueChat] }
       sends.push(args)
       return {}
     }
@@ -90,7 +98,7 @@ function harness(events: KernelEvent[]) {
   return { options, data, sends, cursors, inbox, poll: () => forwardKernelEvents(options), journal: () => record }
 }
 
-test('升级沿用旧水位，核对未决回执，只向项目主聊天补发失败项和新事件', async () => {
+test('升级沿用旧水位，核对未决回执，向项目后台子聊天补发失败项和新事件', async () => {
   const events = Array.from({ length: 801 }, (_, i) => event(i + 1))
   const h = harness(events)
   const receipts = events.slice(796, 800).map(e => ({
@@ -104,20 +112,19 @@ test('升级沿用旧水位，核对未决回执，只向项目主聊天补发�
   assert.deepEqual((await h.poll()).alerts.map(a => a.eventId), ['ev-800'])
   assert.deepEqual(h.cursors, [796, 801])
   assert.deepEqual(h.sends.map(args => args[args.indexOf('--subject') + 1].split(' · ').at(-1)), ['ev-798', 'ev-801'])
-  assert.ok(h.sends.every(args => args[3] === 'bot:项目' && !args.includes('--chat')))
+  assert.ok(h.sends.every(args => args[3] === 'bot:项目' && args.includes(queueChat.id) && !args.includes('--item')))
   assert.equal(h.journal()?.receipts.find(r => r.seq === 798)?.attempts, 2)
   assert.equal(h.journal()?.cursor, 801)
 })
 
-test('自检只向 UT 发 status，必须有消息回执，失败只展示错误码', async () => {
+test('自检只读 UT 对话列表，失败只展示错误码', async () => {
   const commands: string[][] = []
   assert.equal(await checkForwardChannel(async args => {
     commands.push(args)
-    return { messageId: 'msg_test' }
+    return { chats: [] }
   }), '通过')
-  assert.deepEqual(commands, [['orchestration', 'send', '--to', 'bot:UT', '--type', 'status',
-    '--from', 'plugin:local.project-queue', '--subject', '转发通道自检', '--body', '项目待处理队列启动自检，无需回复。', '--json']])
-  assert.equal(await checkForwardChannel(async () => ({})), '未取得消息回执')
+  assert.deepEqual(commands, [['bot', 'chats', '--bot', 'UT', '--json']])
+  assert.equal(await checkForwardChannel(async () => ({})), '未取得对话列表')
   assert.equal(await checkForwardChannel(async () => {
     throw Object.assign(new Error('敏感内容'), { code: 'consumer_fenced' })
   }), '失败（consumer_fenced）')
@@ -201,7 +208,7 @@ test('先登记再发，失败下次单独补发，后续已成功事件和同�
   assert.deepEqual(h.cursors, [0, 0, 3])
   assert.deepEqual(states, ['reserved', 'reserved', 'reserved'])
   assert.deepEqual(h.sends[0], h.sends[2])
-  assert.ok(!h.sends[0].includes('--chat'))
+  assert.ok(h.sends[0].includes(queueChat.id) && !h.sends[0].includes('--item'))
   assert.equal(h.sends[0][h.sends[0].indexOf('--from') + 1], 'plugin:local.project-queue')
   assert.match(h.sends[0].join(' '), /项目：哈啰（halo-sfc）/)
 })
@@ -220,7 +227,7 @@ test('三次发送失败后停止重试并持续显示面板告警', async () =>
     const report = await h.poll()
     assert.equal(report.sent, 0)
     if (i < 3) assert.deepEqual(report.alerts, [])
-    else assert.match(report.alerts[0].message, /halo-sfc.*已尝试 3 次.*selector_ambiguous.*bot:项目\/Home/)
+    else assert.match(report.alerts[0].message, /halo-sfc.*已尝试 3 次.*selector_ambiguous.*bot:项目\/队列后台执行/)
   }
   assert.equal(h.sends.length, 3)
   assert.equal(h.journal()?.receipts[0].errorCode, 'selector_ambiguous')

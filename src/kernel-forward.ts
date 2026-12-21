@@ -3,14 +3,12 @@ import type { ForwardStats } from './protocol'
 import type { Row } from './queue-core'
 import { botHandoffKey, botHandoffTargets, object, rows, short, str } from './queue-core.ts'
 import type { QueueCard } from './protocol'
+import { BACKGROUND_CHAT_TITLE, createBackgroundChatSender, PLUGIN_SENDER, type SendBotHandoff } from './background-chat.ts'
 
 const PAGE_SIZE = 1000
 const MAX_ATTEMPTS = 3
 const MAX_SENDS_PER_POLL = 8
 const INBOX_LIMIT = 100
-// The trusted worker has no terminal or agent session. Letting the CLI infer
-// --from from tmpdir() can select a different workspace or fail before send.
-const PLUGIN_SENDER = 'plugin:local.project-queue'
 export const KERNEL_TARGET = 'bot:项目'
 export const UT_REPAIR_TARGET = 'bot:UT'
 type Run = (args: string[]) => Promise<Row>
@@ -59,6 +57,7 @@ export function buildBotCardHandoffs(card: QueueCard) {
         '你挂给主人的问题含技术细节，主人要求技术问题由你和 UT 自行决定。',
         '能自己定的直接定并取消提问；确实需要主人拍板的业务取舍，请改成一句人话 + 至少 2 个选项重新挂。',
         `待办：${owner} #${card.number}（项目：${card.projectName}）`,
+        `请用 orca bot item set ${card.number} / orca bot item comment ${card.number} 更新原待办，并按需直接通知对应 worker。`,
         '请勿转发本通知或重复创建技术提问。以下原文仅供参考。',
         `原问题：${short(original, 1800)}`
       ]
@@ -95,16 +94,15 @@ function buildBackgroundAnswerHandoff(card: QueueCard, projectLabel: string, raw
     `原始上下文：\n${short(rawError, 1800)}`,
     `请 bot:UT 在后台判断并作答：POST /api/decisions/${encodeURIComponent(decisionId)}/answer，body 为 {"answer":"..."}` +
       '（有选项时回复选项原文或编号）。作答后这张卡会自动结案。',
-    '如果这其实是需要主人拍板的业务取舍或安全红线，不要自行决定：请在 bot:项目 主聊天里用一句人话加至少 2 个选项向主人提问。'
+    '如果这需要主人拍板，请在待处理队列保留决策，用一句人话和至少 2 个选项向主人提问。'
   ]
   return { target: UT_REPAIR_TARGET, sender: PLUGIN_SENDER, subject, body: lines.join('\n') }
 }
 
 export async function checkForwardChannel(run: Run) {
   try {
-    const result = await run(['orchestration', 'send', '--to', 'bot:UT', '--type', 'status',
-      '--from', PLUGIN_SENDER, '--subject', '转发通道自检', '--body', '项目待处理队列启动自检，无需回复。', '--json'])
-    return str(result.messageId) ? '通过' : '未取得消息回执'
+    const result = await run(['bot', 'chats', '--bot', 'UT', '--json'])
+    return Array.isArray(result.chats) ? '通过' : '未取得对话列表'
   } catch (error) {
     return '失败（' + forwardErrorCode(error) + '）'
   }
@@ -152,7 +150,7 @@ export function kernelHandoff(event: KernelEvent, ledger: KernelLedger) {
     lines.push(kind + '原因：' + (short(reason, 1200) || '内核未提供原因' + (p.fromStatus ? '（从 ' + str(p.fromStatus) + ' 转入 failed）' : '')),
       '请核对内核记录，说明影响和下一步。')
   }
-  lines.push('请在当前主聊天用 3~5 行中文直接向主人汇报项目、任务、状态和要点，无需另发回传。')
+  lines.push('请在当前后台对话用 3~5 行中文记录项目、任务、状态和要点，无需另发回传。')
   return { projectId, subject, body: lines.join('\n') }
 }
 
@@ -171,6 +169,7 @@ type Options = {
   storage: ForwardStorage
   snapshot?: Awaited<ReturnType<KernelClient['readLedger']>>
   run: Run
+  sendBackground?: SendBotHandoff
   log?(message: string): void
   onEvents?(events: KernelEvent[]): void
   active(): boolean
@@ -259,6 +258,7 @@ async function wasDelivered(run: Run, receipt: Receipt) {
 
 export async function forwardKernelEvents(options: Options): Promise<ForwardStats> {
   const { storage, run, client, clock, active } = options
+  const sendBackground = options.sendBackground ?? createBackgroundChatSender(run)
   const saved = await storage.read() as Journal | null
   const journal = saved ?? { cursor: 0, sent: 0, receipts: [], seedBefore: Date.parse(options.now) || clock(), lastFailure: '' }
   if (!Number.isSafeInteger(journal.cursor) || journal.cursor < 0 || !Array.isArray(journal.receipts))
@@ -335,7 +335,7 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
     const receipt: Receipt = {
       eventId: event.eventId, seq: event.seq, subject: message.subject, projectId: message.projectId,
       ...(event.eventType === 'decision.opened' ? { decisionId: event.entityId } : {}),
-      attempts: (previous?.attempts ?? 0) + 1, state: 'reserved', at: clock(), target: KERNEL_TARGET + '/Home'
+      attempts: (previous?.attempts ?? 0) + 1, state: 'reserved', at: clock(), target: KERNEL_TARGET + '/' + BACKGROUND_CHAT_TITLE
     }
     if (previous) journal.receipts.splice(journal.receipts.indexOf(previous), 1)
     journal.receipts.push(receipt)
@@ -344,8 +344,7 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
     if (!active()) break
     attempts++
     try {
-      await run(['orchestration', 'send', '--to', KERNEL_TARGET,
-        '--type', 'handoff', '--from', PLUGIN_SENDER, '--subject', message.subject, '--body', message.body, '--json'])
+      await sendBackground({ target: KERNEL_TARGET, ...message })
       receipt.state = 'sent'
       journal.sent++
     } catch (error) {
