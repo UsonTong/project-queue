@@ -1138,15 +1138,24 @@ test('UT-351 模型设置页 projectOverrides 键名改为 projectId 并兼容�
   assert.equal(savedConfigs.length, 2)
   assert.equal((savedConfigs[1] as { roles: { backend: { effort: string } } }).roles.backend.effort, 'high')
 
-  // Gemini models hard-block force-saving xhigh (must auto-fix to high).
+  // Force save allows explicit confirmation of unsupported effort when live catalog omits it.
   state.modelConfig.roles.backend.effort = 'xhigh'
   await panel.loadView()
   press({ act: 'save-models' })
   await flush()
-  assert.match(root.innerHTML, /gemini-\* 最高支持 high，不可强制保存 xhigh/)
-  assert.doesNotMatch(root.innerHTML, /data-act="confirm-effort-save"/)
-  press({ act: 'confirm-effort-fix' })
+  assert.doesNotMatch(root.innerHTML, /gemini-\* 最高支持 high/)
+  press({ act: 'confirm-effort-save' })
   await flush()
   assert.equal(savedConfigs.length, 3)
-  assert.equal((savedConfigs[2] as { roles: { backend: { effort: string } } }).roles.backend.effort, 'high')
+  assert.equal((savedConfigs[2] as { roles: { backend: { effort: string } } }).roles.backend.effort, 'xhigh')
+
+  // When live catalog declares xhigh for a Gemini model, it saves directly without warning or dialog.
+  state.modelCatalog.agents[0].models[0].efforts.push({ value: 'xhigh', label: 'XHigh', name: 'Extra high' })
+  state.modelConfig.roles.backend.effort = 'xhigh'
+  await panel.loadView()
+  press({ act: 'save-models' })
+  await flush()
+  assert.doesNotMatch(root.innerHTML, /role="alertdialog"/)
+  assert.equal(savedConfigs.length, 4)
+  assert.equal((savedConfigs[3] as { roles: { backend: { effort: string } } }).roles.backend.effort, 'xhigh')
 })

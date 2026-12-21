@@ -26,57 +26,6 @@ const EFFORT_SHORT: Record<string, string> = { minimal: 'Min', medium: 'Med', xh
 // Chat-only choices that `orca orchestration worker-start --effort` cannot carry.
 const CHAT_ONLY_EFFORTS = new Set(['ultracode', 'arguments'])
 
-// Orca's live catalog may list `xhigh` for Gemini models, but worker-start rejects `xhigh`
-// ("does not support effort xhigh"). Cap Gemini models at `high`.
-export const isGeminiModel = (modelId: string): boolean => /(?:^|\/)gemini-/i.test(modelId.trim())
-export const maxEffortRankForModel = (modelId: string): number | null => isGeminiModel(modelId) ? EFFORT_RANK.high : null
-export const isEffortSupportedForModel = (modelId: string, effort: string): boolean => {
-  if (!effort || effort === 'default') return true
-  const maxRank = maxEffortRankForModel(modelId)
-  if (maxRank === null) return true
-  const rank = EFFORT_RANK[effort.trim().toLowerCase()]
-  return rank === undefined || rank <= maxRank
-}
-export function filterEffortsForModel(modelId: string, efforts: CatalogEffort[]): CatalogEffort[] {
-  return efforts.filter(e => isEffortSupportedForModel(modelId, e.value))
-}
-
-export type ModelEffortFix = { slot: string; label: string; agent: string; model: string; from: string; to: string }
-
-/** Automatically clamps unsupported Gemini effort levels (e.g. xhigh -> high) on read/save. */
-export function sanitizeModelConfigEfforts(config: ModelConfig): { config: ModelConfig; fixes: ModelEffortFix[] } {
-  const fixes: ModelEffortFix[] = []
-  const fixSpec = (slot: string, label: string, spec: ModelSpec): ModelSpec => {
-    if (!isEffortSupportedForModel(spec.model, spec.effort)) {
-      fixes.push({ slot, label, agent: spec.agent, model: spec.model, from: spec.effort, to: 'high' })
-      return { ...spec, effort: 'high' }
-    }
-    return spec
-  }
-  const roles: ModelConfig['roles'] = {
-    backend: fixSpec('backend', '后端实施', config.roles.backend),
-    frontend: fixSpec('frontend', '前端与调研', config.roles.frontend),
-    ...(config.roles.planner ? { planner: fixSpec('planner', '规划师（Planner）', config.roles.planner) } : {}),
-    council: config.roles.council.map((seat, i) => ({ ...seat, ...fixSpec('council-' + i, seat.role, seat) }))
-  }
-  const projectOverrides: ModelConfig['projectOverrides'] = {}
-  for (const [key, proj] of Object.entries(config.projectOverrides)) {
-    projectOverrides[key] = {
-      ...(proj.backend ? { backend: fixSpec(`override:${key}:backend`, `${key} · 后端实施`, proj.backend) } : {}),
-      ...(proj.frontend ? { frontend: fixSpec(`override:${key}:frontend`, `${key} · 前端与调研`, proj.frontend) } : {}),
-      ...(proj.planner ? { planner: fixSpec(`override:${key}:planner`, `${key} · 规划师（Planner）`, proj.planner) } : {})
-    }
-  }
-  if (!fixes.length) return { config, fixes }
-  return { config: { ...config, roles, projectOverrides }, fixes }
-}
-
-export function formatEffortFixesWarning(fixes: ModelEffortFix[]): string {
-  if (!fixes.length) return ''
-  const detail = fixes.map(f => `${f.label}（${f.model}: ${f.from} → ${f.to}）`).join('、')
-  return `检测到 Orca 不支持的模型强度，已自动收敛为 high：${detail}`
-}
-
 export const emptyCatalog = (error = ''): ModelCatalog => ({ agents: [], synced: false, fetchedAt: 0, ...(error ? { error } : {}) })
 
 export function sortEfforts(efforts: CatalogEffort[]): CatalogEffort[] {
@@ -98,10 +47,10 @@ export function effortLabel(value: string, label = ''): string {
 function parseModel(raw: Row): CatalogModel | null {
   const id = str(raw.id)
   if (!id) return null
-  const efforts = filterEffortsForModel(id, sortEfforts(rows(raw.efforts).map(e => {
+  const efforts = sortEfforts(rows(raw.efforts).map(e => {
     const value = str(e.value), given = str(e.name) || str(e.label)
     return { value, label: effortLabel(value, given), name: effortName(value, given) }
-  })))
+  }))
   const model: CatalogModel = { id, label: str(raw.label) || id, isDefault: raw.isDefault === true, efforts }
   if (raw.legacy === true) model.legacy = true
   const preferred = str(raw.defaultEffort)
@@ -260,13 +209,8 @@ export function findModel(catalog: ModelCatalog, agentId: string, modelId: strin
 export function findModelIssues(config: ModelConfig, catalog: ModelCatalog): ModelIssue[] {
   const issues: ModelIssue[] = []
   const check = (slot: string, label: string, spec: ModelSpec | undefined) => {
-    if (!spec) return
+    if (!spec || !catalog.agents.length) return
     const base = { slot, label, agent: spec.agent, model: spec.model, effort: spec.effort }
-    if (!isEffortSupportedForModel(spec.model, spec.effort)) {
-      issues.push({ ...base, reason: 'effort' })
-      return
-    }
-    if (!catalog.agents.length) return
     const { agent, model } = findModel(catalog, spec.agent, spec.model)
     if (!agent) issues.push({ ...base, reason: 'agent' })
     else if (!model) issues.push({ ...base, reason: 'model' })
