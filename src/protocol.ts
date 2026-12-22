@@ -222,7 +222,8 @@ export type AttachmentSaveRequest = {
   mimeType?: string
 }
 
-export const ATTACHMENT_CHUNK_BASE64_CHARS = 160_000
+export const ATTACHMENT_CHUNK_BASE64_CHARS = 24_000
+export const MIN_ATTACHMENT_CHUNK_BASE64_CHARS = 4_000
 
 export type AttachmentChunkRequest = {
   uploadId: string

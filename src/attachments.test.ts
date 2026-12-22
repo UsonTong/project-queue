@@ -14,7 +14,7 @@ import { runInNewContext } from 'node:vm'
 import { randomBytes, randomUUID, webcrypto } from 'node:crypto'
 import { assert as orcaAssert, mockHost, mountWorker, test } from 'orca/testing'
 import {
-  appendAttachments, formatAttachmentManifest, MAX_ATTACHMENT_BYTES, normalizeAttachments,
+  appendAttachments, createAttachmentUploads, formatAttachmentManifest, MAX_ATTACHMENT_BYTES, normalizeAttachments,
   resolveTextOrAttachments, sanitizeAttachmentName, saveAttachment
 } from './attachments'
 import { createWorker } from './worker'
@@ -337,7 +337,7 @@ test('2–4 MB 高清 PNG 通过面板分片 RPC 无损落盘，超限及中断�
         assert.ok(Buffer.byteLength(JSON.stringify({ method: name, params: [input] })) < 200_000)
         assert.ok(input.dataBase64.length <= ATTACHMENT_CHUNK_BASE64_CHARS)
         frameCount++
-        if (failTransport && input.chunkIndex === 1) throw new Error('message too large')
+        if (failTransport && input.chunkIndex === 1) throw new Error('模拟上传中断')
         return mounted.request('attachments.saveChunk', input)
       }
     }) as (input: AttachmentSaveRequest, size: number) => Promise<AttachmentSaveResult>
@@ -358,7 +358,7 @@ test('2–4 MB 高清 PNG 通过面板分片 RPC 无损落盘，超限及中断�
 
     const dataBase64 = 'A'.repeat(ATTACHMENT_CHUNK_BASE64_CHARS)
     const chunk = {
-      uploadId: randomUUID().replace(/-/g, ''), chunkIndex: 0, totalChunks: 2, sizeBytes: 240_000, dataBase64
+      uploadId: randomUUID().replace(/-/g, ''), chunkIndex: 0, totalChunks: 2, sizeBytes: dataBase64.length * 3 / 2, dataBase64
     }
     await mounted.request('attachments.saveChunk', chunk)
     assert.equal(readdirSync(stage).length, 1)
@@ -372,10 +372,101 @@ test('2–4 MB 高清 PNG 通过面板分片 RPC 无损落盘，超限及中断�
     assert.deepEqual(readdirSync(stage), [])
 
     failTransport = true
-    await assert.rejects(savePanelFile({ dataBase64: dataBase64.repeat(2) }, chunk.sizeBytes), /message too large/)
+    await assert.rejects(savePanelFile({ dataBase64: dataBase64.repeat(2) }, chunk.sizeBytes), /模拟上传中断/)
     assert.deepEqual(readdirSync(stage), [])
   } finally {
     await mounted.deactivate()
+  }
+}))
+
+test('12 KB RPC 限制下自动缩片，首次直传失败也能继续上传，并缓存可用片长', () => withTempDir(async dir => {
+  const uploads = createAttachmentUploads({ rootDir: dir })
+  const stage = join(dir, '.pending-attachments')
+  const attempts: number[] = []
+  const cancelled: string[] = []
+  const rejectedIds: string[] = []
+  let directCalls = 0
+  const html = readFileSync(htmlPath, 'utf8')
+  const start = html.indexOf('const PANEL_ATTACHMENT_CHUNK_CHARS')
+  const end = html.indexOf('async function uploadPanelFiles', start)
+
+  function makePanelUploader() {
+    return runInNewContext(html.slice(start, end) + '\nsavePanelFile', {
+      crypto: webcrypto,
+      async request(method: string, input: AttachmentChunkRequest & AttachmentSaveRequest) {
+        if (method === 'attachments.cancelUpload') {
+          cancelled.push(input.uploadId)
+          uploads.cancel(input.uploadId)
+          return
+        }
+        if (method === 'attachments.save') directCalls++
+        if (method === 'attachments.saveChunk' && input.chunkIndex === 0) attempts.push(input.dataBase64.length)
+        if (Buffer.byteLength(JSON.stringify({ method, params: [input] })) > 12_000) {
+          if (input.uploadId) rejectedIds.push(input.uploadId)
+          if (method === 'attachments.save') throw { code: 'too_large', message: 'request failed' }
+          throw new Error('message too large')
+        }
+        if (method === 'attachments.save') return saveAttachment(input, { rootDir: dir })
+        return uploads.saveChunk(input)
+      }
+    }) as (input: AttachmentSaveRequest, size: number) => Promise<AttachmentSaveResult>
+  }
+
+  async function verifyUpload(save: ReturnType<typeof makePanelUploader>, size: number) {
+    const original = randomBytes(size)
+    const attachment = await save({ name: 'screenshot.jpg', mimeType: 'image/jpeg',
+      dataBase64: original.toString('base64') }, size)
+    assert.ok(readFileSync(attachment.path).equals(original))
+    assert.deepEqual(readdirSync(stage), [])
+  }
+
+  try {
+    const save = makePanelUploader()
+    await verifyUpload(save, 153 * 1024)
+    assert.deepEqual(attempts, [24_000, 12_000, 6_000])
+    assert.deepEqual(cancelled, rejectedIds)
+    assert.equal(new Set(cancelled).size, 2)
+    assert.equal(directCalls, 0)
+    await verifyUpload(save, 13_000)
+    assert.deepEqual(attempts, [24_000, 12_000, 6_000, 6_000])
+    assert.equal(directCalls, 0)
+
+    // A fresh panel tries the small-file path once, then switches to chunks even if its next limit would allow it.
+    attempts.length = 0
+    await verifyUpload(makePanelUploader(), 13_000)
+    assert.equal(directCalls, 1)
+    assert.deepEqual(attempts, [12_000, 6_000])
+  } finally {
+    uploads.dispose()
+  }
+}))
+
+test('worker 支持不等长分片，拒绝乱序、变更总片数、无效编码及累计长度错误并清理', () => withTempDir(dir => {
+  const uploads = createAttachmentUploads({ rootDir: dir })
+  const stage = join(dir, '.pending-attachments')
+  const first = {
+    uploadId: randomUUID().replace(/-/g, ''), totalChunks: 2, sizeBytes: 6,
+    name: 'file.txt', chunkIndex: 0, dataBase64: 'YQ=='
+  }
+  const last = { ...first, chunkIndex: 1, dataBase64: 'YmNkZWY=' }
+  try {
+    uploads.saveChunk(first)
+    const { attachment } = uploads.saveChunk(last)
+    assert.ok(attachment)
+    assert.equal(readFileSync(attachment.path, 'utf8'), 'abcdef')
+    for (const invalid of [
+      { ...last, chunkIndex: 0 },
+      { ...last, totalChunks: 3 },
+      { ...last, dataBase64: 'YmNkZ#Y=' },
+      { ...last, dataBase64: 'Yg==' },
+      { ...last, dataBase64: 'YmNkZWZn' }
+    ]) {
+      uploads.saveChunk(first)
+      assert.throws(() => uploads.saveChunk(invalid), /分片|总大小/)
+      assert.deepEqual(readdirSync(stage), [])
+    }
+  } finally {
+    uploads.dispose()
   }
 }))
 

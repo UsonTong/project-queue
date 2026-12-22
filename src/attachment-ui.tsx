@@ -4,7 +4,7 @@ import {
   extractClipboardFiles, fileLocalPath, fileTypeLabel, formatBytesLabel,
   isLikelyImage, MAX_ATTACHMENT_UPLOAD_BYTES
 } from './attachment-helpers'
-import { ATTACHMENT_CHUNK_BASE64_CHARS } from './protocol'
+import { ATTACHMENT_CHUNK_BASE64_CHARS, MIN_ATTACHMENT_CHUNK_BASE64_CHARS } from './protocol'
 import type { AttachmentInput, AttachmentSaveRequest, AttachmentSaveResult } from './protocol'
 
 export { extractClipboardFiles, fileLocalPath, fileTypeLabel, formatBytesLabel, isLikelyImage }
@@ -38,29 +38,54 @@ function readFileAsBase64(file: File): Promise<string> {
   })
 }
 
+let safeChunkChars = ATTACHMENT_CHUNK_BASE64_CHARS
+
+function attachmentErrorMessage(error: unknown): string {
+  return error && typeof error === 'object' && 'message' in error
+    ? String(error.message || '') : String(error || '')
+}
+
+function isAttachmentFrameTooLarge(error: unknown): boolean {
+  const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : ''
+  return /message too large|too_large/i.test(attachmentErrorMessage(error) + ' ' + code)
+}
+
 async function saveFile(payload: AttachmentSaveRequest, sizeBytes: number): Promise<AttachmentSaveResult> {
   const data = payload.dataBase64
-  const limit = ATTACHMENT_CHUNK_BASE64_CHARS
-  if (payload.localPath || !data || data.length < limit) {
-    return window.orca.plugin.request('attachments.save', payload)
+  if (payload.localPath || !data) return window.orca.plugin.request('attachments.save', payload)
+
+  let limit = safeChunkChars
+  if (data.length < limit) {
+    try {
+      return await window.orca.plugin.request('attachments.save', payload)
+    } catch (error) {
+      if (!isAttachmentFrameTooLarge(error)) throw error
+      limit = Math.max(MIN_ATTACHMENT_CHUNK_BASE64_CHARS, limit / 2)
+    }
   }
 
-  const uploadId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
-  const totalChunks = Math.ceil(data.length / limit)
-  try {
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-      const start = chunkIndex * limit
-      const { attachment } = await window.orca.plugin.request('attachments.saveChunk', {
-        uploadId, chunkIndex, totalChunks, sizeBytes,
-        dataBase64: data.slice(start, start + limit),
-        ...(chunkIndex === 0 ? { name: payload.name?.slice(0, 256), mimeType: payload.mimeType?.slice(0, 256) } : {})
-      })
-      if (attachment) return attachment
+  for (;;) {
+    const uploadId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+    const totalChunks = Math.ceil(data.length / limit)
+    try {
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        const start = chunkIndex * limit
+        const { attachment } = await window.orca.plugin.request('attachments.saveChunk', {
+          uploadId, chunkIndex, totalChunks, sizeBytes,
+          dataBase64: data.slice(start, start + limit),
+          ...(chunkIndex === 0 ? { name: payload.name?.slice(0, 256), mimeType: payload.mimeType?.slice(0, 256) } : {})
+        })
+        if (attachment) {
+          safeChunkChars = Math.min(safeChunkChars, limit)
+          return attachment
+        }
+      }
+      throw new Error('附件上传未完成，请重试')
+    } catch (error) {
+      await window.orca.plugin.request('attachments.cancelUpload', { uploadId }).catch(() => {})
+      if (!isAttachmentFrameTooLarge(error) || limit <= MIN_ATTACHMENT_CHUNK_BASE64_CHARS) throw error
+      limit = Math.max(MIN_ATTACHMENT_CHUNK_BASE64_CHARS, limit / 2)
     }
-    throw new Error('附件上传未完成，请重试')
-  } catch (error) {
-    void window.orca.plugin.request('attachments.cancelUpload', { uploadId }).catch(() => {})
-    throw error
   }
 }
 
@@ -190,11 +215,9 @@ export function useAttachments(onError?: (msg: string) => void) {
           uploading: false
         } : entry))
       } catch (err) {
-        const msg = err && typeof err === 'object' && 'message' in err
-          ? String(err.message || '') : String(err || '')
-        const message = /message too large/i.test(msg)
+        const message = isAttachmentFrameTooLarge(err)
           ? '附件上传数据超出传输限制，请重试或改用本地文件路径'
-          : msg || '附件保存失败，请重试'
+          : attachmentErrorMessage(err) || '附件保存失败，请重试'
         if (previewUrl) {
           revokeUrl(previewUrl)
           urlsRef.current.delete(previewUrl)
