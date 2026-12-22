@@ -23,6 +23,7 @@ function compactDuration(ms: number, withSeconds = false): string {
 export const DELIVERY_WINDOW_MS = 48 * 3600_000
 export const STALE_SESSION_MS = 24 * 3600_000
 export const MAX_RECENT_DELIVERIES = 5
+export const DEFAULT_VISIBLE_DELIVERIES = 2
 
 export type WorkbenchStageKey = 'plan' | 'coding' | 'rework' | 'verify' | 'review' | 'handoff'
 export type WorkbenchStageState = 'done' | 'active' | 'pending' | 'failed' | 'stalled'
@@ -505,6 +506,55 @@ export function splitDeliveryHistory(
   return { recent, older }
 }
 
+/** Pick deliveries shown in the compact top rail (default max 2, expandable to all recent / older archive / collapsed). */
+export function selectVisibleDeliveries(
+  recent: DeliveryItem[],
+  older: DeliveryItem[],
+  opts: { showAllRecent?: boolean; showOlder?: boolean; collapsed?: boolean } = {}
+): DeliveryItem[] {
+  if (opts.collapsed) return []
+  if (opts.showOlder) return [...recent, ...older]
+  if (opts.showAllRecent) return recent
+  return recent.slice(0, DEFAULT_VISIBLE_DELIVERIES)
+}
+
+const TIMELINE_CLOCK_PREFIX_RE = /^(?:\d{1,2}:\d{2}(?::\d{2})?\s+|(?:\d{4}[-/])?\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?\s+)/
+const TIMELINE_CANON_MAP: Record<string, string> = {
+  '转为失败': '任务失败',
+  '转为已交付': '已交付',
+  '转为已取消': '已取消',
+  '转为已暂停': '任务暂停'
+}
+
+/** Strip leading timestamp and normalize equivalent event/transition labels for deduplication. */
+export function normalizeTimelineText(line: string): string {
+  const stripped = line.trim().replace(TIMELINE_CLOCK_PREFIX_RE, '').replace(/\s+/g, ' ').trim()
+  return TIMELINE_CANON_MAP[stripped] || stripped
+}
+
+/** Deduplicate timeline lines by normalized text, preserving the timestamped entry when both appear. */
+export function dedupeTimelineLines(lines: string[]): string[] {
+  const out: string[] = []
+  const idxByNorm = new Map<string, number>()
+  for (const raw of lines) {
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    const norm = normalizeTimelineText(trimmed)
+    if (!norm) continue
+    const hasClock = TIMELINE_CLOCK_PREFIX_RE.test(trimmed)
+    const prevIdx = idxByNorm.get(norm)
+    if (prevIdx !== undefined) {
+      if (!TIMELINE_CLOCK_PREFIX_RE.test(out[prevIdx]) && hasClock) {
+        out[prevIdx] = trimmed
+      }
+      continue
+    }
+    idxByNorm.set(norm, out.length)
+    out.push(trimmed)
+  }
+  return out
+}
+
 export type WorkflowNodeTone = 'done' | 'running' | 'warn' | 'upcoming'
 
 export type WorkflowNode = {
@@ -541,22 +591,15 @@ const CHILD_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 const stageNumbers = ['①', '②', '③', '④', '⑤', '⑥']
 
 function taskLogsFromCanvas(task: CanvasTask): string[] {
-  const out: string[] = []
-  const seen = new Set<string>()
-  const push = (text: string) => {
-    const clean = text.trim()
-    if (!clean || seen.has(clean)) return
-    seen.add(clean)
-    out.push(clean)
-  }
-  for (const ev of (task.timeline?.length ? task.timeline : task.events).slice(0, 6)) {
+  const raw: string[] = []
+  for (const ev of (task.timeline?.length ? task.timeline : task.events).slice(0, 8)) {
     const clock = ev.at ? new Date(ev.at).toTimeString().slice(0, 5) + ' ' : ''
-    push(clock + ev.text)
+    raw.push(clock + ev.text)
   }
   for (const m of task.microActions ?? []) {
-    push(m.text)
+    raw.push(m.text)
   }
-  return out
+  return dedupeTimelineLines(raw)
 }
 
 function modelLabelFor(task: CanvasTask, stageModel?: string, stageProvider?: string): string {
@@ -1044,7 +1087,7 @@ export type ProjectWorkspaceItem = {
   name: string
   project: CanvasProject
   bucket: 'active' | 'quiet'
-  status: 'warn' | 'fanout' | 'running' | 'quiet'
+  status: 'warn' | 'fanout' | 'running' | 'failed' | 'paused' | 'quiet'
   dotClass: 'dot-live' | 'dot-purple' | 'dot-warn' | 'dot-idle'
   pill: string
   pillClass: string
@@ -1163,30 +1206,44 @@ export function buildProjectWorkspaces(
     const { workflows, nextHint } = buildProjectWorkflows(project, liveTasks, allKnown, usageByTask)
 
     const runningTasks = liveTasks.filter(t => t.tone === 'running')
+    const failedTasks = liveTasks.filter(t => t.tone === 'failed')
+    const pausedKernelTasks = liveTasks.filter(t => t.tone === 'paused' && (!t.source || t.source === 'kernel'))
+    const hasTrueRunning = runningTasks.length > 0
     const fanoutWf = workflows.find(w => w.flowType === 'fanout')
     const fanoutChildCount = fanoutWf?.children?.length ?? 0
+    const hasActiveFanout = Boolean(fanoutWf) && (
+      hasTrueRunning ||
+      (fanoutWf?.children ?? []).some(c => c.cls === 'running') ||
+      fanoutWf?.planNode?.cls === 'running'
+    )
     const healthInfo = computeProjectHealth(project, liveTasks)
     const { tokenText, tokenTotal } = buildTokenChipText(project, opts.usageAnalytics)
 
-    const hasWarn = !healthInfo.ok
-    const isActive = runningTasks.length > 0 || Boolean(fanoutWf) || hasWarn || workflows.some(w => w.primaryTask.tone === 'failed')
+    const hasLiveWarn = !healthInfo.ok && hasTrueRunning
+    const hasFailed = failedTasks.length > 0
+    const hasPaused = pausedKernelTasks.length > 0
+    const isActive = hasTrueRunning || hasActiveFanout || hasFailed || hasPaused
 
-    const status: ProjectWorkspaceItem['status'] = hasWarn ? 'warn'
-      : fanoutWf ? 'fanout'
-      : isActive ? 'running'
+    const status: ProjectWorkspaceItem['status'] = hasLiveWarn ? 'warn'
+      : hasActiveFanout ? 'fanout'
+      : hasTrueRunning ? 'running'
+      : hasFailed ? 'failed'
+      : hasPaused ? 'paused'
       : 'quiet'
 
-    const dotClass: ProjectWorkspaceItem['dotClass'] = status === 'warn' ? 'dot-warn'
+    const dotClass: ProjectWorkspaceItem['dotClass'] = status === 'warn' || status === 'failed' ? 'dot-warn'
       : status === 'fanout' ? 'dot-purple'
       : status === 'running' ? 'dot-live'
       : 'dot-idle'
 
     const pill = status === 'warn' ? '预警'
+      : status === 'failed' ? '待处理'
+      : status === 'paused' ? '已暂停'
       : status === 'fanout' ? `${fanoutChildCount}路并行`
       : status === 'running' ? String(Math.max(1, runningTasks.length))
       : (recentDelivered.length > 0 ? String(recentDelivered.length) : '')
 
-    const pillClass = status === 'warn' ? 'warn'
+    const pillClass = status === 'warn' || status === 'failed' ? 'warn'
       : status === 'fanout' || status === 'running' ? 'live'
       : ''
 
@@ -1196,13 +1253,17 @@ export function buildProjectWorkspaces(
         ? `扇出并行 · ${fanoutChildCount} 个子智能体`
         : status === 'running'
           ? (runningTasks[0]?.source === 'session' ? '本地会话推进中' : '单线施工中')
-          : recentDelivered.length > 0
-            ? `近 48h 已交付 ${recentDelivered.length} 项`
-            : olderDelivered.length > 0
-              ? `历史交付 ${olderDelivered.length} 项`
-              : liveTasks.length > 0
-                ? `${liveTasks.length} 项待推进`
-                : '近期无新活'
+          : status === 'failed'
+            ? (hasPaused ? '已暂停 / 失败待处理' : '失败待处理')
+            : status === 'paused'
+              ? '已暂停'
+              : recentDelivered.length > 0
+                ? `近 48h 已交付 ${recentDelivered.length} 项`
+                : olderDelivered.length > 0
+                  ? `历史交付 ${olderDelivered.length} 项`
+                  : liveTasks.length > 0
+                    ? `${liveTasks.length} 项待推进`
+                    : '近期无新活'
 
     const item: ProjectWorkspaceItem = {
       id: project.id,
@@ -1227,7 +1288,9 @@ export function buildProjectWorkspaces(
 
     if (isActive) {
       activeProjects.push(item)
-      globalAlerts.push(...healthInfo.alerts)
+      if (hasTrueRunning || hasActiveFanout) {
+        globalAlerts.push(...healthInfo.alerts)
+      }
     } else {
       quietProjects.push(item)
     }
@@ -1263,7 +1326,7 @@ export function buildProjectWorkspaces(
     })
   }
 
-  const rank: Record<ProjectWorkspaceItem['status'], number> = { warn: 0, fanout: 1, running: 2, quiet: 3 }
+  const rank: Record<ProjectWorkspaceItem['status'], number> = { warn: 0, fanout: 1, running: 2, failed: 3, paused: 4, quiet: 5 }
   activeProjects.sort((a, b) => rank[a.status] - rank[b.status] || b.activeTaskCount - a.activeTaskCount)
   quietProjects.sort((a, b) => {
     const ta = a.recentDelivered[0]?.timestamp ?? a.olderDelivered[0]?.timestamp ?? 0
@@ -1271,11 +1334,13 @@ export function buildProjectWorkspaces(
     return tb - ta
   })
 
+  const liveRunningCount = activeProjects.filter(p => p.status === 'warn' || p.status === 'fanout' || p.status === 'running').length
+
   return {
     activeProjects,
     quietProjects,
     globalAlerts,
-    activeCount: activeProjects.length
+    activeCount: liveRunningCount
   }
 }
 

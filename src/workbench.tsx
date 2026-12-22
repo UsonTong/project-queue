@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { health, reportingFault } from './canvas-health'
 import { AttachButton, AttachmentPreview, useAttachments } from './attachment-ui'
 import type {
@@ -10,7 +10,8 @@ import {
   formatDurationMs, formatPct, formatTokens, formatTokensCompact, usageStatusMeta
 } from './usage-format'
 import {
-  buildProjectWorkspaces, buildTaskStagePipeline, getWorkflowAllNodes,
+  buildProjectWorkspaces, buildTaskStagePipeline, dedupeTimelineLines, DEFAULT_VISIBLE_DELIVERIES,
+  getWorkflowAllNodes, selectVisibleDeliveries,
   type DeliveryItem, type ProjectWorkflow, type ProjectWorkspaceItem, type WorkflowNode
 } from './workbench-core'
 
@@ -127,7 +128,9 @@ export function WorkbenchView({
 }) {
   const [selectedProjId, setSelectedProjId] = useState<string>('overview')
   const [quietExpanded, setQuietExpanded] = useState(false)
+  const [recentExpandedByProj, setRecentExpandedByProj] = useState<Record<string, boolean>>({})
   const [olderExpandedByProj, setOlderExpandedByProj] = useState<Record<string, boolean>>({})
+  const [deliveryCollapsedByProj, setDeliveryCollapsedByProj] = useState<Record<string, boolean>>({})
   const [activeWfByProj, setActiveWfByProj] = useState<Record<string, string>>({})
   const [selectedNodeId, setSelectedNodeId] = useState<string>('')
   const [selectedDeliveryTask, setSelectedDeliveryTask] = useState<DeliveryItem | null>(null)
@@ -358,31 +361,24 @@ export function WorkbenchView({
 
   const detailLogs = useMemo(() => {
     if (!detailTask) return [] as string[]
-    const out: string[] = []
-    const seen = new Set<string>()
-    const push = (line: string) => {
-      const t = line.trim()
-      if (!t || seen.has(t)) return
-      seen.add(t)
-      out.push(t)
-    }
+    const raw: string[] = []
     if (selectedNode?.logs.length) {
-      for (const l of selectedNode.logs) push(l)
+      for (const l of selectedNode.logs) raw.push(l)
     }
     const usage = usageCache[detailTask.id]
     if (usage?.supported && selectedNode?.stageKey) {
       const stageSteps = buildTaskStagePipeline(detailTask, usage).find(s => s.key === selectedNode.stageKey)?.steps ?? []
       for (const s of stageSteps) {
         const meta = [formatDurationMs(s.durationMs), s.totalTokens > 0 ? `${formatTokensCompact(s.totalTokens)} Token` : ''].filter(Boolean).join(' · ')
-        push(`${s.startedAt ? clock(s.startedAt) + ' ' : ''}${s.model || s.provider || '模型'} · ${usageStatusMeta(s.status).label}${meta ? `（${meta}）` : ''}`)
+        raw.push(`${s.startedAt ? clock(s.startedAt) + ' ' : ''}${s.model || s.provider || '模型'} · ${usageStatusMeta(s.status).label}${meta ? `（${meta}）` : ''}`)
       }
     }
-    if (!out.length) {
-      for (const ev of (detailTask.timeline?.length ? detailTask.timeline : detailTask.events).slice(0, 8)) {
-        push(`${ev.at ? new Date(ev.at).toTimeString().slice(0, 5) + ' ' : ''}${ev.text}`)
+    if (!raw.length) {
+      for (const ev of (detailTask.timeline?.length ? detailTask.timeline : detailTask.events).slice(0, 10)) {
+        raw.push(`${ev.at ? new Date(ev.at).toTimeString().slice(0, 5) + ' ' : ''}${ev.text}`)
       }
     }
-    return out.slice(0, 10)
+    return dedupeTimelineLines(raw).slice(0, 12)
   }, [detailTask, selectedNode, usageCache])
 
   const relatedFiles = useMemo(() => {
@@ -416,10 +412,17 @@ export function WorkbenchView({
   const hasLogData = Boolean((activeFault && !activeFault.recoveredAt) || activeLogs?.lines.length)
   const hasTokenData = Boolean(selectedStageUsage && (selectedStageUsage.totalTokens ?? 0) > 0)
   const hiddenProjects = state?.hiddenProjects ?? 0
+  const recentExpanded = activeProj ? Boolean(recentExpandedByProj[activeProj.id]) : false
   const olderExpanded = activeProj ? Boolean(olderExpandedByProj[activeProj.id]) : false
+  const deliveryCollapsed = activeProj ? Boolean(deliveryCollapsedByProj[activeProj.id]) : false
   const visibleDeliveries = activeProj
-    ? (olderExpanded ? [...activeProj.recentDelivered, ...activeProj.olderDelivered] : activeProj.recentDelivered)
+    ? selectVisibleDeliveries(activeProj.recentDelivered, activeProj.olderDelivered, {
+        showAllRecent: recentExpanded,
+        showOlder: olderExpanded,
+        collapsed: deliveryCollapsed
+      })
     : []
+  const hasMoreRecent = Boolean(activeProj && activeProj.recentDelivered.length > DEFAULT_VISIBLE_DELIVERIES)
 
   const topTools = (
     <div className="wf-top-tools">
@@ -635,65 +638,118 @@ export function WorkbenchView({
                 {topTools}
               </div>
 
-              {/* Upper Section: Recent 48h Delivery Milestones */}
-              {visibleDeliveries.length > 0 && (
-                <section className="wf-section" aria-label="近期交付脉络">
-                  <div className="sec-head">
+              {/* Upper Section: Recent 48h Delivery Milestones (compact single-line, default 2 items) */}
+              {activeProj.recentDelivered.length > 0 && (
+                <section
+                  className={`wf-section ${deliveryCollapsed ? 'wf-section-compact' : 'wf-section-delivery'}`}
+                  aria-label="近期交付脉络"
+                >
+                  <div className={`sec-head${deliveryCollapsed ? ' sec-head-flush' : ''}`}>
                     <span className="sec-label">
-                      近期交付脉络（近 48 小时已完成 {activeProj.recentDelivered.length} 项）
+                      近期交付脉络（近 48h {activeProj.recentDelivered.length} 项{!deliveryCollapsed && !olderExpanded && !recentExpanded && hasMoreRecent ? ` · 显示最近 ${DEFAULT_VISIBLE_DELIVERIES} 条` : ''}）
                     </span>
-                    {activeProj.olderDelivered.length > 0 && (
+                    <div className="sec-actions">
+                      {!deliveryCollapsed && !olderExpanded && hasMoreRecent && (
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => setRecentExpandedByProj(prev => ({
+                            ...prev,
+                            [activeProj.id]: !prev[activeProj.id]
+                          }))}
+                        >
+                          {recentExpanded ? `收起至 ${DEFAULT_VISIBLE_DELIVERIES} 条` : `展开全部 ${activeProj.recentDelivered.length} 条`}
+                        </button>
+                      )}
+                      {!deliveryCollapsed && activeProj.olderDelivered.length > 0 && (
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => setOlderExpandedByProj(prev => ({
+                            ...prev,
+                            [activeProj.id]: !prev[activeProj.id]
+                          }))}
+                        >
+                          {olderExpanded ? '收起更早历史' : `查看更早历史（${activeProj.olderDelivered.length}）`}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="link-btn"
-                        onClick={() => setOlderExpandedByProj(prev => ({
+                        onClick={() => setDeliveryCollapsedByProj(prev => ({
                           ...prev,
                           [activeProj.id]: !prev[activeProj.id]
                         }))}
                       >
-                        {olderExpanded ? '收起更早历史' : `查看更早历史（${activeProj.olderDelivered.length}）`}
+                        {deliveryCollapsed ? '展开' : '收起'}
                       </button>
-                    )}
+                    </div>
                   </div>
-                  <div className="history-rail">
-                    {visibleDeliveries.map(r => (
-                      <button
-                        key={r.id}
-                        type="button"
-                        className={`hist-item${selectedDeliveryTask?.id === r.id ? ' selected' : ''}`}
-                        onClick={() => {
-                          setSelectedDeliveryTask(r)
-                          setSelectedNodeId('')
-                        }}
-                      >
-                        <span className="hist-time">{r.timeLabel}</span>
-                        <div className="hist-main">
-                          <span className="hist-title">{r.title}</span>
-                          {r.summary && <span className="hist-res">· {r.summary}</span>}
-                        </div>
-                        <span className="hist-tag">{r.tag}</span>
-                      </button>
-                    ))}
-                  </div>
+                  {!deliveryCollapsed && visibleDeliveries.length > 0 && (
+                    <div className={`history-rail${(recentExpanded || olderExpanded) ? ' is-expanded' : ''}`}>
+                      {visibleDeliveries.map(r => (
+                        <button
+                          key={r.id}
+                          type="button"
+                          title={`${r.title}${r.summary ? ' · ' + r.summary : ''}`}
+                          className={`hist-item${selectedDeliveryTask?.id === r.id ? ' selected' : ''}`}
+                          onClick={() => {
+                            setSelectedDeliveryTask(r)
+                            setSelectedNodeId('')
+                          }}
+                        >
+                          <span className="hist-time">{r.timeLabel}</span>
+                          <div className="hist-main">
+                            <span className="hist-title">{r.title}</span>
+                            {r.summary && <span className="hist-res">· {r.summary}</span>}
+                          </div>
+                          <span className="hist-tag">{r.tag}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </section>
               )}
 
               {/* When project has ONLY older history (>48h) and 0 recent 48h deliveries */}
-              {activeProj.recentDelivered.length === 0 && activeProj.olderDelivered.length > 0 && !olderExpanded && (
+              {activeProj.recentDelivered.length === 0 && activeProj.olderDelivered.length > 0 && (
                 <section className="wf-section wf-section-compact" aria-label="历史交付归档">
-                  <div className="sec-head sec-head-flush">
+                  <div className={`sec-head${(!olderExpanded || deliveryCollapsed) ? ' sec-head-flush' : ''}`}>
                     <span className="sec-label">近 48 小时无新交付</span>
                     <button
                       type="button"
                       className="link-btn"
                       onClick={() => setOlderExpandedByProj(prev => ({
                         ...prev,
-                        [activeProj.id]: true
+                        [activeProj.id]: !prev[activeProj.id]
                       }))}
                     >
-                      查看更早历史（{activeProj.olderDelivered.length}）
+                      {olderExpanded ? '收起更早历史' : `查看更早历史（${activeProj.olderDelivered.length}）`}
                     </button>
                   </div>
+                  {olderExpanded && visibleDeliveries.length > 0 && (
+                    <div className="history-rail is-expanded">
+                      {visibleDeliveries.map(r => (
+                        <button
+                          key={r.id}
+                          type="button"
+                          title={`${r.title}${r.summary ? ' · ' + r.summary : ''}`}
+                          className={`hist-item${selectedDeliveryTask?.id === r.id ? ' selected' : ''}`}
+                          onClick={() => {
+                            setSelectedDeliveryTask(r)
+                            setSelectedNodeId('')
+                          }}
+                        >
+                          <span className="hist-time">{r.timeLabel}</span>
+                          <div className="hist-main">
+                            <span className="hist-title">{r.title}</span>
+                            {r.summary && <span className="hist-res">· {r.summary}</span>}
+                          </div>
+                          <span className="hist-tag">{r.tag}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </section>
               )}
 
@@ -727,7 +783,7 @@ export function WorkbenchView({
 
                   <div className="wf-canvas">
                     {activeWorkflow.flowType === 'fanout' ? (
-                      <div className="wf-flow">
+                      <div className="wf-flow wf-flow-fanout">
                         {activeWorkflow.planNode && (
                           <>
                             <WorkflowNodeCard
@@ -763,9 +819,9 @@ export function WorkbenchView({
                         )}
                       </div>
                     ) : (
-                      <div className="wf-flow">
+                      <div className="wf-flow wf-flow-linear">
                         {(activeWorkflow.linearNodes ?? []).map((n, i, arr) => (
-                          <div key={n.id} className="wf-step-wrap">
+                          <Fragment key={n.id}>
                             <WorkflowNodeCard
                               node={n}
                               selected={!selectedDeliveryTask && selectedNode?.id === n.id}
@@ -774,7 +830,7 @@ export function WorkbenchView({
                             {i < arr.length - 1 && (
                               <div className={`wf-arrow ${n.cls === 'done' ? 'done' : 'active'}`} />
                             )}
-                          </div>
+                          </Fragment>
                         ))}
                       </div>
                     )}
@@ -865,7 +921,51 @@ export function WorkbenchView({
                     </div>
                   </div>
 
-                  {/* Zero-shell grid: every box renders ONLY when real data exists */}
+                  {/* Lightweight Steer Composer directly below header action bar so it stays visible without scrolling */}
+                  {canSteer(detailTask) && (
+                    <div
+                      className={'attComposer' + (steerAtt.dragging ? ' isDragOver' : '')}
+                      onPaste={steerAtt.handlePaste}
+                      onDragOver={steerAtt.handleDragOver}
+                      onDragLeave={steerAtt.handleDragLeave}
+                      onDrop={steerAtt.handleDrop}
+                    >
+                      <AttachmentPreview
+                        items={steerAtt.items}
+                        error={steerAtt.error}
+                        onRemove={steerAtt.remove}
+                        onDismissError={steerAtt.clearError}
+                      />
+                      <div className="steer-bar">
+                        <AttachButton disabled={steerBusy} onClick={steerAtt.openPicker} />
+                        <input {...steerAtt.fileInputProps} />
+                        <input
+                          type="text"
+                          className="steer-input"
+                          value={steerText}
+                          disabled={steerBusy}
+                          onChange={e => setSteerText(e.target.value)}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSendSteer) {
+                              e.preventDefault()
+                              void submitSteer(false)
+                            }
+                          }}
+                          placeholder={`对「${selectedNode?.stage || detailTask.title}」微调一句，或 Ctrl+V 贴截图/拖入文件…`}
+                        />
+                        <button
+                          type="button"
+                          className="steer-send"
+                          disabled={!canSendSteer}
+                          onClick={() => void submitSteer(false)}
+                        >
+                          {steerBusy ? '发送中…' : steerAtt.uploading ? '保存中…' : '发微调'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Zero-shell grid: every box renders ONLY when real data exists, with bounded independent scroll */}
                   {(detailLogs.length > 0 || hasTokenData || relatedFiles.length > 0 || hasVerifyData || hasLogData) && (
                     <div className="dp-grid">
                       {detailLogs.length > 0 && (
@@ -961,50 +1061,6 @@ export function WorkbenchView({
                           ) : null}
                         </div>
                       )}
-                    </div>
-                  )}
-
-                  {/* Lightweight Steer Composer (Full Attachment Reuse: Ctrl+V / Drag / Paperclip) */}
-                  {canSteer(detailTask) && (
-                    <div
-                      className={'attComposer' + (steerAtt.dragging ? ' isDragOver' : '')}
-                      onPaste={steerAtt.handlePaste}
-                      onDragOver={steerAtt.handleDragOver}
-                      onDragLeave={steerAtt.handleDragLeave}
-                      onDrop={steerAtt.handleDrop}
-                    >
-                      <AttachmentPreview
-                        items={steerAtt.items}
-                        error={steerAtt.error}
-                        onRemove={steerAtt.remove}
-                        onDismissError={steerAtt.clearError}
-                      />
-                      <div className="steer-bar">
-                        <AttachButton disabled={steerBusy} onClick={steerAtt.openPicker} />
-                        <input {...steerAtt.fileInputProps} />
-                        <input
-                          type="text"
-                          className="steer-input"
-                          value={steerText}
-                          disabled={steerBusy}
-                          onChange={e => setSteerText(e.target.value)}
-                          onKeyDown={e => {
-                            if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSendSteer) {
-                              e.preventDefault()
-                              void submitSteer(false)
-                            }
-                          }}
-                          placeholder={`对「${selectedNode?.stage || detailTask.title}」微调一句，或 Ctrl+V 贴截图/拖入文件…`}
-                        />
-                        <button
-                          type="button"
-                          className="steer-send"
-                          disabled={!canSendSteer}
-                          onClick={() => void submitSteer(false)}
-                        >
-                          {steerBusy ? '发送中…' : steerAtt.uploading ? '保存中…' : '发微调'}
-                        </button>
-                      </div>
                     </div>
                   )}
                 </section>

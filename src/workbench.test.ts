@@ -14,8 +14,9 @@ import { CanvasHistory, canvasState } from './canvas-core'
 import { loadModelConfig, saveModelConfig } from './worker'
 import {
   buildProjectWorkflows, buildProjectWorkspaces, buildTaskStagePipeline, computeWorkbenchModelAlerts,
-  dedupeProjectTasks, defaultStageForTask, DELIVERY_WINDOW_MS, filterWorkbenchTasks,
-  flattenWorkbenchTasks, isCanvasNoiseTask, splitDeliveryHistory, STALE_SESSION_MS, summarizeTaskHeadline
+  dedupeProjectTasks, dedupeTimelineLines, DEFAULT_VISIBLE_DELIVERIES, defaultStageForTask,
+  DELIVERY_WINDOW_MS, filterWorkbenchTasks, flattenWorkbenchTasks, isCanvasNoiseTask,
+  selectVisibleDeliveries, splitDeliveryHistory, STALE_SESSION_MS, summarizeTaskHeadline
 } from './workbench-core'
 import type { CanvasProject, CanvasTask, ModelConfig, QueueCard, StallReport, StalledDispatch } from './protocol'
 import type { KernelLedger } from './kernel-client'
@@ -392,4 +393,110 @@ test('v4 零空壳契约：workbench.tsx 不渲染任何「暂无记录」占位
   assert.ok(wb.includes('子智能体并行扇出'), 'fanout lane label must be rendered')
   assert.ok(wb.includes('查看更早历史'), 'older delivery archive toggle must be rendered')
   assert.ok(wb.includes('全盘在跑总览'), 'overview directory entry must be rendered')
+})
+
+test('Orca 原生极简滚动条规则同时覆盖 canvas.css 与 panel.html（隐藏箭头按钮、透明轨道）', () => {
+  const dir = new URL('.', import.meta.url)
+  const base = dir.pathname.replace(/^\/([A-Za-z]:)/, '$1')
+  for (const name of ['canvas.css', 'panel.html']) {
+    const content = readFileSync(join(base, name), 'utf8')
+    assert.match(content, /scrollbar-width:\s*thin;/, `${name} must set scrollbar-width: thin`)
+    assert.match(content, /scrollbar-color:\s*rgba\(148,\s*163,\s*184,\s*0\.24\)\s*transparent;/, `${name} must set translucent slate scrollbar-color`)
+    assert.match(content, /::-webkit-scrollbar\s*\{[^}]*width:\s*6px;[^}]*height:\s*6px/, `${name} must use 6px scrollbar`)
+    assert.match(content, /::-webkit-scrollbar-track\s*\{[^}]*background:\s*transparent/, `${name} must use transparent scrollbar track`)
+    assert.match(content, /::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*rgba\(148,\s*163,\s*184,\s*0\.22\)/, `${name} must use subtle rounded thumb`)
+    assert.match(content, /::-webkit-scrollbar-thumb:hover\s*\{[^}]*background:\s*rgba\(148,\s*163,\s*184,\s*0\.40\)/, `${name} must brighten thumb on hover`)
+    assert.match(content, /::-webkit-scrollbar-button\s*\{[^}]*display:\s*none;[^}]*width:\s*0;[^}]*height:\s*0/, `${name} must hide arrow buttons`)
+    assert.match(content, /::-webkit-scrollbar-corner\s*\{[^}]*background:\s*transparent/, `${name} must keep corner transparent`)
+  }
+})
+
+test('近期交付脉络默认仅展示最近 2 条，支持展开全部近 48h、展开历史与整块收起', () => {
+  const now = 10 * 86_400_000
+  const mkItem = (id: string, offsetMs: number) => ({
+    id,
+    timeLabel: '12:00',
+    title: `交付 ${id}`,
+    summary: '已完成',
+    tag: '已交付' as const,
+    timestamp: now - offsetMs,
+    task: {
+      id, projectId: 'alpha', title: `交付 ${id}`, status: 'done', step: 5 as const, label: '已交付', tone: 'done' as const,
+      detail: '', elapsed: '1m', provider: 'Codex', model: '', branch: '', headCommit: '',
+      heartbeat: now - offsetMs, events: [], actions: [], predecessors: []
+    }
+  })
+  const recent = Array.from({ length: 5 }, (_, i) => mkItem(`r${i}`, i * 60_000))
+  const older = Array.from({ length: 3 }, (_, i) => mkItem(`o${i}`, DELIVERY_WINDOW_MS + i * 60_000))
+
+  assert.equal(DEFAULT_VISIBLE_DELIVERIES, 2)
+  assert.deepEqual(selectVisibleDeliveries(recent, older).map(x => x.id), ['r0', 'r1'])
+  assert.deepEqual(selectVisibleDeliveries(recent, older, { showAllRecent: true }).map(x => x.id), ['r0', 'r1', 'r2', 'r3', 'r4'])
+  assert.equal(selectVisibleDeliveries(recent, older, { showOlder: true }).length, 8)
+  assert.deepEqual(selectVisibleDeliveries(recent, older, { collapsed: true }), [])
+})
+
+test('时间线去重逻辑：保留带时间戳条目并折叠重复的已执行决定 / 任务失败 / 转为失败', () => {
+  const input = [
+    '11:24 已执行决定',
+    '已执行决定',
+    '11:25 任务失败',
+    '任务失败',
+    '转为失败',
+    '开始离线验收',
+    '11:22 开始离线验收',
+    '  11:25   转为失败  '
+  ]
+  assert.deepEqual(dedupeTimelineLines(input), [
+    '11:24 已执行决定',
+    '11:25 任务失败',
+    '11:22 开始离线验收'
+  ])
+})
+
+test('无真正运行中任务时不得误标「单线施工中」，已暂停与旧失败应排在真在跑项目之后', () => {
+  const now = 10 * 86_400_000
+  const mkTask = (patch: Partial<CanvasTask>): CanvasTask => ({
+    id: 't-1', projectId: 'p', title: '任务', status: 'running', step: 2, label: '编码中',
+    tone: 'running', detail: '', elapsed: '3m', provider: 'Codex', model: 'gpt-6.2-sol',
+    branch: '', headCommit: '', heartbeat: now - 1000, lastActivityAt: now - 1000,
+    events: [], actions: [], predecessors: [], ...patch
+  })
+
+  const ws = buildProjectWorkspaces([
+    {
+      id: 'only-failed', name: 'only-failed', members: [], active: true, running: 0, queued: 0, delivered: 0, decisions: 0,
+      tasks: [mkTask({ id: 'f1', projectId: 'only-failed', status: 'failed', tone: 'failed', label: '失败' })]
+    },
+    {
+      id: 'only-paused', name: 'only-paused', members: [], active: true, running: 0, queued: 0, delivered: 0, decisions: 0,
+      tasks: [mkTask({ id: 'p1', projectId: 'only-paused', source: 'kernel', status: 'paused', tone: 'paused', label: '已暂停' })]
+    },
+    {
+      id: 'both-stopped', name: 'both-stopped', members: [], active: true, running: 0, queued: 0, delivered: 0, decisions: 0,
+      tasks: [
+        mkTask({ id: 'f2', projectId: 'both-stopped', status: 'failed', tone: 'failed', label: '失败' }),
+        mkTask({ id: 'p2', projectId: 'both-stopped', source: 'kernel', status: 'paused', tone: 'paused', label: '已暂停' })
+      ]
+    },
+    {
+      id: 'truly-running', name: 'truly-running', members: [], active: true, running: 1, queued: 0, delivered: 0, decisions: 0,
+      tasks: [mkTask({ id: 'r1', projectId: 'truly-running', source: 'kernel', status: 'running', tone: 'running', label: '编码中' })]
+    }
+  ], { now })
+
+  assert.equal(ws.activeCount, 1, 'only truly running projects count toward activeCount')
+  assert.deepEqual(ws.activeProjects.map(p => p.id), ['truly-running', 'only-failed', 'both-stopped', 'only-paused'])
+
+  const byId = Object.fromEntries(ws.activeProjects.map(p => [p.id, p]))
+  assert.equal(byId['truly-running'].status, 'running')
+  assert.equal(byId['truly-running'].sub, '单线施工中')
+  assert.equal(byId['only-failed'].status, 'failed')
+  assert.equal(byId['only-failed'].sub, '失败待处理')
+  assert.notEqual(byId['only-failed'].sub, '单线施工中')
+  assert.equal(byId['both-stopped'].status, 'failed')
+  assert.equal(byId['both-stopped'].sub, '已暂停 / 失败待处理')
+  assert.equal(byId['only-paused'].status, 'paused')
+  assert.equal(byId['only-paused'].sub, '已暂停')
+  assert.notEqual(byId['only-paused'].sub, '单线施工中')
 })
