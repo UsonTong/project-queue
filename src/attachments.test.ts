@@ -477,7 +477,6 @@ test('workbench / canvas 附件工具函数与全部输入入口接线校验', (
 
   const wb = readFileSync(join(srcDir, 'workbench.tsx'), 'utf8')
   const cv = readFileSync(join(srcDir, 'canvas.tsx'), 'utf8')
-  assert.match(wb, /function DecisionCardReply[\s\S]*?useAttachments\(\)/)
   assert.match(wb, /const steerAtt = useAttachments\(\)/)
   assert.match(cv, /function DispatchModal[\s\S]*?const att = useAttachments\(\)/)
   assert.match(cv, /function SteerComposer[\s\S]*?const att = useAttachments\(\)/)

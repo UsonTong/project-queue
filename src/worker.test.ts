@@ -2682,6 +2682,9 @@ test('v1.0.2 增补：三段式前因后果卡（内核卡 + Bot 待办卡 goal/
             { at: now - 5400_000, text: '完成慢 SQL 定位并补齐联合索引' },
             { at: now - 1800_000, text: 'REVIEW_DECISION=APPROVE' },
             { at: now - 1200_000, text: '流式分批导出压测通过，峰值内存 40MB' }
+          ],
+          links: [
+            { kind: 'dispatch', state: 'completed', updatedAt: now - 900_000, report: { subject: 'P0 canvas UX upgrades delivered locally' } }
           ]
         },
         {
@@ -2741,9 +2744,11 @@ test('v1.0.2 增补：三段式前因后果卡（内核卡 + Bot 待办卡 goal/
 
   const botWithHistory = snapshot.activeQueue.find(c => c.number === 51)!
   assert.ok(botWithHistory.contextSummary)
-  assert.equal(botWithHistory.contextSummary.goal, '慧印万佳订单导出性能优化（目标：十万级导出响应控制在 3 秒内）')
-  assert.equal(botWithHistory.contextSummary.timeline.length, 4)
+  assert.equal(botWithHistory.contextSummary.goal, '慧印万佳订单导出性能优化')
+  assert.equal(botWithHistory.contextSummary.timeline.length, 5)
   assert.ok(botWithHistory.contextSummary.timeline.every(s => !s.text.includes('REVIEW_DECISION')))
+  assert.ok(botWithHistory.contextSummary.timeline.every(s => !/delivered locally/i.test(s.text)))
+  assert.ok(botWithHistory.contextSummary.timeline.some(s => s.text === '后台执行完成（详见中文进展）'))
   assert.equal(botWithHistory.replies[0].detail, '按推荐方案继续往下执行')
   assert.equal(botWithHistory.replies[1].detail, '先停在当前节点，后续随时可恢复')
 

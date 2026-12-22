@@ -59,6 +59,8 @@ export type KernelTaskSpec = {
   acceptance?: string[]
   constraints?: string[]
   dependsOn?: string[]
+  parentTaskId?: string
+  fanoutDepth?: number
   provider?: string
   verifyProfile?: 'standard' | 'fast'
   workflowMode?: KernelWorkflowMode
@@ -69,6 +71,8 @@ export type KernelTask = {
   createdAt: number; updatedAt: number; verdict?: string | null
   reworkCount?: number; maxRework?: number; deferCount?: number
   dependsOn?: string[]; blockedBy?: string[]; dagStatus?: string
+  parentTaskId?: string | null; parent_task_id?: string | null
+  fanoutDepth?: number | null; fanout_depth?: number | null
   workflowMode?: KernelWorkflowMode
   spec?: KernelTaskSpec
   verdictEvidence?: KernelVerdictEvidence | null
