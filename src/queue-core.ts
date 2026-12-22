@@ -942,10 +942,19 @@ function formatTimelineTime(ts: number, now: number): string {
 }
 
 function sanitizeTimelineText(raw: string): string {
-  const cleaned = stripTechnicalArtifacts(plain(raw)).replace(/\s+/g, ' ').trim()
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (/^(?:REVIEW_DECISION|Reviewer\s*:)/i.test(trimmed)) return ''
+  // Convert pure-English worker receipt subjects into concise Chinese status labels.
+  const receiptMatch = trimmed.match(/^(?:执行回执|后台回执|worker\s*回执)\s*[：:]\s*(.+)$/i)
+  if (receiptMatch) {
+    const body = stripTechnicalArtifacts(plain(receiptMatch[1])).replace(/\s+/g, ' ').trim()
+    if (!body || !/[\u4e00-\u9fff]/.test(body)) return '后台执行完成（详见中文进展）'
+    return short(`后台完成：${body}`, 200)
+  }
+  const cleaned = stripTechnicalArtifacts(plain(trimmed)).replace(/\s+/g, ' ').trim()
   if (!cleaned || !/[\u4e00-\u9fff]/.test(cleaned)) return ''
-  if (/^(?:REVIEW_DECISION|Reviewer\s*:)/i.test(raw.trim())) return ''
-  return short(cleaned, 56)
+  return short(cleaned, 200)
 }
 
 function compactTimeline(rawSteps: { at: number; text: string }[], now: number, maxItems = 5): QueueTimelineStep[] {
@@ -1030,30 +1039,43 @@ function buildKernelContextSummary(
   }
 }
 
+function cleanContextPrefix(raw: string): string {
+  return raw
+    .replace(/^(?:目标|需求|背景)\s*[：:]\s*(?:按|参考|依据|基于)?\s*[^\s，。；;]{0,64}\.md\s*(?:的|中)?\s*(?:P\d+(?:\s*[/、,]\s*P\d+)*)?\s*/gi, '')
+    .replace(/^(?:按|参考|依据|基于)\s*[^\s，。；;]{0,64}\.md\s*(?:的|中)?\s*(?:P\d+(?:\s*[/、,]\s*P\d+)*)?\s*/gi, '')
+    .replace(/\b[A-Za-z0-9_.-]+\.md\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 function buildBotContextSummary(
   item: Row,
   title: string,
   parsed: ReturnType<typeof parseQuestion>,
   now: number
 ): QueueContextSummary {
-  const baseTitle = cleanGoalTitle(title)
-  const doneMeansRaw = stripTechnicalArtifacts(plain(str(item.doneMeans)))
+  const baseTitle = cleanContextPrefix(cleanGoalTitle(title)) || cleanGoalTitle(title)
+  const doneMeansRaw = cleanContextPrefix(stripTechnicalArtifacts(plain(str(item.doneMeans))))
   const doneSentence = (doneMeansRaw.split(/[。！？\r\n]/)[0] || '').trim()
-  const goal = doneSentence && !baseTitle.includes(doneSentence)
-    ? short(`${baseTitle}（目标：${doneSentence}）`, 80)
-    : short(baseTitle, 80)
+  // Keep goal concise without jamming raw doneMeans in parentheses and chopping the end.
+  const goal = baseTitle || doneSentence || title
 
   const rawBlocker = parsed.summary || str(item.description)
-  const cleanBlocker = stripTechnicalArtifacts(plain(rawBlocker)).replace(/\s+/g, ' ').trim()
-  const blocker = cleanBlocker ? short(cleanBlocker, 120) : ''
+  const cleanBlocker = cleanContextPrefix(stripTechnicalArtifacts(plain(rawBlocker))).replace(/\s+/g, ' ').trim()
+  const fallbackDone = !cleanBlocker && doneSentence && !baseTitle.includes(doneSentence) && doneSentence !== parsed.question
+    ? doneSentence
+    : ''
+  const blocker = cleanBlocker ? short(cleanBlocker, 400) : fallbackDone ? short(fallbackDone, 400) : ''
 
   const steps: { at: number; text: string }[] = []
   for (const key of ['history', 'events', 'comments', 'updates', 'notes'] as const) {
     for (const entry of rows(item[key])) {
       const text = str(entry.text) || str(entry.body) || str(entry.message) || str(entry.summary) || str(entry.note)
       if (!text) continue
+      const role = str(entry.role) || str(entry.author) || str(entry.by)
+      const decorated = role && /[\u4e00-\u9fff]/.test(role) && !text.startsWith(role) ? `${role}：${text}` : text
       const at = time(entry.at) || time(entry.createdAt) || time(entry.ts) || time(entry.time)
-      steps.push({ at, text })
+      steps.push({ at, text: decorated })
     }
   }
   for (const link of rows(item.links)) {
@@ -1061,29 +1083,45 @@ function buildBotContextSummary(
       const report = object(link.report)
       const subject = str(report.subject)
       const agent = str(link.agent)
-      const at = time(link.updatedAt) || time(link.at) || time(item.updatedAt)
-      if (subject) steps.push({ at, text: `执行回执：${subject}` })
-      else if (agent) steps.push({ at, text: `已派发后台执行（${agent}）` })
+      const failed = ['failed', 'error', 'exited'].includes(str(link.state).toLowerCase())
+      const at = time(link.updatedAt) || time(link.settledAt) || time(link.at) || time(item.updatedAt)
+      if (subject) {
+        const cleanSub = stripTechnicalArtifacts(plain(subject)).replace(/\s+/g, ' ').trim()
+        if (cleanSub && /[\u4e00-\u9fff]/.test(cleanSub)) {
+          steps.push({ at, text: `${agent ? agent + '：' : '后台完成：'}${cleanSub}` })
+        } else {
+          steps.push({ at, text: failed ? '后台执行异常（详见中文进展）' : '后台执行完成（详见中文进展）' })
+        }
+      } else if (agent) {
+        steps.push({ at, text: `已派发后台执行（${agent}）` })
+      }
     } else if (link.kind === 'pr') {
       const pr = object(link.pr)
       const prTitle = str(pr.title)
       const at = time(pr.updatedAt) || time(link.at) || time(item.updatedAt)
-      if (prTitle) steps.push({ at, text: `已关联 PR：${prTitle}` })
+      if (prTitle) {
+        steps.push({ at, text: /[\u4e00-\u9fff]/.test(prTitle) ? `已关联代码合并请求：${prTitle}` : '已关联代码合并请求（PR）' })
+      }
     }
   }
-  const hasRealHistory = steps.some(s => Boolean(sanitizeTimelineText(s.text)))
+  const meaningfulSteps = steps.filter(s => {
+    const clean = sanitizeTimelineText(s.text)
+    return Boolean(clean && clean !== '创建待办')
+  })
+  const hasRealHistory = meaningfulSteps.length > 0
   if (hasRealHistory && time(item.createdAt) > 0) {
     steps.unshift({ at: time(item.createdAt), text: '创建待办' })
   }
   const qAt = time(object(item.question).at)
   if (hasRealHistory && qAt > 0) {
-    steps.push({ at: qAt, text: '等待主人确认：' + short(parsed.question, 32) })
+    steps.push({ at: qAt, text: '等待主人确认：' + short(parsed.question, 64) })
   }
+  const timeline = hasRealHistory ? compactTimeline(steps, now, 6) : []
 
   return {
     goal: goal || title,
     blocker,
-    timeline: hasRealHistory ? compactTimeline(steps, now, 4) : []
+    timeline: timeline.length >= 2 ? timeline : []
   }
 }
 

@@ -395,6 +395,7 @@ export type CanvasTask = {
   backgroundHandled?: boolean
   decision?: CanvasDecisionInfo
   deliveredAt?: string
+  deliveredAtMs?: number
   elapsed: string
   provider: string
   model: string
@@ -410,6 +411,8 @@ export type CanvasTask = {
   verifyProfile?: VerifyProfile
   workflowMode?: WorkflowMode
   priority?: number
+  parentTaskId?: string
+  fanoutDepth?: number
   blockedBy?: string[]
   checks?: CanvasCheckItem[]
   commandStats?: CanvasCommandStats
@@ -452,6 +455,7 @@ export type CanvasProject = {
   isAdhocGroup?: boolean
   collisions?: CanvasCollision[]
   tasks: CanvasTask[]
+  historyTasks?: CanvasTask[]
 }
 export type CanvasState = {
   connected: boolean

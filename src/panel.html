@@ -616,13 +616,39 @@ html.light {
   border-color: color-mix(in srgb, var(--amber) 32%, var(--line));
   background: color-mix(in srgb, var(--amber) 9%, transparent);
 }
-.ctx-goal {
+.ctx-bg-wrap {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.ctx-bg-wrap .q-desc {
   font-size: 12.5px;
   color: var(--fg-soft);
   line-height: 1.52;
   min-width: 0;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
+.ctx-bg-wrap.expanded .q-desc {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+.ctx-expand-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--blue-fg);
+  font-size: 11.5px;
+  padding: 2px 0 0;
+  cursor: pointer;
+  justify-self: start;
+}
+.ctx-expand-btn:hover { text-decoration: underline; }
 .q-disclosures {
   border-top: 1px solid var(--line-soft);
   padding-top: 10px;
@@ -679,6 +705,8 @@ html.light {
 .timeline-txt {
   color: var(--fg-soft);
   min-width: 0;
+  white-space: normal;
+  word-break: break-word;
   overflow-wrap: anywhere;
 }
 .rework-guide-box {
@@ -1536,6 +1564,7 @@ const ui = {
   addingTaskFor: null,
   taskDraft: '',
   openRows: {},
+  expandedBg: {},
   showArchived: false,
   showBgRepair: false,
   loadId: 0,
@@ -1912,7 +1941,7 @@ function inferOptionConsequence(label, existingDetail) {
 }
 
 function renderTimelineDetails(timeline) {
-  if (!Array.isArray(timeline) || !timeline.length) return '';
+  if (!Array.isArray(timeline) || timeline.length < 2) return '';
   return `<details class="techDetails timelineDetails"><summary>展开来龙去脉 (${timeline.length} 步)</summary><div class="timeline-body">
       ${timeline.map(step => `<div class="timeline-step${step.timeLabel ? '' : ' no-time'}">
         <span class="timeline-dot" aria-hidden="true"></span>
@@ -2125,8 +2154,9 @@ function renderAttPreview(scope, key) {
     ${err ? `<div class="att-err" role="alert"><span>${esc(err)}</span><button type="button" class="att-err-close" data-act="dismiss-attach-err" data-attach-scope="${esc(scope)}" data-attach-key="${esc(key)}" aria-label="关闭提示">×</button></div>` : ''}
   </div>`;
 }
+const PAPERCLIP = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
 function renderAttButton(scope, key, disabled) {
-  return `<button type="button" class="att-btn" data-act="pick-attach" data-attach-scope="${esc(scope)}" data-attach-key="${esc(key)}" title="添加附件（支持 Ctrl+V 粘贴截图或拖入文件）" aria-label="添加附件" ${disabled ? 'disabled' : ''}><span aria-hidden="true">📎</span></button><input type="file" multiple data-attach-file="${esc(scope)}" data-attach-key="${esc(key)}" style="display:none">`;
+  return `<button type="button" class="att-btn" data-act="pick-attach" data-attach-scope="${esc(scope)}" data-attach-key="${esc(key)}" title="添加附件（支持 Ctrl+V 粘贴截图或拖入文件）" aria-label="添加附件" ${disabled ? 'disabled' : ''}>${PAPERCLIP}</button><input type="file" multiple data-attach-file="${esc(scope)}" data-attach-key="${esc(key)}" style="display:none">`;
 }
 async function uploadPanelFiles(scope, key, fileList) {
   const files = Array.from(fileList || []);
@@ -2239,17 +2269,37 @@ function projectSummary(p) {
   return '暂未启动';
 }
 
+function splitPlannedItems(p) {
+  const queued = [];
+  const pending = [];
+  for (const i of p.plannedItems || []) {
+    if (i.source === 'kernel') queued.push(i);
+    else pending.push(i);
+  }
+  return { queued, pending };
+}
+
+function formatPlannedCounts(p) {
+  const { queued, pending } = splitPlannedItems(p);
+  const parts = [];
+  if (queued.length) parts.push(`等调度 ${queued.length}`);
+  if (pending.length) parts.push(`挂起待办 ${pending.length}`);
+  return parts.join(' · ');
+}
+
 function rightMeta(p, isArchived) {
   if (isArchived) return `<span class="meta-txt">已归档</span>`;
   if (p.activeWorkers.length) {
     const a = p.activeWorkers[0].agent;
     const lbl = a === 'antigravity' ? 'AGY' : a === 'codex' ? 'Codex' : a;
-    const tail = p.plannedItems.length ? ` · 排队 ${p.plannedItems.length}` : '';
+    const pTxt = formatPlannedCounts(p);
+    const tail = pTxt ? ` · ${pTxt}` : '';
     return `<span class="meta-txt run">${esc(lbl)}${tail}</span>`;
   }
   if (p.status === 'needs_you') return `<span class="meta-txt amber">等你处理</span>`;
   if (p.runningItems.some(i => i.source === 'kernel')) return `<span class="meta-txt run">进行中 ${p.runningItems.length}</span>`;
-  if (p.plannedItems.length) return `<span class="meta-txt">排队 ${p.plannedItems.length}</span>`;
+  const pTxt = formatPlannedCounts(p);
+  if (pTxt) return `<span class="meta-txt">${pTxt}</span>`;
   if (p.waitingItems?.length) return `<span class="meta-txt">暂停或待推进 ${p.waitingItems.length}</span>`;
   if (p.isStale) return `<span class="meta-txt coral">${p.staleDays > 0 ? p.staleDays + '天未动' : '久未开工'}</span>`;
   return p.lastActiveAt ? `<span class="meta-txt">${esc(relTime(p.lastActiveAt))}</span>` : '';
@@ -2301,10 +2351,16 @@ function renderProjectRow(p, isArchived) {
           ${p.activeWorkers.map(w => `<div class="flat-item"><span class="flat-main"><span class="mono-id">${esc(w.agent === 'antigravity' ? 'AGY' : w.agent === 'codex' ? 'Codex' : w.agent)}</span><span>${esc(w.title)}</span></span></div>`).join('')}
         </div></div></div>` : '';
 
-    const plannedBlock = p.plannedItems.length
-      ? `<div class="kv-row"><div class="kv-k">排队</div><div class="kv-v"><div class="flat-list">
-          ${p.plannedItems.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span></div>`).join('')}
+    const { queued: queuedList, pending: pendingList } = splitPlannedItems(p);
+    const queuedBlock = queuedList.length
+      ? `<div class="kv-row"><div class="kv-k">等调度</div><div class="kv-v"><div class="flat-list">
+          ${queuedList.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span></div>`).join('')}
         </div></div></div>` : '';
+    const pendingBlock = pendingList.length
+      ? `<div class="kv-row"><div class="kv-k">挂起待办</div><div class="kv-v"><div class="flat-list">
+          ${pendingList.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span></div>`).join('')}
+        </div></div></div>` : '';
+    const plannedBlock = queuedBlock + pendingBlock;
 
     const waitingBlock = p.waitingItems?.length
       ? `<div class="kv-row"><div class="kv-k">暂停或待推进</div><div class="kv-v"><div class="flat-list">
@@ -2409,7 +2465,7 @@ function renderProjectsView(s) {
   const filters = [
     { key: 'all', label: '全部', n: c.total },
     { key: 'running', label: '进行中', n: c.running },
-    { key: 'planned', label: '排队', n: c.planned },
+    { key: 'planned', label: '等调度/挂起', n: c.planned },
     { key: 'stale', label: '久未动', n: c.stale },
   ];
   const hiddenCount = Number(s.hiddenProjectsCount || 0);
@@ -2431,10 +2487,14 @@ function renderProjectsView(s) {
   if (!s.projects.length) {
     listSections = `<div class="empty-block">没有匹配的项目</div>`;
   } else if (ui.filter === 'all' && !ui.query.trim()) {
+    const pausedProjects = s.projects.filter(p => p.status === 'paused');
+    const pausedQueued = pausedProjects.filter(p => splitPlannedItems(p).queued.length > 0);
+    const pausedPending = pausedProjects.filter(p => splitPlannedItems(p).queued.length === 0);
     const groups = [
       { title: '等你处理', items: s.projects.filter(p => p.status === 'needs_you') },
       { title: '进行中', items: s.projects.filter(p => p.status === 'running') },
-      { title: '排队中', items: s.projects.filter(p => p.status === 'paused') },
+      { title: '等调度', items: pausedQueued },
+      { title: '待推进 / 挂起', items: pausedPending },
       { title: '久未跟进', items: s.projects.filter(p => (p.status === 'idle' || p.status === 'dormant') && p.isStale) },
       { title: '待命', items: s.projects.filter(p => (p.status === 'idle' || p.status === 'dormant') && !p.isStale) },
     ].filter(g => g.items.length > 0);
@@ -2560,11 +2620,23 @@ function renderQueueView(s) {
     const goalText = (cur.contextSummary && cur.contextSummary.goal) || (cur.title ? cleanGoalTitle(cur.title) : '');
     const blockerText = (cur.contextSummary && cur.contextSummary.blocker) || ctx.summary;
     const timeline = (cur.contextSummary && Array.isArray(cur.contextSummary.timeline)) ? cur.contextSummary.timeline : [];
-    const showGoal = Boolean(goalText && goalText !== qInfo.question);
-    const ctxCardHtml = (showGoal || blockerText)
+    const normStr = s => String(s || '').replace(/[\s\p{P}]+/gu, '').toLowerCase();
+    const qNorm = normStr(qInfo.question);
+    const cleanGoal = goalText && normStr(goalText) !== qNorm && !qNorm.includes(normStr(goalText)) ? goalText.trim() : '';
+    const cleanBlocker = blockerText && normStr(blockerText) !== qNorm && normStr(blockerText) !== normStr(cleanGoal) ? blockerText.trim() : '';
+    const bgParts = [cleanGoal, cleanBlocker].filter(Boolean);
+    const bgText = bgParts.join('\n');
+    const bgExpanded = Boolean(ui.expandedBg && ui.expandedBg[key]);
+    const needsExpand = bgText.length > 56 || bgText.split('\n').length > 2;
+    const ctxCardHtml = bgText
       ? `<div class="ctx-card">
-          ${showGoal ? `<div class="ctx-row"><span class="ctx-tag">前因</span><div class="ctx-goal">${esc(goalText)}</div></div>` : ''}
-          ${blockerText ? `<div class="ctx-row"><span class="ctx-tag blocker">卡点</span><div class="q-desc${cur.source === 'kernel' ? ' kernel-context' : ''}">${esc(blockerText)}</div></div>` : ''}
+          <div class="ctx-row">
+            <span class="ctx-tag">背景说明</span>
+            <div class="ctx-bg-wrap${bgExpanded ? ' expanded' : ''}">
+              <div class="q-desc${cur.source === 'kernel' ? ' kernel-context' : ''}">${esc(bgText)}</div>
+              ${needsExpand ? `<button type="button" class="ctx-expand-btn" data-act="toggle-bg-expand" data-key="${esc(key)}">${bgExpanded ? '收起' : '展开全文'}</button>` : ''}
+            </div>
+          </div>
         </div>`
       : '';
     const timelineHtml = renderTimelineDetails(timeline);
@@ -3691,6 +3763,12 @@ document.addEventListener('click', (e) => {
     } else if (act === 'toggle-archived') {
       ui.showArchived = !ui.showArchived;
       render();
+    } else if (act === 'toggle-bg-expand') {
+      const k = actBtn.dataset.key;
+      if (k) {
+        ui.expandedBg[k] = !ui.expandedBg[k];
+        render();
+      }
     } else if (act === 'toggle-bg-repair') {
       ui.showBgRepair = !ui.showBgRepair;
       render();

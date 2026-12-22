@@ -187,6 +187,44 @@ test('点击已人工核对只提交对应事件 ID，保留其他告警', async
   assert.equal(root.innerHTML.match(/已人工核对/g)?.length, 1)
 })
 
+test('panel.html 拆清「等调度」与「挂起待办」文案，不再误标「排队中」', async () => {
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  const state = {
+    tab: 'projects', page: 0, activeCount: 0,
+    projectCounts: { total: 2, needsYou: 0, running: 0, planned: 2, stale: 0, idle: 0, archived: 0 },
+    projects: [
+      {
+        name: 'kernel-proj', source: 'kernel', projectId: 'k1', status: 'paused', repos: [],
+        runningItems: [], activeWorkers: [], recentClosed: [],
+        plannedItems: [{ number: 1, title: '真实内核等调度任务', source: 'kernel', at: 1000 }]
+      },
+      {
+        name: 'bot-proj', source: 'bot', status: 'paused', repos: [],
+        runningItems: [], activeWorkers: [], recentClosed: [],
+        plannedItems: [{ number: 2, title: '项目挂起待办事项', source: 'bot', at: 1000 }]
+      }
+    ]
+  }
+  const panel = runInNewContext(script + '\n({ loadView, ui, projectKey });', {
+    document: { addEventListener() {}, getElementById: (id: string) => id === 'app' ? root : null },
+    window: { orca: { on() {}, plugin: { on() {}, request: () => Promise.resolve(state) } } },
+    setInterval() {}
+  })
+  panel.ui.selectedTab = 'projects'
+  panel.ui.openRows[panel.projectKey(state.projects[0])] = true
+  panel.ui.openRows[panel.projectKey(state.projects[1])] = true
+  await panel.loadView()
+  assert.match(root.innerHTML, /<span>等调度<\/span><span class="sec-count">1<\/span>/)
+  assert.match(root.innerHTML, /<span>待推进 \/ 挂起<\/span><span class="sec-count">1<\/span>/)
+  assert.match(root.innerHTML, /class="meta-txt">等调度 1<\/span>/)
+  assert.match(root.innerHTML, /class="meta-txt">挂起待办 1<\/span>/)
+  assert.match(root.innerHTML, /class="kv-k">等调度<\/div>/)
+  assert.match(root.innerHTML, /class="kv-k">挂起待办<\/div>/)
+  assert.doesNotMatch(root.innerHTML, /<span>排队中<\/span>/)
+})
+
 test('Orca 原生无框极简 HTML 面板无页签、无常驻派活栏且无外链', () => {
   const html = readFileSync(htmlPath, 'utf8')
   assert.ok(html.startsWith('<!doctype html>'))
@@ -921,8 +959,10 @@ test('v1.0.2 增补：三段式前因后果卡渲染（前因+卡点+按钮后�
   })
 
   await panel.loadView()
-  // Structured 2-row context box: 前因 + 卡点
-  assert.match(root.innerHTML, /<div class="ctx-card">[\s\S]*<span class="ctx-tag">前因<\/span><div class="ctx-goal">真机顺风车自动接单安全开关改造<\/div>[\s\S]*<span class="ctx-tag blocker">卡点<\/span><div class="q-desc kernel-context">/)
+  // Single clean 背景说明 box (no stiff double 前因 / 卡点 tags)
+  assert.match(root.innerHTML, /<div class="ctx-card">[\s\S]*<span class="ctx-tag">背景说明<\/span>[\s\S]*真机顺风车自动接单安全开关改造[\s\S]*跨模型审查未通过/)
+  assert.doesNotMatch(root.innerHTML, /<span class="ctx-tag blocker">卡点<\/span>/)
+  assert.doesNotMatch(root.innerHTML, /<span class="ctx-tag">前因<\/span>/)
   // Automatic option consequences rendered under each button
   assert.match(root.innerHTML, /<span class="opt-det">保留现有代码继续改，修完自动重验，不推倒重来<\/span>/)
   assert.match(root.innerHTML, /<span class="opt-det">不改代码，只重新跑一遍验收与审查<\/span>/)
@@ -934,19 +974,52 @@ test('v1.0.2 增补：三段式前因后果卡渲染（前因+卡点+按钮后�
   assert.match(root.innerHTML, /Alt\+Shift\+1-9/)
   assert.match(root.innerHTML, /后台排障中 1/)
 
-  // When timeline is empty (bare Bot card), the timeline toggle is automatically hidden
+  // Inline SVG paperclip icon replaces emoji everywhere
+  assert.match(root.innerHTML, /class="att-btn"[^>]*>[\s\S]*<svg[^>]*>[\s\S]*<path d="m21\.44 11\.05/)
+  assert.doesNotMatch(root.innerHTML, /📎/)
+
+  // When timeline has < 2 entries (empty or single creation record), hide timeline toggle
   state = {
     ...state,
     activeQueue: [{
       source: 'bot', number: 52, title: '简单确认项', projectName: '示例项目',
       question: '要直接发布吗？', summary: '测试已全绿', kind: 'decide', at: 0, grillWaiting: false,
-      contextSummary: { goal: '简单确认项', blocker: '测试已全绿', timeline: [] },
+      contextSummary: { goal: '简单确认项', blocker: '测试已全绿', timeline: [{ timeLabel: '10:00', text: '创建待办' }] },
       replies: [{ label: '批准', detail: '', recommended: true }], decisionCount: 1
     }]
   }
   await panel.loadView()
   assert.doesNotMatch(root.innerHTML, /展开来龙去脉/)
   assert.match(root.innerHTML, /<span class="opt-det">按推荐方案继续往下执行<\/span>/)
+
+  // Long 背景说明 shows 展开全文 button and expands in place on click
+  let onClick!: (event: Record<string, unknown>) => void
+  const longRoot = { innerHTML: '' }
+  const longPanel = runInNewContext(script + '\n({ loadView, ui });', {
+    document: {
+      addEventListener(name: string, fn: typeof onClick) { if (name === 'click') onClick = fn },
+      getElementById: (id: string) => id === 'app' ? longRoot : null
+    },
+    window: { orca: { on() {}, plugin: { on() {}, request: () => Promise.resolve({
+      tab: 'queue', activeCount: 1, projects: [],
+      activeQueue: [{
+        source: 'bot', number: 88, title: '长背景测试', projectName: '示例项目',
+        question: '确认新版方案？', summary: '这是一段超过八十个字的详细背景说明用于测试默认两行折叠以及点击展开全文后能够完整展示关键结尾信息不被生硬截断这是最后一句关键结论。',
+        kind: 'decide', at: 0, grillWaiting: false, replies: [{ label: '批准', detail: '', recommended: true }], decisionCount: 1
+      }]
+    }) } } },
+    setInterval() {}
+  })
+  await longPanel.loadView()
+  assert.match(longRoot.innerHTML, /data-act="toggle-bg-expand"[^>]*>展开全文</)
+  assert.doesNotMatch(longRoot.innerHTML, /ctx-bg-wrap expanded/)
+  const keyMatch = longRoot.innerHTML.match(/data-act="toggle-bg-expand" data-key="([^"]+)"/)
+  assert.ok(keyMatch)
+  const decodedKey = keyMatch[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&')
+  onClick({ target: { closest: (s: string) => s === '[data-act]' ? { dataset: { act: 'toggle-bg-expand', key: decodedKey } } : null } })
+  assert.match(longRoot.innerHTML, /ctx-bg-wrap expanded/)
+  assert.match(longRoot.innerHTML, /这是最后一句关键结论。/)
+  assert.match(longRoot.innerHTML, /data-act="toggle-bg-expand"[^>]*>收起</)
 })
 
 test('删除 bot:项目经理后模型设置页按单 Bot 展示、隐藏废弃第 2 层且离线胶囊无双 Bot 误导', async () => {

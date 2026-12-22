@@ -924,6 +924,10 @@ export function describeTask(
   const verifyProfile: VerifyProfile = task.spec?.verifyProfile === 'fast' ? 'fast' : 'standard'
   const workflowMode = resolveTaskWorkflowMode(task)
   const blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy.filter((b): b is string => typeof b === 'string' && b.trim().length > 0) : []
+  const rawParent = task.parentTaskId ?? task.parent_task_id ?? task.spec?.parentTaskId
+  const parentTaskId = typeof rawParent === 'string' && rawParent.trim().length > 0 ? rawParent.trim() : undefined
+  const rawDepth = task.fanoutDepth ?? task.fanout_depth ?? task.spec?.fanoutDepth
+  const fanoutDepth = typeof rawDepth === 'number' && Number.isFinite(rawDepth) && rawDepth >= 0 ? Math.floor(rawDepth) : undefined
   const wt = options.matchedWorktree
   const provider = (step === 4 ? (trace?.reviewer || evidence.review?.reviewerProvider) : (trace?.provider || wt?.provider || providerName(str(task.spec?.provider)))) || ''
   const model = (step === 4 ? trace?.reviewModel : trace?.model) || ''
@@ -990,11 +994,15 @@ export function describeTask(
     verifyProfile,
     workflowMode,
     priority: task.priority,
+    ...(parentTaskId ? { parentTaskId } : {}),
+    ...(fanoutDepth !== undefined ? { fanoutDepth } : {}),
     ...(blockedBy.length ? { blockedBy } : {}),
     ...(backgroundNote ? { backgroundNote } : {}),
     ...(backgroundHandled ? { backgroundHandled: true } : {}),
     ...(decisionInfo ? { decision: decisionInfo } : {}),
-    deliveredAt, elapsed, provider, model, branch,
+    deliveredAt,
+    ...(tone === 'done' || tone === 'failed' ? { deliveredAtMs: end } : {}),
+    elapsed, provider, model, branch,
     ...(baseCommit ? { baseCommit } : {}),
     headCommit,
     ...(dispatchId ? { dispatchId } : {}),
@@ -1188,6 +1196,7 @@ function describeBotItem(
     ...(status === 'waiting' && waitSummary ? { backgroundNote: waitSummary } : {}),
     ...(decision ? { decision } : {}),
     deliveredAt: status === 'done' ? time(closedAt, now) : '',
+    ...(status === 'done' ? { deliveredAtMs: closedAt } : {}),
     elapsed,
     provider,
     model: activeWorkers.length ? `${activeWorkers.length} Worker` : (matchedWorktree?.isWorking ? '子工作区活跃' : ''),
@@ -1248,6 +1257,7 @@ function describeSessionWorktree(wt: ParsedWorktree, laneProjectId: string, now:
     source: 'session',
     isAdhoc: true,
     deliveredAt,
+    ...(tone === 'done' ? { deliveredAtMs: lastActivityAt } : {}),
     elapsed,
     provider: wt.provider || '本地会话',
     model: wt.displayName || '',
@@ -1583,6 +1593,11 @@ export function canvasState(
     project.decisions += rowOwnerDecisions
     project.active ||= Boolean(live.length || delivered || project.decisions)
     project.delivered += delivered
+    if (closed.length > 0) {
+      const existingHistory = project.historyTasks ?? []
+      const describedClosed = closed.slice(0, 50).map(ct => describeTask(ct, history.traces.get(ct.id), now, undefined, { environment: env }))
+      project.historyTasks = [...existingHistory, ...describedClosed]
+    }
     project.running += live.filter(t => running.has(t.status)).length
     project.queued += live.filter(t => queued.has(t.status)).length
   }
@@ -1614,6 +1629,7 @@ export function canvasState(
   }
 
   const botDoneByLane = new Map<string, { target: { id: string; name: string; repoName?: string }; item: Row; owner: string; source: CanvasSource; closedAt: number }[]>()
+  const botHistoryByLane = new Map<string, { target: { id: string; name: string; repoName?: string }; item: Row; owner: string; source: CanvasSource; closedAt: number }[]>()
   for (const item of allowedBotItems) {
     const owner = belongsTo(item, frontBot)
     const source: CanvasSource = owner === utBot ? 'ut' : 'project'
@@ -1624,12 +1640,16 @@ export function canvasState(
 
     if (status === 'done') {
       const closedAt = num(item.closedAt) || num(item.updatedAt)
-      if (closedAt < midnight) continue
       const target = matchLane(item)
       if (!target) continue
-      const list = botDoneByLane.get(target.id) ?? []
-      list.push({ target, item, owner, source, closedAt })
-      botDoneByLane.set(target.id, list)
+      const histList = botHistoryByLane.get(target.id) ?? []
+      histList.push({ target, item, owner, source, closedAt })
+      botHistoryByLane.set(target.id, histList)
+      if (closedAt >= midnight) {
+        const list = botDoneByLane.get(target.id) ?? []
+        list.push({ target, item, owner, source, closedAt })
+        botDoneByLane.set(target.id, list)
+      }
       continue
     }
 
@@ -1731,6 +1751,14 @@ export function canvasState(
     for (const entry of entries.slice(0, room).reverse()) {
       lane.tasks.unshift(describeBotItem(entry.item, entry.owner, entry.source, lane.members[0]?.id || lane.id, now))
     }
+  }
+  for (const [laneId, entries] of botHistoryByLane) {
+    const lane = projects.get(laneId)
+    if (!lane || !entries.length) continue
+    entries.sort((a, b) => b.closedAt - a.closedAt)
+    const hist = entries.slice(0, 50).map(entry =>
+      describeBotItem(entry.item, entry.owner, entry.source, lane.members[0]?.id || lane.id, now))
+    lane.historyTasks = [...(lane.historyTasks ?? []), ...hist]
   }
 
   const allCollisions = (options.collisions ?? []).filter(c => Boolean(c.file && c.taskIds.length >= 2))
