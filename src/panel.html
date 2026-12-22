@@ -799,6 +799,146 @@ html.light {
   gap: 8px;
   flex-wrap: wrap;
 }
+.composer.is-dragover,
+.inline-composer.is-dragover {
+  border-color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 8%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--blue) 35%, transparent);
+}
+.composer-foot-l {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.inline-composer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 5px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  transition: border-color .12s ease, background .12s ease;
+}
+.att-area {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+}
+.att-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 230px;
+  min-height: 28px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 11.5px;
+}
+.att-chip.is-uploading {
+  border-style: dashed;
+  opacity: .78;
+}
+.att-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--line-soft);
+}
+.att-kind {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--chip-bg);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.att-meta {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+.att-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 140px;
+}
+.att-size, .att-status {
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.att-remove {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.att-remove:hover:not(:disabled) { background: var(--hover); color: var(--fg) }
+.att-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.att-btn:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong); color: var(--fg) }
+.att-err {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: var(--red-bg);
+  color: var(--red-fg);
+  font-size: 11.5px;
+}
+.att-err-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 0 3px;
+  font-size: 13px;
+  line-height: 1;
+}
 
 .grill-wait {
   padding: 12px 14px;
@@ -1388,6 +1528,9 @@ const ui = {
   notice: '',
   error: '',
   drafts: {},
+  draftAttachments: {},
+  taskAttachments: {},
+  attachErrors: {},
   editingStage: null,
   stageDraft: '',
   addingTaskFor: null,
@@ -1875,16 +2018,172 @@ function autosize(el) {
   el.style.height = Math.min(160, Math.max(24, el.scrollHeight)) + 'px';
 }
 
+const MAX_PANEL_UPLOAD_BYTES = 25 * 1024 * 1024;
+const PANEL_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|avif)$/i;
+let nextPanelAttId = 1;
+
+function attStore(scope) {
+  return scope === 'task' ? ui.taskAttachments : ui.draftAttachments;
+}
+function attErrKey(scope, key) {
+  return scope + ':' + key;
+}
+function attList(scope, key) {
+  return attStore(scope)[key] || [];
+}
+function readyAtts(scope, key) {
+  return attList(scope, key)
+    .filter(a => !a.uploading && a.path)
+    .map(a => ({ name: a.name, path: a.path, ...(a.mimeType ? { mimeType: a.mimeType } : {}), ...(a.size >= 0 ? { size: a.size } : {}) }));
+}
+function isAttUploading(scope, key) {
+  return attList(scope, key).some(a => a.uploading);
+}
+function revokeAttUrl(url) {
+  if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function' && String(url).startsWith('blob:')) {
+    try { URL.revokeObjectURL(url); } catch {}
+  }
+}
+function clearAtts(scope, key) {
+  const store = attStore(scope);
+  const existing = store[key] || [];
+  for (const item of existing) revokeAttUrl(item.previewUrl);
+  delete store[key];
+  delete ui.attachErrors[attErrKey(scope, key)];
+}
+function removeAtt(scope, key, id) {
+  const store = attStore(scope);
+  const list = store[key] || [];
+  const target = list.find(a => a.id === id);
+  if (target) revokeAttUrl(target.previewUrl);
+  const next = list.filter(a => a.id !== id);
+  if (next.length) store[key] = next;
+  else delete store[key];
+  render();
+}
+function formatBytesPanel(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024) return Math.round(bytes) + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
+function attTypeTag(name, mimeType) {
+  const m = /\.([A-Za-z0-9]{1,8})$/.exec(String(name || ''));
+  if (m) return m[1].toUpperCase();
+  const mime = String(mimeType || '').toLowerCase();
+  if (mime.startsWith('video/')) return '视频';
+  if (mime.startsWith('audio/')) return '音频';
+  if (mime.startsWith('image/')) return '图片';
+  if (mime === 'application/pdf') return 'PDF';
+  if (mime.startsWith('text/')) return '文本';
+  return '文件';
+}
+function readPanelFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const s = typeof reader.result === 'string' ? reader.result : '';
+      const i = s.indexOf(',');
+      resolve(i >= 0 ? s.slice(i + 1) : s);
+    };
+    reader.onerror = () => reject(new Error('读取本地文件失败，请重试'));
+    reader.readAsDataURL(file);
+  });
+}
+function extractPanelClipboardFiles(data) {
+  if (!data) return [];
+  const out = [];
+  if (data.items && data.items.length) {
+    for (let i = 0; i < data.items.length; i++) {
+      const it = data.items[i];
+      if (it && it.kind === 'file' && typeof it.getAsFile === 'function') {
+        const f = it.getAsFile();
+        if (f) out.push(f);
+      }
+    }
+  }
+  if (!out.length && data.files && data.files.length) {
+    for (let i = 0; i < data.files.length; i++) out.push(data.files[i]);
+  }
+  return out;
+}
+function renderAttPreview(scope, key) {
+  const items = attList(scope, key);
+  const err = ui.attachErrors[attErrKey(scope, key)] || '';
+  if (!items.length && !err) return '';
+  const chips = items.map(a => `<div class="att-chip ${a.uploading ? 'is-uploading' : ''}" title="${esc(a.path || a.name)}">
+    ${a.isImage && a.previewUrl ? `<img class="att-thumb" src="${esc(a.previewUrl)}" alt="${esc(a.name)}">` : `<span class="att-kind">${esc(attTypeTag(a.name, a.mimeType))}</span>`}
+    <span class="att-meta">
+      <span class="att-name">${esc(a.name)}</span>
+      ${a.uploading ? '<span class="att-status">保存中…</span>' : (!a.isImage && a.size > 0 ? `<span class="att-size">${esc(formatBytesPanel(a.size))}</span>` : '')}
+    </span>
+    <button type="button" class="att-remove" data-act="remove-attach" data-attach-scope="${esc(scope)}" data-attach-key="${esc(key)}" data-attach-id="${esc(a.id)}" aria-label="移除附件 ${esc(a.name)}" title="移除附件">×</button>
+  </div>`).join('');
+  return `<div class="att-area">
+    ${items.length ? `<div class="att-strip" role="list" aria-label="已添加附件">${chips}</div>` : ''}
+    ${err ? `<div class="att-err" role="alert"><span>${esc(err)}</span><button type="button" class="att-err-close" data-act="dismiss-attach-err" data-attach-scope="${esc(scope)}" data-attach-key="${esc(key)}" aria-label="关闭提示">×</button></div>` : ''}
+  </div>`;
+}
+function renderAttButton(scope, key, disabled) {
+  return `<button type="button" class="att-btn" data-act="pick-attach" data-attach-scope="${esc(scope)}" data-attach-key="${esc(key)}" title="添加附件（支持 Ctrl+V 粘贴截图或拖入文件）" aria-label="添加附件" ${disabled ? 'disabled' : ''}><span aria-hidden="true">📎</span></button><input type="file" multiple data-attach-file="${esc(scope)}" data-attach-key="${esc(key)}" style="display:none">`;
+}
+async function uploadPanelFiles(scope, key, fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const store = attStore(scope);
+  const errKey = attErrKey(scope, key);
+  delete ui.attachErrors[errKey];
+  for (const file of files) {
+    const id = 'patt-' + (nextPanelAttId++);
+    const localPath = typeof file.path === 'string' && file.path.trim() ? file.path.trim() : '';
+    const mimeType = file.type || '';
+    const isImage = mimeType.toLowerCase().startsWith('image/') || PANEL_IMAGE_EXT_RE.test(file.name || '');
+    const ext = mimeType === 'image/jpeg' ? '.jpg' : mimeType === 'image/webp' ? '.webp' : mimeType === 'image/gif' ? '.gif' : mimeType.startsWith('image/') ? '.png' : '';
+    const name = (file.name && file.name.trim()) ? file.name.trim() : ((mimeType.startsWith('image/') ? 'screenshot' : 'attachment') + ext);
+    if (!localPath && (file.size || 0) > MAX_PANEL_UPLOAD_BYTES) {
+      const mb = ((file.size || 0) / (1024 * 1024)).toFixed(1);
+      ui.attachErrors[errKey] = name + ' 超过 25 MB 上限（当前 ' + mb + ' MB），请改用本地路径或压缩后重试';
+      render();
+      continue;
+    }
+    let previewUrl = '';
+    if (isImage && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      try { previewUrl = URL.createObjectURL(file); } catch {}
+    }
+    store[key] = [...(store[key] || []), { id, name, path: '', mimeType, size: file.size || 0, isImage, previewUrl, uploading: true }];
+    render();
+    try {
+      const payload = localPath
+        ? { localPath, name, mimeType: mimeType || undefined }
+        : { dataBase64: await readPanelFileBase64(file), name, mimeType: mimeType || undefined };
+      const saved = await request('attachments.save', payload);
+      store[key] = (store[key] || []).map(a => a.id === id ? {
+        id, name: saved.name, path: saved.path, mimeType: saved.mimeType, size: saved.size, isImage: saved.isImage, previewUrl: a.previewUrl, uploading: false
+      } : a);
+    } catch (err) {
+      revokeAttUrl(previewUrl);
+      const next = (store[key] || []).filter(a => a.id !== id);
+      if (next.length) store[key] = next;
+      else delete store[key];
+      ui.attachErrors[errKey] = err && err.message ? err.message : '附件保存失败，请重试';
+    }
+    render();
+  }
+}
+
 function submitDraft(num, key, rawText) {
   const c = findCard(num);
   const text = String(rawText != null ? rawText : (ui.drafts[key] || '')).trim();
-  if (!c || !text || ui.busy) return;
+  const attachments = readyAtts('queue', key);
+  if (!c || ui.busy || isAttUploading('queue', key) || (!text && !attachments.length)) return;
   void runAction(async () => {
     const upd = await request('queue.respond', {
       itemNumber: c.number, botName: c.botName, decisionId: c.decisionId, eventId: c.eventId, projectName: c.projectName, itemTitle: c.title,
-      chatId: c.chatId, responseText: text
+      chatId: c.chatId, responseText: text, ...(attachments.length ? { attachments } : {})
     });
     delete ui.drafts[key];
+    clearAtts('queue', key);
     await acceptUpdate(upd);
     showNotice(c.source === 'kernel' ? '已答复内核决策卡' : c.kind === 'grill' ? '已补充，正在继续盘点…' : '已发送');
   });
@@ -1980,10 +2279,14 @@ function renderProjectRow(p, isArchived) {
         </div>`;
 
     const addTaskRow = adding
-      ? `<div class="kv-row"><div class="kv-k">新派活</div><div class="kv-v"><div class="inline-form">
-          <input class="inline-inp" data-task-input="${esc(key)}" value="${esc(ui.taskDraft)}" placeholder="一句话描述要做的事，回车入队…" ${ui.busy ? 'disabled' : ''}>
-          <button class="btn solid xs" data-act="submit-task" data-proj="${esc(key)}" ${ui.busy || !ui.taskDraft.trim() ? 'disabled' : ''}>入队</button>
-          <button class="btn ghost xs" data-act="cancel-task">取消</button>
+      ? `<div class="kv-row"><div class="kv-k">新派活</div><div class="kv-v"><div class="inline-composer" data-attach-scope="task" data-attach-key="${esc(key)}">
+          ${renderAttPreview('task', key)}
+          <div class="inline-form">
+            ${renderAttButton('task', key, ui.busy)}
+            <input class="inline-inp" data-task-input="${esc(key)}" value="${esc(ui.taskDraft)}" placeholder="一句话描述任务，或 Ctrl+V 粘图/拖入文件，回车入队…" ${ui.busy ? 'disabled' : ''}>
+            <button class="btn solid xs" data-act="submit-task" data-proj="${esc(key)}" ${ui.busy || isAttUploading('task', key) || (!ui.taskDraft.trim() && !readyAtts('task', key).length) ? 'disabled' : ''}>${isAttUploading('task', key) ? '保存中…' : '入队'}</button>
+            <button class="btn ghost xs" data-act="cancel-task" data-proj="${esc(key)}">取消</button>
+          </div>
         </div></div></div>` : '';
 
     const runningBlock = (p.runningItems.length || p.activeWorkers.length)
@@ -2292,13 +2595,15 @@ function renderQueueView(s) {
       </div>
       ${reworkGuideHtml}
       <div class="opt-list">${optsHtml}${notDoneRow}</div>
-      <div class="composer">
+      <div class="composer" data-attach-scope="queue" data-attach-key="${esc(key)}">
+        ${renderAttPreview('queue', key)}
         <textarea class="composer-inp" id="queue-composer" rows="1" data-draft="${esc(key)}" data-num="${cur.number}" placeholder="${esc(placeholder)}" ${ui.busy ? 'disabled' : ''}>${esc(draft)}</textarea>
         <div class="composer-foot">
-          <div>
+          <div class="composer-foot-l">
+            ${renderAttButton('queue', key, ui.busy)}
             ${canGrill ? `<button class="btn ghost xs" data-act="grill-item" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>${SPARK}<span>拿不准？Grill me 帮我想清楚</span></button>` : ''}
           </div>
-          <button class="btn solid xs" id="queue-send-btn" data-act="send-draft" data-num="${cur.number}" data-key="${esc(key)}" ${ui.busy || !draft.trim() ? 'disabled' : ''}>发送 ↵</button>
+          <button class="btn solid xs" id="queue-send-btn" data-act="send-draft" data-num="${cur.number}" data-key="${esc(key)}" ${ui.busy || isAttUploading('queue', key) || (!draft.trim() && !readyAtts('queue', key).length) ? 'disabled' : ''}>${isAttUploading('queue', key) ? '附件保存中…' : '发送 ↵'}</button>
         </div>
       </div>
       ${disclosuresHtml}`;
@@ -3292,6 +3597,16 @@ document.addEventListener('click', (e) => {
       void runAction(async () => {
         await acceptUpdate(await request('queue.cancelGrill', { itemNumber: c.number, botName: c.botName, decisionId: c.decisionId }));
       });
+    } else if (act === 'pick-attach') {
+      const scope = actBtn.dataset.attachScope;
+      const key = actBtn.dataset.attachKey;
+      const input = document.querySelector(`[data-attach-file="${CSS.escape(scope)}"][data-attach-key="${CSS.escape(key)}"]`);
+      if (input) input.click();
+    } else if (act === 'remove-attach') {
+      removeAtt(actBtn.dataset.attachScope, actBtn.dataset.attachKey, actBtn.dataset.attachId);
+    } else if (act === 'dismiss-attach-err') {
+      delete ui.attachErrors[attErrKey(actBtn.dataset.attachScope, actBtn.dataset.attachKey)];
+      render();
     } else if (act === 'start-task') {
       ui.addingTaskFor = actBtn.dataset.proj;
       ui.taskDraft = '';
@@ -3300,19 +3615,24 @@ document.addEventListener('click', (e) => {
       const inp = document.querySelector(`[data-task-input="${CSS.escape(ui.addingTaskFor)}"]`);
       if (inp) inp.focus();
     } else if (act === 'cancel-task') {
+      if (actBtn.dataset.proj) clearAtts('task', actBtn.dataset.proj);
       ui.addingTaskFor = null;
       ui.taskDraft = '';
       render();
     } else if (act === 'submit-task') {
-      const p = findProject(actBtn.dataset.proj);
+      const projKey = actBtn.dataset.proj;
+      const p = findProject(projKey);
       const text = ui.taskDraft.trim();
-      if (!p || !text) return;
+      const attachments = readyAtts('task', projKey);
+      if (!p || isAttUploading('task', projKey) || (!text && !attachments.length)) return;
       void runAction(async () => {
         const res = await request('queue.addTask', {
-          projectName: p.name, projectId: p.projectId, source: p.source, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId, taskText: text
+          projectName: p.name, projectId: p.projectId, source: p.source, repoName: p.repos[0] && p.repos[0].name, chatId: p.primaryChatId, taskText: text,
+          ...(attachments.length ? { attachments } : {})
         });
         ui.addingTaskFor = null;
         ui.taskDraft = '';
+        clearAtts('task', projKey);
         showNotice(res.message);
       });
     } else if (act === 'grill-proj') {
@@ -3456,14 +3776,65 @@ document.addEventListener('input', (e) => {
     ui.drafts[t.dataset.draft] = t.value;
     autosize(t);
     const btn = document.getElementById('queue-send-btn');
-    if (btn) btn.disabled = ui.busy || !t.value.trim();
+    if (btn) btn.disabled = ui.busy || isAttUploading('queue', t.dataset.draft) || (!t.value.trim() && !readyAtts('queue', t.dataset.draft).length);
   } else if (t.dataset.stageInput) {
     ui.stageDraft = t.value;
   } else if (t.dataset.taskInput) {
     ui.taskDraft = t.value;
     const btn = document.querySelector(`[data-act="submit-task"][data-proj="${CSS.escape(t.dataset.taskInput)}"]`);
-    if (btn) btn.disabled = ui.busy || !t.value.trim();
+    if (btn) btn.disabled = ui.busy || isAttUploading('task', t.dataset.taskInput) || (!t.value.trim() && !readyAtts('task', t.dataset.taskInput).length);
   }
+});
+
+document.addEventListener('change', (e) => {
+  const t = e.target;
+  if (t && t.dataset && t.dataset.attachFile) {
+    const scope = t.dataset.attachFile;
+    const key = t.dataset.attachKey;
+    const files = t.files ? Array.from(t.files) : [];
+    t.value = '';
+    if (files.length) void uploadPanelFiles(scope, key, files);
+  }
+});
+
+document.addEventListener('paste', (e) => {
+  const t = e.target;
+  if (!t || !t.dataset) return;
+  const scope = t.dataset.draft ? 'queue' : t.dataset.taskInput ? 'task' : '';
+  if (!scope) return;
+  const key = scope === 'queue' ? t.dataset.draft : t.dataset.taskInput;
+  const files = extractPanelClipboardFiles(e.clipboardData);
+  if (!files.length) return;
+  e.preventDefault();
+  void uploadPanelFiles(scope, key, files);
+});
+
+document.addEventListener('dragover', (e) => {
+  const box = e.target && typeof e.target.closest === 'function' ? e.target.closest('[data-attach-scope]') : null;
+  if (!box) return;
+  const types = e.dataTransfer && e.dataTransfer.types ? Array.from(e.dataTransfer.types) : [];
+  if (types.length && !types.includes('Files')) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  box.classList.add('is-dragover');
+});
+
+document.addEventListener('dragleave', (e) => {
+  const box = e.target && typeof e.target.closest === 'function' ? e.target.closest('[data-attach-scope]') : null;
+  if (!box) return;
+  if (e.relatedTarget && typeof box.contains === 'function' && box.contains(e.relatedTarget)) return;
+  box.classList.remove('is-dragover');
+});
+
+document.addEventListener('drop', (e) => {
+  const box = e.target && typeof e.target.closest === 'function' ? e.target.closest('[data-attach-scope]') : null;
+  if (!box) return;
+  box.classList.remove('is-dragover');
+  const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+  if (!files.length) return;
+  e.preventDefault();
+  e.stopPropagation();
+  void uploadPanelFiles(box.dataset.attachScope, box.dataset.attachKey, files);
 });
 
 const SHIFT_DIGITS = { '!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9' };

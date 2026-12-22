@@ -1,5 +1,6 @@
 import { TokenMonitor } from './token-monitor'
 import { WorkbenchView } from './workbench'
+import { AttachButton, AttachmentPreview, useAttachments } from './attachment-ui'
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Background, Controls, Handle, MiniMap, Position, ReactFlow, useNodesState,
@@ -8,7 +9,7 @@ import '@xyflow/react/dist/style.css'
 import './canvas.css'
 import { executionLabel, health, reportingFault } from './canvas-health'
 import type {
-  CanvasAction, CanvasCancelTaskResult, CanvasCheckItem, CanvasOpenQueueRequest, CanvasPolicy, CanvasPolicyPatch,
+  AttachmentInput, CanvasAction, CanvasCancelTaskResult, CanvasCheckItem, CanvasOpenQueueRequest, CanvasPolicy, CanvasPolicyPatch,
   CanvasPolicyResponse, CanvasProject, CanvasProjectRulesResult, CanvasSource, CanvasStageItem,
   CanvasState, CanvasTask, CanvasTaskArtifactsResult, CanvasTaskLogsResult, CanvasTaskSignal, CanvasTaskSignalsResult,
   CanvasTaskUsageResult, CanvasTrustMode, SchedulerLimits, VerifyProfile, WorkflowMode
@@ -1156,6 +1157,7 @@ function DispatchModal({
   const [prompt, setPrompt] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
+  const att = useAttachments()
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1170,7 +1172,9 @@ function DispatchModal({
   const parsedTasks = useMemo(() => parseBatchLines(listText), [listText])
   const curConc = selected?.maxConcurrency ?? 1
   const concValues = curConc > 3 ? [1, 2, 3, curConc] : [1, 2, 3]
-  const canSubmit = Boolean(selected) && !submitting && (mode === 'list' ? parsedTasks.length > 0 : prompt.trim().length > 0)
+  const hasAttachments = att.readyAttachments.length > 0
+  const canSubmit = Boolean(selected) && !submitting && !att.uploading &&
+    (mode === 'list' ? (parsedTasks.length > 0 || hasAttachments) : (prompt.trim().length > 0 || hasAttachments))
 
   const submit = async () => {
     if (!canSubmit || !selected) return
@@ -1179,6 +1183,7 @@ function DispatchModal({
     try {
       const verifyProfile: VerifyProfile = workflowMode === 'v0_direct' ? 'fast' : 'standard'
       const trimmedJoin = joinTaskTitle.trim()
+      const attachments = hasAttachments ? att.readyAttachments : undefined
       const res = await rpc.request('canvas.batchDispatch', mode === 'list'
         ? {
             projectId: selected.id,
@@ -1189,10 +1194,17 @@ function DispatchModal({
             verifyProfile,
             workflowMode,
             ...(isAdhocTarget ? { workspaceKind: 'scratch' as const } : {}),
-            ...(trimmedJoin ? { joinTaskTitle: trimmedJoin } : {})
+            ...(trimmedJoin ? { joinTaskTitle: trimmedJoin } : {}),
+            ...(attachments ? { attachments } : {})
           }
-        : { projectId: selected.id, mode: 'request', prompt: prompt.trim() }
+        : {
+            projectId: selected.id,
+            mode: 'request',
+            prompt: prompt.trim(),
+            ...(attachments ? { attachments } : {})
+          }
       )
+      att.clear()
       onDispatched(res.message)
       onClose()
     } catch (err) {
@@ -1257,8 +1269,15 @@ function DispatchModal({
 
         {mode === 'list' ? (
           <>
-            <div className="fieldRow">
-              <label className="fieldLabel" htmlFor="dispatch-lines">每行一条任务（支持「标题」或「标题 | 目标说明」）</label>
+            <div
+              className={'fieldRow attComposer' + (att.dragging ? ' isDragOver' : '')}
+              onPaste={att.handlePaste}
+              onDragOver={att.handleDragOver}
+              onDragLeave={att.handleDragLeave}
+              onDrop={att.handleDrop}
+            >
+              <label className="fieldLabel" htmlFor="dispatch-lines">每行一条任务（支持「标题」或「标题 | 目标说明」，支持粘图/拖入附件）</label>
+              <AttachmentPreview items={att.items} error={att.error} onRemove={att.remove} onDismissError={att.clearError} />
               <textarea
                 id="dispatch-lines"
                 className="modalTextarea"
@@ -1268,6 +1287,11 @@ function DispatchModal({
                 onChange={e => setListText(e.target.value)}
                 placeholder={'补齐登录页表单校验 | 覆盖空值、手机号与验证码错误态\n优化导出按钮加载反馈\n补齐订单状态流转单测'}
               />
+              <div className="attToolbarRow">
+                <AttachButton disabled={submitting} onClick={att.openPicker} />
+                <input {...att.fileInputProps} />
+                <span className="attHint">{att.uploading ? '正在保存附件…' : '支持 Ctrl+V 粘贴截图或拖拽文件到此处（可仅发附件）'}</span>
+              </div>
             </div>
 
             <div className="dispatchOptions">
@@ -1323,8 +1347,15 @@ function DispatchModal({
             </div>
           </>
         ) : (
-          <div className="fieldRow">
-            <label className="fieldLabel" htmlFor="dispatch-prompt">输入完整需求，交给内核规划师自动拆解并行单</label>
+          <div
+            className={'fieldRow attComposer' + (att.dragging ? ' isDragOver' : '')}
+            onPaste={att.handlePaste}
+            onDragOver={att.handleDragOver}
+            onDragLeave={att.handleDragLeave}
+            onDrop={att.handleDrop}
+          >
+            <label className="fieldLabel" htmlFor="dispatch-prompt">输入完整需求或直接附截图/文档，交给内核规划师自动拆解并行单</label>
+            <AttachmentPreview items={att.items} error={att.error} onRemove={att.remove} onDismissError={att.clearError} />
             <textarea
               id="dispatch-prompt"
               className="modalTextarea"
@@ -1334,6 +1365,11 @@ function DispatchModal({
               onChange={e => setPrompt(e.target.value)}
               placeholder="描述本次要完成的业务目标、关键页面/接口与验收要求，内核规划师会自动拆成可并行执行的子任务并入队…"
             />
+            <div className="attToolbarRow">
+              <AttachButton disabled={submitting} onClick={att.openPicker} />
+              <input {...att.fileInputProps} />
+              <span className="attHint">{att.uploading ? '正在保存附件…' : '支持 Ctrl+V 粘贴截图或拖拽文件到此处（可仅发附件）'}</span>
+            </div>
           </div>
         )}
 
@@ -1344,14 +1380,16 @@ function DispatchModal({
         <span className="modalHint">
           {mode === 'list'
             ? (parsedTasks.length > 0
-                ? `将入队 ${parsedTasks.length} 条${sequential ? '串行' : '并行'}任务${joinTaskTitle.trim() ? ' + 1 条汇聚任务' : ''}`
-                : '请输入至少一条任务')
-            : '提交后由内核规划师自动拆单并唤醒调度'}
+                ? `将入队 ${parsedTasks.length} 条${sequential ? '串行' : '并行'}任务${joinTaskTitle.trim() ? ' + 1 条汇聚任务' : ''}${hasAttachments ? ` · 附 ${att.readyAttachments.length} 个附件` : ''}`
+                : hasAttachments
+                  ? `将基于 ${att.readyAttachments.length} 个附件创建任务`
+                  : '请输入至少一条任务或添加附件')
+            : hasAttachments ? `已附 ${att.readyAttachments.length} 个附件，提交后由规划师自动拆单` : '提交后由内核规划师自动拆单并唤醒调度'}
         </span>
         <div className="modalBtns">
           <button type="button" disabled={submitting} onClick={onClose}>取消</button>
           <button type="button" className="modalPrimary" disabled={!canSubmit} onClick={() => void submit()}>
-            {submitting ? '正在提交…' : mode === 'list' ? (joinTaskTitle.trim() && !sequential ? '扇出并汇聚入队' : '批量入队') : '提交拆单'}
+            {submitting ? '正在提交…' : att.uploading ? '附件保存中…' : mode === 'list' ? (joinTaskTitle.trim() && !sequential ? '扇出并汇聚入队' : '批量入队') : '提交拆单'}
           </button>
         </div>
       </div>
@@ -1663,6 +1701,228 @@ function StageStripCompact({ timings }: { timings: CanvasStageItem[] }) {
   )
 }
 
+function SteerComposer({
+  task,
+  variant,
+  online,
+  busy,
+  reachable,
+  onSubmit
+}: {
+  task: CanvasTask
+  variant: 'verify' | 'running' | 'idle'
+  online: boolean
+  busy: boolean
+  reachable: boolean
+  onSubmit: (
+    task: CanvasTask,
+    text: string,
+    mode: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify',
+    opts: { interrupt?: boolean; interruptVerify?: boolean; saveAsRule?: boolean; attachments?: AttachmentInput[] }
+  ) => Promise<boolean>
+}) {
+  const [text, setText] = useState('')
+  const [interrupt, setInterrupt] = useState(false)
+  const [stopVerify, setStopVerify] = useState(false)
+  const [saveAsRule, setSaveAsRule] = useState(false)
+  const att = useAttachments()
+  const isKernel = !task.source || task.source === 'kernel'
+  const hasPayload = text.trim().length > 0 || att.readyAttachments.length > 0
+
+  const send = async (mode: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify', interruptVerify = false) => {
+    if (busy || att.uploading) return
+    const ok = await onSubmit(task, text.trim(), mode, {
+      interrupt: mode === 'steer' || interrupt,
+      interruptVerify,
+      saveAsRule: isKernel && saveAsRule,
+      attachments: att.readyAttachments.length ? att.readyAttachments : undefined
+    })
+    if (ok && mode !== 'clear_rework_guide') {
+      setText('')
+      att.clear()
+      if (interruptVerify) setStopVerify(false)
+      if (saveAsRule) setSaveAsRule(false)
+    }
+  }
+
+  if (variant === 'verify') {
+    const canSend = !busy && !att.uploading && ((stopVerify && online) || (!stopVerify && hasPayload))
+    return (
+      <div
+        className={'verifySteerBox attComposer' + (att.dragging ? ' isDragOver' : '')}
+        onPaste={att.handlePaste}
+        onDragOver={att.handleDragOver}
+        onDragLeave={att.handleDragLeave}
+        onDrop={att.handleDrop}
+      >
+        <div className="verifySteerHead">
+          <strong>当前处于{task.status === 'reviewing' ? '跨模型审查' : '自动验货'}阶段：</strong>
+          <span>默认挂入下轮返工；勾选「⚡ 立刻停验重改」可立即中止本轮验货并置顶返工。</span>
+        </div>
+        {task.reworkGuide && (
+          <div className="reworkBanner">
+            <span><strong>已挂指引：</strong>{task.reworkGuide.text}</span>
+            <button
+              type="button"
+              className="btnXs"
+              disabled={busy}
+              onClick={() => void send('clear_rework_guide')}
+            >清除</button>
+          </div>
+        )}
+        <AttachmentPreview items={att.items} error={att.error} onRemove={att.remove} onDismissError={att.clearError} />
+        <div className="steerRow">
+          <AttachButton disabled={busy} onClick={att.openPicker} />
+          <input {...att.fileInputProps} />
+          <input
+            type="text"
+            className="steerInput"
+            value={text}
+            disabled={busy}
+            onChange={e => setText(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSend) {
+                e.preventDefault()
+                void send(stopVerify ? 'steer' : 'rework_guide', stopVerify)
+              }
+            }}
+            placeholder={stopVerify
+              ? '填写停验返工指令，或粘图/拖入附件（可留空直接停验）…'
+              : '输入下轮返工指引，或粘贴截图/拖入文件…'}
+          />
+          <label className="modeToggle">
+            <input
+              type="checkbox"
+              checked={stopVerify}
+              disabled={busy || !online}
+              onChange={e => setStopVerify(e.target.checked)}
+            />
+            <span>⚡ 立刻停验重改</span>
+          </label>
+          <label className="modeToggle" title="发送后同步沉淀为本项目短规则，供后续任务自动参考">
+            <input
+              type="checkbox"
+              checked={saveAsRule}
+              disabled={busy || !online}
+              onChange={e => setSaveAsRule(e.target.checked)}
+            />
+            <span>同时沉淀为项目短规则</span>
+          </label>
+          <button
+            type="button"
+            className={stopVerify ? 'dangerSolidSm btnVerifyStop' : 'btnPrimary'}
+            disabled={!canSend}
+            onClick={() => void send(stopVerify ? 'steer' : 'rework_guide', stopVerify)}
+          >
+            {busy
+              ? (stopVerify ? '正在停验…' : '保存中…')
+              : att.uploading ? '附件保存中…'
+              : stopVerify ? '⚡ 立刻停验并返工' : '挂为下轮返工指引'}
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  if (variant === 'idle') {
+    const canSend = !busy && !att.uploading && hasPayload
+    return (
+      <div
+        className={'attComposer' + (att.dragging ? ' isDragOver' : '')}
+        onPaste={att.handlePaste}
+        onDragOver={att.handleDragOver}
+        onDragLeave={att.handleDragLeave}
+        onDrop={att.handleDrop}
+      >
+        <AttachmentPreview items={att.items} error={att.error} onRemove={att.remove} onDismissError={att.clearError} />
+        <div className="steerRow">
+          <AttachButton disabled={busy} onClick={att.openPicker} />
+          <input {...att.fileInputProps} />
+          <input
+            type="text"
+            className="steerInput"
+            value={text}
+            disabled={busy}
+            onChange={e => setText(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSend) {
+                e.preventDefault()
+                void send('steer', false)
+              }
+            }}
+            placeholder="直接给这个空闲临时会话追发指令、粘贴截图或拖入文件…"
+          />
+          <button
+            type="button"
+            className="btnPrimary"
+            disabled={!canSend}
+            onClick={() => void send('steer', false)}
+          >{busy ? '发送中…' : att.uploading ? '附件保存中…' : '发送消息'}</button>
+        </div>
+      </div>
+    )
+  }
+
+  const canSend = reachable && !busy && !att.uploading && hasPayload
+  return (
+    <div
+      className={'attComposer' + (att.dragging ? ' isDragOver' : '')}
+      onPaste={att.handlePaste}
+      onDragOver={att.handleDragOver}
+      onDragLeave={att.handleDragLeave}
+      onDrop={att.handleDrop}
+    >
+      <AttachmentPreview items={att.items} error={att.error} onRemove={att.remove} onDismissError={att.clearError} />
+      <div className="steerRow">
+        <AttachButton disabled={!reachable || busy} onClick={att.openPicker} />
+        <input {...att.fileInputProps} />
+        <input
+          type="text"
+          className="steerInput"
+          value={text}
+          disabled={!reachable || busy}
+          onChange={e => setText(e.target.value)}
+          onKeyDown={e => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSend) {
+              e.preventDefault()
+              void send(interrupt ? 'steer' : 'follow_up', false)
+            }
+          }}
+          placeholder={reachable
+            ? '给当前执行端发纠偏指令，或粘贴截图/拖入文件…'
+            : '当前任务无活跃派发/终端句柄，暂不可直接 Steer'}
+        />
+        <label className={'modeToggle' + (!reachable ? ' disabled' : '')}>
+          <input
+            type="checkbox"
+            checked={interrupt}
+            disabled={!reachable || busy}
+            onChange={e => setInterrupt(e.target.checked)}
+          />
+          <span>⚡ 立刻打断改向</span>
+        </label>
+        {isKernel && (
+          <label className={'modeToggle' + (!reachable ? ' disabled' : '')} title="发送后同步沉淀为本项目短规则，供后续任务自动参考">
+            <input
+              type="checkbox"
+              checked={saveAsRule}
+              disabled={!reachable || busy || !online}
+              onChange={e => setSaveAsRule(e.target.checked)}
+            />
+            <span>同时沉淀为项目短规则</span>
+          </label>
+        )}
+        <button
+          type="button"
+          className="btnPrimary"
+          disabled={!canSend}
+          onClick={() => void send(interrupt ? 'steer' : 'follow_up', false)}
+        >{busy ? '发送中…' : att.uploading ? '附件保存中…' : interrupt ? '打断并 Steer' : '温和插话 Steer'}</button>
+      </div>
+    </div>
+  )
+}
+
 function SingleProjectCockpit({
   project,
   online,
@@ -1703,8 +1963,8 @@ function SingleProjectCockpit({
   onAct: (action: Operation, opts?: { decisionReq?: CanvasOpenQueueRequest; reason?: string; targetTask?: CanvasTask }) => void
   onForceCancel: (task: CanvasTask, reason?: string) => Promise<void>
   onPinToTop: (task: CanvasTask) => Promise<void>
-  onQuickAdd: (projectId: string, title: string, verifyProfile: VerifyProfile) => Promise<void>
-  onSteer: (taskId: string, text: string, opts: { interrupt?: boolean; interruptVerify?: boolean; saveAsRule?: boolean; projectId?: string; mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' }) => Promise<void>
+  onQuickAdd: (projectId: string, title: string, verifyProfile: VerifyProfile, attachments?: AttachmentInput[]) => Promise<void>
+  onSteer: (taskId: string, text: string, opts: { interrupt?: boolean; interruptVerify?: boolean; saveAsRule?: boolean; projectId?: string; mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify'; attachments?: AttachmentInput[] }) => Promise<boolean>
   onFetchLogs: (task: CanvasTask) => Promise<CanvasTaskLogsResult>
   notify: (msg: string) => void
 }) {
@@ -1712,11 +1972,8 @@ function SingleProjectCockpit({
   const [quickTitle, setQuickTitle] = useState('')
   const [quickProfile, setQuickProfile] = useState<VerifyProfile>('standard')
   const [quickBusy, setQuickBusy] = useState(false)
+  const quickAtt = useAttachments()
 
-  const [steerInputs, setSteerInputs] = useState<Record<string, string>>({})
-  const [interruptMap, setInterruptMap] = useState<Record<string, boolean>>({})
-  const [interruptVerifyMap, setInterruptVerifyMap] = useState<Record<string, boolean>>({})
-  const [saveRuleMap, setSaveRuleMap] = useState<Record<string, boolean>>({})
   const [steerBusy, setSteerBusy] = useState<Record<string, boolean>>({})
   const [logsState, setLogsState] = useState<Record<string, { open: boolean; loading: boolean; data?: CanvasTaskLogsResult }>>({})
   const [cancelConfirmId, setCancelConfirmId] = useState<string>('')
@@ -1724,6 +1981,7 @@ function SingleProjectCockpit({
 
   useEffect(() => {
     setQuickOpen(false)
+    quickAtt.clear()
     setCancelConfirmId('')
     setCollisionsExpanded(false)
   }, [project.id])
@@ -1743,13 +2001,15 @@ function SingleProjectCockpit({
   const curConc = project.maxConcurrency ?? 1
   const concOptions = curConc > 3 ? [1, 2, 3, curConc] : [1, 2, 3]
   const concDisabled = !online || (kernelId ? Boolean(concurrencyBusy[kernelId]) : true)
+  const canQuickAdd = Boolean(kernelId) && !quickBusy && !quickAtt.uploading && (quickTitle.trim().length > 0 || quickAtt.readyAttachments.length > 0)
 
   const submitQuickAdd = async () => {
-    if (!kernelId || !quickTitle.trim() || quickBusy) return
+    if (!canQuickAdd || !kernelId) return
     setQuickBusy(true)
     try {
-      await onQuickAdd(kernelId, quickTitle.trim(), quickProfile)
+      await onQuickAdd(kernelId, quickTitle.trim(), quickProfile, quickAtt.readyAttachments.length ? quickAtt.readyAttachments : undefined)
       setQuickTitle('')
+      quickAtt.clear()
       setQuickOpen(false)
     } finally {
       setQuickBusy(false)
@@ -1776,34 +2036,26 @@ function SingleProjectCockpit({
 
   const submitSteer = async (
     t: CanvasTask,
+    text: string,
     mode: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' = 'follow_up',
-    interruptVerify = false
-  ) => {
-    if (steerBusy[t.id]) return
-    const text = (steerInputs[t.id] || '').trim()
-    if (!interruptVerify && mode !== 'clear_rework_guide' && mode !== 'stop_verify' && !text) {
-      notify('请先输入纠偏或指引内容')
-      return
+    opts: { interrupt?: boolean; interruptVerify?: boolean; saveAsRule?: boolean; attachments?: AttachmentInput[] } = {}
+  ): Promise<boolean> => {
+    if (steerBusy[t.id]) return false
+    const hasPayload = Boolean(text) || Boolean(opts.attachments?.length)
+    if (!opts.interruptVerify && mode !== 'clear_rework_guide' && mode !== 'stop_verify' && !hasPayload) {
+      notify('请先输入纠偏内容或添加附件')
+      return false
     }
     setSteerBusy(prev => ({ ...prev, [t.id]: true }))
     try {
-      const saveAsRule = (!t.source || t.source === 'kernel') && Boolean(saveRuleMap[t.id])
-      await onSteer(t.id, text, {
-        interrupt: mode === 'steer' || Boolean(interruptMap[t.id]),
-        interruptVerify,
-        saveAsRule,
+      return await onSteer(t.id, text, {
+        interrupt: mode === 'steer' || Boolean(opts.interrupt),
+        interruptVerify: opts.interruptVerify,
+        saveAsRule: opts.saveAsRule,
         projectId: t.projectId,
-        mode
+        mode,
+        ...(opts.attachments?.length ? { attachments: opts.attachments } : {})
       })
-      if (mode !== 'clear_rework_guide') {
-        setSteerInputs(prev => ({ ...prev, [t.id]: '' }))
-      }
-      if (interruptVerify) {
-        setInterruptVerifyMap(prev => ({ ...prev, [t.id]: false }))
-      }
-      if (saveAsRule) {
-        setSaveRuleMap(prev => ({ ...prev, [t.id]: false }))
-      }
     } finally {
       setSteerBusy(prev => {
         const next = { ...prev }
@@ -1818,14 +2070,10 @@ function SingleProjectCockpit({
     const inVerifyStage = isVerifyOrReview(t)
     const reachable = canSteerTask(t)
     const isSteerBusy = Boolean(steerBusy[t.id])
-    const interrupt = Boolean(interruptMap[t.id])
-    const stopVerifyChecked = Boolean(interruptVerifyMap[t.id])
     const canStop = canForceCancelTask(t)
     const isCanceling = Boolean(cancelingMap[t.id])
     const receipt = cancelReceipts[t.id]
     const hasCollision = collidedTaskIds.has(t.id)
-    const isKernel = !t.source || t.source === 'kernel'
-    const saveAsRule = Boolean(saveRuleMap[t.id])
 
     return (
       <article key={t.id} className={'activeTaskCard ' + (t.stalled ? 'isStalled' : 'isHealthy') + (hasCollision ? ' isCollided' : '')}>
@@ -1942,114 +2190,14 @@ function SingleProjectCockpit({
         )}
 
         {/* Stage-Adaptive Steer Bar */}
-        {inVerifyStage ? (
-          <div className="verifySteerBox">
-            <div className="verifySteerHead">
-              <strong>当前处于{t.status === 'reviewing' ? '跨模型审查' : '自动验货'}阶段：</strong>
-              <span>默认挂入下轮返工；勾选「⚡ 立刻停验重改」可立即中止本轮验货并置顶返工。</span>
-            </div>
-            {t.reworkGuide && (
-              <div className="reworkBanner">
-                <span><strong>已挂指引：</strong>{t.reworkGuide.text}</span>
-                <button
-                  type="button"
-                  className="btnXs"
-                  disabled={isSteerBusy}
-                  onClick={() => void submitSteer(t, 'clear_rework_guide')}
-                >清除</button>
-              </div>
-            )}
-            <div className="steerRow">
-              <input
-                type="text"
-                className="steerInput"
-                value={steerInputs[t.id] || ''}
-                disabled={isSteerBusy}
-                onChange={e => setSteerInputs(prev => ({ ...prev, [t.id]: e.target.value }))}
-                onKeyDown={e => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                    void submitSteer(t, stopVerifyChecked ? 'steer' : 'rework_guide', stopVerifyChecked)
-                  }
-                }}
-                placeholder={stopVerifyChecked
-                  ? '填写停验返工指令（可留空直接停验并置顶进返工队列）…'
-                  : '输入下轮返工指引（例：若单测失败，优先修空态校验不要改接口签名）…'}
-              />
-              <label className="modeToggle">
-                <input
-                  type="checkbox"
-                  checked={stopVerifyChecked}
-                  disabled={isSteerBusy || !online}
-                  onChange={e => setInterruptVerifyMap(prev => ({ ...prev, [t.id]: e.target.checked }))}
-                />
-                <span>⚡ 立刻停验重改</span>
-              </label>
-              <label className="modeToggle" title="发送后同步沉淀为本项目短规则，供后续任务自动参考">
-                <input
-                  type="checkbox"
-                  checked={saveAsRule}
-                  disabled={isSteerBusy || !online}
-                  onChange={e => setSaveRuleMap(prev => ({ ...prev, [t.id]: e.target.checked }))}
-                />
-                <span>同时沉淀为项目短规则</span>
-              </label>
-              <button
-                type="button"
-                className={stopVerifyChecked ? 'dangerSolidSm btnVerifyStop' : 'btnPrimary'}
-                disabled={isSteerBusy || (!stopVerifyChecked && !(steerInputs[t.id] || '').trim()) || (stopVerifyChecked && !online)}
-                onClick={() => void submitSteer(t, stopVerifyChecked ? 'steer' : 'rework_guide', stopVerifyChecked)}
-              >
-                {isSteerBusy
-                  ? (stopVerifyChecked ? '正在停验…' : '保存中…')
-                  : stopVerifyChecked ? '⚡ 立刻停验并返工' : '挂为下轮返工指引'}
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="steerRow">
-            <input
-              type="text"
-              className="steerInput"
-              value={steerInputs[t.id] || ''}
-              disabled={!reachable || isSteerBusy}
-              onChange={e => setSteerInputs(prev => ({ ...prev, [t.id]: e.target.value }))}
-              onKeyDown={e => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing && reachable) {
-                  void submitSteer(t, interrupt ? 'steer' : 'follow_up', false)
-                }
-              }}
-              placeholder={reachable
-                ? '给当前执行端发一条纠偏指令（默认温和插话，不打断当前步骤）…'
-                : '当前任务无活跃派发/终端句柄，暂不可直接 Steer'}
-            />
-            <label className={'modeToggle' + (!reachable ? ' disabled' : '')}>
-              <input
-                type="checkbox"
-                checked={interrupt}
-                disabled={!reachable || isSteerBusy}
-                onChange={e => setInterruptMap(prev => ({ ...prev, [t.id]: e.target.checked }))}
-              />
-              <span>⚡ 立刻打断改向</span>
-            </label>
-            {isKernel && (
-              <label className={'modeToggle' + (!reachable ? ' disabled' : '')} title="发送后同步沉淀为本项目短规则，供后续任务自动参考">
-                <input
-                  type="checkbox"
-                  checked={saveAsRule}
-                  disabled={!reachable || isSteerBusy || !online}
-                  onChange={e => setSaveRuleMap(prev => ({ ...prev, [t.id]: e.target.checked }))}
-                />
-                <span>同时沉淀为项目短规则</span>
-              </label>
-            )}
-            <button
-              type="button"
-              className="btnPrimary"
-              disabled={!reachable || isSteerBusy || !(steerInputs[t.id] || '').trim()}
-              onClick={() => void submitSteer(t, interrupt ? 'steer' : 'follow_up', false)}
-            >{isSteerBusy ? '发送中…' : interrupt ? '打断并 Steer' : '温和插话 Steer'}</button>
-          </div>
-        )}
+        <SteerComposer
+          task={t}
+          variant={inVerifyStage ? 'verify' : 'running'}
+          online={online}
+          busy={isSteerBusy}
+          reachable={reachable}
+          onSubmit={submitSteer}
+        />
       </article>
     )
   }
@@ -2162,28 +2310,39 @@ function SingleProjectCockpit({
 
       {/* Inline Quick-Add Adhoc Task Bar */}
       {quickOpen && kernelId && (
-        <div className="quickAddBar">
-          <input
-            type="text"
-            className="steerInput"
-            value={quickTitle}
-            disabled={quickBusy}
-            onChange={e => setQuickTitle(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submitQuickAdd() }}
-            placeholder="输入临时插队任务（自动设高优先级排入队头，如：把登录页报错文案统一改成中文）…"
-          />
-          <div className="pillSwitch" role="group" aria-label="验证档位">
-            <button type="button" aria-pressed={quickProfile === 'standard'} disabled={quickBusy} onClick={() => setQuickProfile('standard')}>
-              标准重甲
+        <div
+          className={'quickAddBar attComposer' + (quickAtt.dragging ? ' isDragOver' : '')}
+          onPaste={quickAtt.handlePaste}
+          onDragOver={quickAtt.handleDragOver}
+          onDragLeave={quickAtt.handleDragLeave}
+          onDrop={quickAtt.handleDrop}
+        >
+          <AttachmentPreview items={quickAtt.items} error={quickAtt.error} onRemove={quickAtt.remove} onDismissError={quickAtt.clearError} />
+          <div className="attQuickRow">
+            <AttachButton disabled={quickBusy} onClick={quickAtt.openPicker} />
+            <input {...quickAtt.fileInputProps} />
+            <input
+              type="text"
+              className="steerInput"
+              value={quickTitle}
+              disabled={quickBusy}
+              onChange={e => setQuickTitle(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && canQuickAdd) { e.preventDefault(); void submitQuickAdd() } }}
+              placeholder="输入临时插队任务，或粘贴截图/拖入文件…"
+            />
+            <div className="pillSwitch" role="group" aria-label="验证档位">
+              <button type="button" aria-pressed={quickProfile === 'standard'} disabled={quickBusy} onClick={() => setQuickProfile('standard')}>
+                标准重甲
+              </button>
+              <button type="button" aria-pressed={quickProfile === 'fast'} disabled={quickBusy} onClick={() => setQuickProfile('fast')}>
+                轻量快速
+              </button>
+            </div>
+            <button type="button" className="btnPrimary" disabled={!canQuickAdd} onClick={() => void submitQuickAdd()}>
+              {quickBusy ? '插队中…' : quickAtt.uploading ? '附件保存中…' : '插入队头'}
             </button>
-            <button type="button" aria-pressed={quickProfile === 'fast'} disabled={quickBusy} onClick={() => setQuickProfile('fast')}>
-              轻量快速
-            </button>
+            <button type="button" className="btnGhost" disabled={quickBusy} onClick={() => { quickAtt.clear(); setQuickOpen(false) }}>取消</button>
           </div>
-          <button type="button" className="btnPrimary" disabled={quickBusy || !quickTitle.trim()} onClick={() => void submitQuickAdd()}>
-            {quickBusy ? '插队中…' : '插入队头'}
-          </button>
-          <button type="button" className="btnGhost" disabled={quickBusy} onClick={() => setQuickOpen(false)}>取消</button>
         </div>
       )}
 
@@ -2409,23 +2568,14 @@ function SingleProjectCockpit({
                       </div>
                     </div>
                     {reachableSession && (
-                      <div className="steerRow">
-                        <input
-                          type="text"
-                          className="steerInput"
-                          value={steerInputs[t.id] || ''}
-                          disabled={Boolean(steerBusy[t.id])}
-                          onChange={e => setSteerInputs(prev => ({ ...prev, [t.id]: e.target.value }))}
-                          onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submitSteer(t, 'steer', false) }}
-                          placeholder="直接给这个空闲临时会话追发一条指令…"
-                        />
-                        <button
-                          type="button"
-                          className="btnPrimary"
-                          disabled={Boolean(steerBusy[t.id]) || !(steerInputs[t.id] || '').trim()}
-                          onClick={() => void submitSteer(t, 'steer', false)}
-                        >{steerBusy[t.id] ? '发送中…' : '发送消息'}</button>
-                      </div>
+                      <SteerComposer
+                        task={t}
+                        variant="idle"
+                        online={online}
+                        busy={Boolean(steerBusy[t.id])}
+                        reachable={reachableSession}
+                        onSubmit={submitSteer}
+                      />
                     )}
                   </div>
                 )
@@ -2764,9 +2914,15 @@ function App() {
     } finally { setBusy(false) }
   }, [busy, load, task])
 
-  const handleQuickAdd = useCallback(async (projectId: string, title: string, verifyProfile: VerifyProfile) => {
+  const handleQuickAdd = useCallback(async (projectId: string, title: string, verifyProfile: VerifyProfile, attachments?: AttachmentInput[]) => {
     try {
-      const res = await rpc.request('canvas.quickAdd', { projectId, title, verifyProfile, urgent: true })
+      const res = await rpc.request('canvas.quickAdd', {
+        projectId,
+        title,
+        verifyProfile,
+        urgent: true,
+        ...(attachments?.length ? { attachments } : {})
+      })
       notify(res.message)
       await load(true)
     } catch (err) {
@@ -2778,8 +2934,8 @@ function App() {
   const handleSteer = useCallback(async (
     taskId: string,
     text: string,
-    opts: { interrupt?: boolean; interruptVerify?: boolean; saveAsRule?: boolean; projectId?: string; mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify' }
-  ) => {
+    opts: { interrupt?: boolean; interruptVerify?: boolean; saveAsRule?: boolean; projectId?: string; mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify'; attachments?: AttachmentInput[] }
+  ): Promise<boolean> => {
     try {
       const res = await rpc.request('canvas.steerTask', {
         taskId,
@@ -2788,14 +2944,17 @@ function App() {
         interruptVerify: opts.interruptVerify,
         saveAsRule: opts.saveAsRule,
         projectId: opts.projectId,
-        mode: opts.mode
+        mode: opts.mode,
+        ...(opts.attachments?.length ? { attachments: opts.attachments } : {})
       })
       notify(res.message)
       if (opts.mode === 'rework_guide' || opts.mode === 'clear_rework_guide' || opts.interruptVerify || opts.mode === 'stop_verify') {
         await load(true)
       }
+      return true
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Steer 发送失败，请核对执行通道')
+      return false
     }
   }, [load])
 

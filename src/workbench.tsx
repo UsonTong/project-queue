@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { health, reportingFault } from './canvas-health'
+import { AttachButton, AttachmentPreview, useAttachments } from './attachment-ui'
 import type {
-  CanvasAction, CanvasOpenQueueRequest, CanvasProject, CanvasState, CanvasTask,
+  AttachmentInput, CanvasAction, CanvasOpenQueueRequest, CanvasState, CanvasTask,
   CanvasTaskArtifactsResult, CanvasTaskLogsResult, CanvasTaskUsageResult,
   CanvasUsageAnalyticsResult, QueueCard, QueueView, UsageBreakdownRow
 } from './protocol'
@@ -126,6 +127,70 @@ function GlobalStageShareStrip({ analytics, loading }: { analytics?: CanvasUsage
   )
 }
 
+function DecisionCardReply({
+  card,
+  busy,
+  onRespond
+}: {
+  card: QueueCard
+  busy: boolean
+  onRespond: (card: QueueCard, text: string, attachments?: AttachmentInput[]) => Promise<boolean>
+}) {
+  const [draft, setDraft] = useState('')
+  const att = useAttachments()
+  const canSend = !busy && !att.uploading && (draft.trim().length > 0 || att.readyAttachments.length > 0)
+
+  const submit = async () => {
+    if (!canSend) return
+    const ok = await onRespond(card, draft.trim(), att.readyAttachments.length ? att.readyAttachments : undefined)
+    if (ok) {
+      setDraft('')
+      att.clear()
+    }
+  }
+
+  return (
+    <div
+      className={'attComposer' + (att.dragging ? ' isDragOver' : '')}
+      onPaste={att.handlePaste}
+      onDragOver={att.handleDragOver}
+      onDragLeave={att.handleDragLeave}
+      onDrop={att.handleDrop}
+    >
+      <AttachmentPreview
+        items={att.items}
+        error={att.error}
+        onRemove={att.remove}
+        onDismissError={att.clearError}
+      />
+      <div className="wbDecisionReply">
+        <AttachButton disabled={busy} onClick={att.openPicker} />
+        <input {...att.fileInputProps} />
+        <input
+          type="text"
+          className="wbInput"
+          value={draft}
+          disabled={busy}
+          onChange={e => setDraft(e.target.value)}
+          onKeyDown={e => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSend) {
+              e.preventDefault()
+              void submit()
+            }
+          }}
+          placeholder="或直接输入回复、Ctrl+V 粘图或拖入文件，回车发送…"
+        />
+        <button
+          type="button"
+          className="wbBtnPrimary"
+          disabled={!canSend}
+          onClick={() => void submit()}
+        >{att.uploading ? '保存中…' : '回复'}</button>
+      </div>
+    </div>
+  )
+}
+
 function DecisionStrip({
   queueView,
   expanded,
@@ -138,10 +203,9 @@ function DecisionStrip({
   expanded: boolean
   onToggle: () => void
   busy: boolean
-  onRespond: (card: QueueCard, text: string) => Promise<void>
+  onRespond: (card: QueueCard, text: string, attachments?: AttachmentInput[]) => Promise<boolean>
   onOpenQueue: (req?: CanvasOpenQueueRequest) => void
 }) {
-  const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [showSunk, setShowSunk] = useState(false)
   const rawActive = queueView?.activeQueue ?? []
   const sunk = queueView?.sunkQueue ?? []
@@ -179,7 +243,6 @@ function DecisionStrip({
         <div className="wbDecisionBody">
           {primary.map(card => {
             const id = cardIdentity(card)
-            const draft = drafts[id] || ''
             const dups = dupMap[id] ?? []
             return (
               <div key={id} className="wbDecisionCard">
@@ -209,27 +272,7 @@ function DecisionStrip({
                     </button>
                   ))}
                 </div>
-                <div className="wbDecisionReply">
-                  <input
-                    type="text"
-                    className="wbInput"
-                    value={draft}
-                    disabled={busy}
-                    onChange={e => setDrafts(prev => ({ ...prev, [id]: e.target.value }))}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter' && !e.nativeEvent.isComposing && draft.trim()) {
-                        void onRespond(card, draft.trim()).then(() => setDrafts(prev => ({ ...prev, [id]: '' })))
-                      }
-                    }}
-                    placeholder="或直接输入你的回复，回车发送…"
-                  />
-                  <button
-                    type="button"
-                    className="wbBtnPrimary"
-                    disabled={busy || !draft.trim()}
-                    onClick={() => void onRespond(card, draft.trim()).then(() => setDrafts(prev => ({ ...prev, [id]: '' })))}
-                  >回复</button>
-                </div>
+                <DecisionCardReply card={card} busy={busy} onRespond={onRespond} />
                 {dups.length > 0 && (
                   <details className="wbDupFold">
                     <summary>同项目另有 {dups.length} 条较旧待办已折叠</summary>
@@ -301,7 +344,7 @@ export function WorkbenchView({
   onTaskAction: (action: CanvasAction | 'chat' | 'workspace', task: CanvasTask) => void
   onForceCancel: (task: CanvasTask, reason?: string) => Promise<void>
   onPinToTop: (task: CanvasTask) => Promise<void>
-  onSteer: (taskId: string, text: string, opts: { interrupt?: boolean; projectId?: string; mode?: 'follow_up' | 'steer' }) => Promise<void>
+  onSteer: (taskId: string, text: string, opts: { interrupt?: boolean; projectId?: string; mode?: 'follow_up' | 'steer'; attachments?: AttachmentInput[] }) => Promise<boolean>
   cancelingMap: Record<string, boolean>
   pinBusyMap: Record<string, boolean>
   notify: (msg: string) => void
@@ -325,6 +368,8 @@ export function WorkbenchView({
   const [steerInterrupt, setSteerInterrupt] = useState(false)
   const [steerBusy, setSteerBusy] = useState(false)
   const [confirmCancel, setConfirmCancel] = useState(false)
+  const steerAtt = useAttachments()
+  const canSendSteer = !steerBusy && !steerAtt.uploading && (steerText.trim().length > 0 || steerAtt.readyAttachments.length > 0)
 
   const loadQueue = useCallback(async () => {
     try {
@@ -449,6 +494,7 @@ export function WorkbenchView({
   useEffect(() => {
     setConfirmCancel(false)
     setSteerText('')
+    steerAtt.clear()
     if (!selectedEntry) return
     void fetchArtifacts(selectedEntry.task)
     void fetchLogs(selectedEntry.task)
@@ -460,7 +506,7 @@ export function WorkbenchView({
     setSelectedStageKey(stageKey ?? defaultStageForTask(pipe))
   }
 
-  const handleRespond = async (card: QueueCard, text: string) => {
+  const handleRespond = async (card: QueueCard, text: string, attachments?: AttachmentInput[]): Promise<boolean> => {
     setDecisionBusy(true)
     try {
       await rpc.request('queue.respond', {
@@ -471,7 +517,8 @@ export function WorkbenchView({
         projectName: card.projectName,
         itemTitle: card.title,
         chatId: card.chatId,
-        responseText: text
+        responseText: text,
+        ...(attachments?.length ? { attachments } : {})
       })
       if (card.source === 'bot' && card.kind !== 'grill') {
         setQueueView(view => view && {
@@ -483,23 +530,29 @@ export function WorkbenchView({
       notify(card.source === 'kernel' ? '已答复内核决策卡' : '已发送回复')
       await loadQueue()
       onRefresh()
+      return true
     } catch (err) {
       notify(err instanceof Error ? err.message : '回复失败，请重试')
+      return false
     } finally {
       setDecisionBusy(false)
     }
   }
 
   const submitSteer = async () => {
-    if (!selectedEntry || !steerText.trim() || steerBusy) return
+    if (!selectedEntry || !canSendSteer) return
     setSteerBusy(true)
     try {
-      await onSteer(selectedEntry.task.id, steerText.trim(), {
+      const ok = await onSteer(selectedEntry.task.id, steerText.trim(), {
         interrupt: steerInterrupt,
         projectId: selectedEntry.task.projectId,
-        mode: steerInterrupt ? 'steer' : 'follow_up'
+        mode: steerInterrupt ? 'steer' : 'follow_up',
+        ...(steerAtt.readyAttachments.length ? { attachments: steerAtt.readyAttachments } : {})
       })
-      setSteerText('')
+      if (ok) {
+        setSteerText('')
+        steerAtt.clear()
+      }
     } finally {
       setSteerBusy(false)
     }
@@ -866,23 +919,39 @@ export function WorkbenchView({
                 </div>
 
                 {canSteer(selectedEntry.task) && (
-                  <div className="wbSteerRow">
-                    <input
-                      type="text"
-                      className="wbInput"
-                      value={steerText}
-                      disabled={steerBusy}
-                      onChange={e => setSteerText(e.target.value)}
-                      onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submitSteer() }}
-                      placeholder="输入纠偏指令 Steer（默认温和插话）…"
+                  <div
+                    className={'attComposer' + (steerAtt.dragging ? ' isDragOver' : '')}
+                    onPaste={steerAtt.handlePaste}
+                    onDragOver={steerAtt.handleDragOver}
+                    onDragLeave={steerAtt.handleDragLeave}
+                    onDrop={steerAtt.handleDrop}
+                  >
+                    <AttachmentPreview
+                      items={steerAtt.items}
+                      error={steerAtt.error}
+                      onRemove={steerAtt.remove}
+                      onDismissError={steerAtt.clearError}
                     />
-                    <label className="wbInlineCheck">
-                      <input type="checkbox" checked={steerInterrupt} onChange={e => setSteerInterrupt(e.target.checked)}/>
-                      <span>打断</span>
-                    </label>
-                    <button type="button" className="wbBtnPrimary" disabled={steerBusy || !steerText.trim()} onClick={() => void submitSteer()}>
-                      {steerBusy ? '发送中…' : '发送纠偏'}
-                    </button>
+                    <div className="wbSteerRow">
+                      <AttachButton disabled={steerBusy} onClick={steerAtt.openPicker} />
+                      <input {...steerAtt.fileInputProps} />
+                      <input
+                        type="text"
+                        className="wbInput"
+                        value={steerText}
+                        disabled={steerBusy}
+                        onChange={e => setSteerText(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSendSteer) { e.preventDefault(); void submitSteer() } }}
+                        placeholder="输入纠偏指令 Steer，或粘贴截图/拖入文件…"
+                      />
+                      <label className="wbInlineCheck">
+                        <input type="checkbox" checked={steerInterrupt} onChange={e => setSteerInterrupt(e.target.checked)}/>
+                        <span>打断</span>
+                      </label>
+                      <button type="button" className="wbBtnPrimary" disabled={!canSendSteer} onClick={() => void submitSteer()}>
+                        {steerBusy ? '发送中…' : steerAtt.uploading ? '保存中…' : '发送纠偏'}
+                      </button>
+                    </div>
                   </div>
                 )}
               </section>

@@ -208,12 +208,35 @@ export type Snapshot = {
 
 type ItemReference = { itemNumber: number; botName?: string; decisionId?: string }
 
+export type AttachmentInput = {
+  name: string
+  path: string
+  mimeType?: string
+  size?: number
+}
+
+export type AttachmentSaveRequest = {
+  localPath?: string
+  dataBase64?: string
+  name?: string
+  mimeType?: string
+}
+
+export type AttachmentSaveResult = {
+  name: string
+  path: string
+  mimeType: string
+  size: number
+  isImage: boolean
+}
+
 export type Respond = ItemReference & {
   eventId: string
   chatId: string | null
   projectName: string
   itemTitle: string
   responseText: string
+  attachments?: AttachmentInput[]
   isApproveComplete?: boolean
   isNotDone?: boolean
 }
@@ -227,7 +250,7 @@ export type GrillItem = ItemReference & {
 
 type ProjectReference = { projectName: string; projectId?: string; source?: DataSource }
 export type ProjectAction = ProjectReference & { repoName?: string; chatId?: string | null }
-export type AddTask = ProjectAction & { taskText: string }
+export type AddTask = ProjectAction & { taskText: string; attachments?: AttachmentInput[] }
 export type SetStage = ProjectReference & { stage: string }
 export type SetArchived = ProjectReference & { archived: boolean }
 
@@ -460,6 +483,7 @@ export type CanvasBatchDispatchRequest = {
   workspaceKind?: WorkspaceKind
   joinTaskTitle?: string
   prompt?: string
+  attachments?: AttachmentInput[]
 }
 export type CanvasBatchDispatchResult = {
   count: number
@@ -474,6 +498,7 @@ export type CanvasQuickAddRequest = {
   title: string
   verifyProfile?: VerifyProfile
   urgent?: boolean
+  attachments?: AttachmentInput[]
 }
 export type CanvasQuickAddResult = { taskId: string; priority: number; verifyProfile: VerifyProfile; message: string }
 export type CanvasTaskLogsRequest = {
@@ -575,6 +600,7 @@ export type CanvasReprioritizeTaskResult = {
 export type CanvasSteerTaskRequest = {
   taskId: string
   text: string
+  attachments?: AttachmentInput[]
   interrupt?: boolean
   interruptVerify?: boolean
   saveAsRule?: boolean
@@ -768,6 +794,7 @@ export type CanvasExportUsageResult = {
 
 declare module 'orca' {
   interface PluginRequests {
+    'attachments.save': { input: AttachmentSaveRequest; output: AttachmentSaveResult }
     'canvas.getState': { input: CanvasStateRequest; output: CanvasState }
     'canvas.refresh': { input: CanvasStateRequest; output: CanvasState }
     'canvas.taskAction': { input: { taskId: string; action: CanvasAction; reason?: string }; output: { message: string } }
