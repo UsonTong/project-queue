@@ -6,7 +6,6 @@ import { randomBytes } from 'node:crypto'
 import { appendFileSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 // @ts-ignore Node built-in
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path'
-import { ATTACHMENT_CHUNK_BASE64_CHARS } from './protocol'
 import type { AttachmentChunkRequest, AttachmentInput, AttachmentSaveRequest, AttachmentSaveResult } from './protocol'
 
 export const DEFAULT_ATTACHMENTS_ROOT = 'C:\\Users\\SC990785\\.orca\\bots\\bot-3\\attachments'
@@ -261,7 +260,6 @@ function attachmentDestination(name: unknown, parsedMime: string, size: number, 
 }
 
 const UPLOAD_IDLE_MS = 10 * 60_000
-const CHUNK_BYTES = ATTACHMENT_CHUNK_BASE64_CHARS / 4 * 3
 const UPLOAD_ID_RE = /^[a-f0-9]{32}$/
 const STAGED_NAME_RE = /^[a-f0-9]{32}\.part$/
 
@@ -272,7 +270,9 @@ export function createAttachmentUploads(opts: Pick<SaveAttachmentOptions, 'rootD
     name?: string
     mimeType: string
     sizeBytes: number
+    totalChunks: number
     nextIndex: number
+    bytesWritten: number
     timer?: ReturnType<typeof setTimeout>
   }>()
 
@@ -302,22 +302,30 @@ export function createAttachmentUploads(opts: Pick<SaveAttachmentOptions, 'rootD
       const { chunkIndex, totalChunks, sizeBytes, dataBase64, name, mimeType } = input
       if (sizeBytes > MAX_ATTACHMENT_BYTES) throw new Error('附件超过 25 MB 上限，请压缩后重试')
       if (!Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 ||
-          totalChunks !== Math.ceil(sizeBytes / CHUNK_BYTES) ||
+          !Number.isSafeInteger(totalChunks) || totalChunks < 1 || totalChunks > sizeBytes ||
           !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
         throw new Error('附件分片大小或顺序无效，请重新上传')
       }
-      const final = chunkIndex === totalChunks - 1
-      const expectedBytes = final ? sizeBytes - chunkIndex * CHUNK_BYTES : CHUNK_BYTES
-      if (typeof dataBase64 !== 'string' || dataBase64.length !== Math.ceil(expectedBytes / 3) * 4) {
+      let upload = uploads.get(uploadId)
+      if (upload ? upload.nextIndex !== chunkIndex || upload.totalChunks !== totalChunks || upload.sizeBytes !== sizeBytes
+        : chunkIndex !== 0) {
+        throw new Error('附件分片顺序无效或上传已过期，请重新上传')
+      }
+      const remainingBytes = sizeBytes - (upload?.bytesWritten ?? 0)
+      if (typeof dataBase64 !== 'string' || !dataBase64 || dataBase64.length > Math.ceil(remainingBytes / 3) * 4) {
         throw new Error('附件分片长度无效，请重新上传')
       }
       const bytes = Buffer.from(dataBase64, 'base64')
-      if (bytes.length !== expectedBytes || bytes.toString('base64') !== dataBase64) {
+      if (!bytes.length || bytes.toString('base64') !== dataBase64) {
         throw new Error('附件分片编码无效，请重新上传')
       }
+      const remainingChunks = totalChunks - chunkIndex - 1
+      const bytesLeft = remainingBytes - bytes.length
+      if (bytesLeft < remainingChunks || (remainingChunks === 0 && bytesLeft !== 0)) {
+        throw new Error('附件总大小校验失败，请重新上传')
+      }
 
-      let upload = uploads.get(uploadId)
-      if (!upload && chunkIndex === 0) {
+      if (!upload) {
         if (uploads.size >= MAX_ATTACHMENTS_PER_MESSAGE) throw new Error('正在上传的附件过多，请稍后重试')
         mkdirSync(stageDir, { recursive: true })
         sweepExpired()
@@ -325,16 +333,14 @@ export function createAttachmentUploads(opts: Pick<SaveAttachmentOptions, 'rootD
         writeFileSync(path, '', { flag: 'wx' })
         upload = {
           path, name, mimeType: typeof mimeType === 'string' ? mimeType.trim().toLowerCase() : '',
-          sizeBytes, nextIndex: 0
+          sizeBytes, totalChunks, nextIndex: 0, bytesWritten: 0
         }
         uploads.set(uploadId, upload)
       }
-      if (!upload || upload.nextIndex !== chunkIndex || upload.sizeBytes !== sizeBytes) {
-        throw new Error('附件分片顺序无效或上传已过期，请重新上传')
-      }
       appendFileSync(upload.path, bytes)
+      upload.bytesWritten += bytes.length
       clearTimeout(upload.timer)
-      if (final) {
+      if (remainingChunks === 0) {
         if (statSync(upload.path).size !== sizeBytes) throw new Error('附件总大小校验失败，请重新上传')
         const attachment = attachmentDestination(upload.name, upload.mimeType, sizeBytes, opts)
         renameSync(upload.path, attachment.path)

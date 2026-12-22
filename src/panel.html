@@ -2185,31 +2185,60 @@ const PAPERCLIP = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" s
 function renderAttButton(scope, key, disabled) {
   return `<button type="button" class="att-btn" data-act="pick-attach" data-attach-scope="${esc(scope)}" data-attach-key="${esc(key)}" title="添加附件（支持 Ctrl+V 粘贴截图或拖入文件）" aria-label="添加附件" ${disabled ? 'disabled' : ''}>${PAPERCLIP}</button><input type="file" multiple data-attach-file="${esc(scope)}" data-attach-key="${esc(key)}" style="display:none">`;
 }
-// Keep the inline panel in sync with ATTACHMENT_CHUNK_BASE64_CHARS in protocol.ts.
-const PANEL_ATTACHMENT_CHUNK_CHARS = 160_000;
+// Keep these thresholds in sync with protocol.ts.
+const PANEL_ATTACHMENT_CHUNK_CHARS = 24_000;
+const MIN_PANEL_ATTACHMENT_CHUNK_CHARS = 4_000;
+let safePanelChunkChars = PANEL_ATTACHMENT_CHUNK_CHARS;
+
+function attachmentErrorMessage(error) {
+  return error && typeof error === 'object' && 'message' in error
+    ? String(error.message || '') : String(error || '');
+}
+
+function isAttachmentFrameTooLarge(error) {
+  const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+  return /message too large|too_large/i.test(attachmentErrorMessage(error) + ' ' + code);
+}
+
 async function savePanelFile(payload, sizeBytes) {
   const data = payload.dataBase64;
-  const limit = PANEL_ATTACHMENT_CHUNK_CHARS;
-  if (payload.localPath || !data || data.length < limit) return request('attachments.save', payload);
+  if (payload.localPath || !data) return request('attachments.save', payload);
 
-  const uploadId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-  const totalChunks = Math.ceil(data.length / limit);
-  try {
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-      const start = chunkIndex * limit;
-      const { attachment } = await request('attachments.saveChunk', {
-        uploadId, chunkIndex, totalChunks, sizeBytes,
-        dataBase64: data.slice(start, start + limit),
-        ...(chunkIndex === 0 ? { name: payload.name?.slice(0, 256), mimeType: payload.mimeType?.slice(0, 256) } : {})
-      });
-      if (attachment) return attachment;
+  let limit = safePanelChunkChars;
+  if (data.length < limit) {
+    try {
+      return await request('attachments.save', payload);
+    } catch (error) {
+      if (!isAttachmentFrameTooLarge(error)) throw error;
+      limit = Math.max(MIN_PANEL_ATTACHMENT_CHUNK_CHARS, limit / 2);
     }
-    throw new Error('附件上传未完成，请重试');
-  } catch (error) {
-    void request('attachments.cancelUpload', { uploadId }).catch(() => {});
-    throw error;
+  }
+
+  for (;;) {
+    const uploadId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    const totalChunks = Math.ceil(data.length / limit);
+    try {
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        const start = chunkIndex * limit;
+        const { attachment } = await request('attachments.saveChunk', {
+          uploadId, chunkIndex, totalChunks, sizeBytes,
+          dataBase64: data.slice(start, start + limit),
+          ...(chunkIndex === 0 ? { name: payload.name?.slice(0, 256), mimeType: payload.mimeType?.slice(0, 256) } : {})
+        });
+        if (attachment) {
+          safePanelChunkChars = Math.min(safePanelChunkChars, limit);
+          return attachment;
+        }
+      }
+      throw new Error('附件上传未完成，请重试');
+    } catch (error) {
+      await request('attachments.cancelUpload', { uploadId }).catch(() => {});
+      if (!isAttachmentFrameTooLarge(error) || limit <= MIN_PANEL_ATTACHMENT_CHUNK_CHARS) throw error;
+      limit = Math.max(MIN_PANEL_ATTACHMENT_CHUNK_CHARS, limit / 2);
+    }
   }
 }
+
 async function uploadPanelFiles(scope, key, fileList) {
   const files = Array.from(fileList || []);
   if (!files.length) return;
@@ -2248,10 +2277,9 @@ async function uploadPanelFiles(scope, key, fileList) {
       const next = (store[key] || []).filter(a => a.id !== id);
       if (next.length) store[key] = next;
       else delete store[key];
-      const message = err?.message || String(err || '');
-      ui.attachErrors[errKey] = /message too large/i.test(message)
+      ui.attachErrors[errKey] = isAttachmentFrameTooLarge(err)
         ? '附件上传数据超出传输限制，请重试或改用本地文件路径'
-        : message || '附件保存失败，请重试';
+        : attachmentErrorMessage(err) || '附件保存失败，请重试';
     }
     render();
   }
