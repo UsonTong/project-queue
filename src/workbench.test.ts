@@ -480,6 +480,15 @@ test('无真正运行中任务时不得误标「单线施工中」，已暂停�
       ]
     },
     {
+      id: 'old-stopped', name: 'old-stopped', members: [], active: true, running: 0, queued: 0, delivered: 0, decisions: 0,
+      tasks: [
+        mkTask({ id: 'old-f', source: 'kernel', status: 'failed', tone: 'failed',
+          lastActivityAt: now - DELIVERY_WINDOW_MS - 1 }),
+        mkTask({ id: 'old-p', source: 'kernel', status: 'paused', tone: 'paused',
+          lastActivityAt: undefined, heartbeat: now - DELIVERY_WINDOW_MS - 1 })
+      ]
+    },
+    {
       id: 'truly-running', name: 'truly-running', members: [], active: true, running: 1, queued: 0, delivered: 0, decisions: 0,
       tasks: [mkTask({ id: 'r1', projectId: 'truly-running', source: 'kernel', status: 'running', tone: 'running', label: '编码中' })]
     }
@@ -491,11 +500,13 @@ test('无真正运行中任务时不得误标「单线施工中」，已暂停�
   const byId = Object.fromEntries(ws.activeProjects.map(p => [p.id, p]))
   assert.equal(byId['truly-running'].status, 'running')
   assert.equal(byId['truly-running'].sub, '单线施工中')
+  assert.deepEqual(ws.quietProjects.map(p => [p.id, p.status, p.dotClass]), [['old-stopped', 'quiet', 'dot-idle']])
   assert.equal(byId['only-failed'].status, 'failed')
-  assert.equal(byId['only-failed'].sub, '失败待处理')
+  assert.equal(byId['only-failed'].pill, '失败')
+  assert.equal(byId['only-failed'].sub, '失败')
   assert.notEqual(byId['only-failed'].sub, '单线施工中')
   assert.equal(byId['both-stopped'].status, 'failed')
-  assert.equal(byId['both-stopped'].sub, '已暂停 / 失败待处理')
+  assert.equal(byId['both-stopped'].sub, '已暂停 / 失败')
   assert.equal(byId['only-paused'].status, 'paused')
   assert.equal(byId['only-paused'].sub, '已暂停')
   assert.notEqual(byId['only-paused'].sub, '单线施工中')

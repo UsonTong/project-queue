@@ -34,7 +34,7 @@ import { buildBackgroundRepairHandoff, buildBotCardHandoffs, checkForwardChannel
 import { emptyStallReport, STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
 import { BACKGROUND_CHAT_TITLE, createBackgroundChatSender } from './background-chat.ts'
 import {
-  appendAttachments, DEFAULT_ATTACHMENTS_ROOT, defaultTitleFromAttachments,
+  appendAttachments, createAttachmentUploads, DEFAULT_ATTACHMENTS_ROOT, defaultTitleFromAttachments,
   normalizeAttachments, resolveTextOrAttachments, saveAttachment
 } from './attachments.ts'
 
@@ -82,7 +82,7 @@ function frontBotName(value: unknown) {
   return !name || name === '项目经理' ? '项目' : name
 }
 function managerBotSetting(value: unknown) {
-  if (value === undefined || value === null) return '项目经理'
+  if (value === undefined || value === null) return ''
   return str(value)
 }
 const stallMode = (value: unknown): StallMode => value === 'active' || value === 'dry-run' ? value : 'off'
@@ -391,6 +391,7 @@ export function createWorker(
   const readUsage = usageReader?.(args => run(args, true))
   // Polling and stall scans can occupy both read slots for an entire panel RPC.
   const deliver = limitCli(executeCommand)
+  const attachmentUploads = createAttachmentUploads({ rootDir: attachmentsRoot })
   const subscriptions: Disposable[] = []
   let poll: ReturnType<typeof setInterval> | undefined, configPoll: ReturnType<typeof setInterval> | undefined
   let stallPoll: ReturnType<typeof setInterval> | undefined
@@ -410,6 +411,7 @@ export function createWorker(
     clearInterval(poll)
     clearInterval(configPoll)
     clearInterval(stallPoll)
+    attachmentUploads.dispose()
     for (const subscription of subscriptions.splice(0)) subscription.dispose()
   }
   async function activate(orca: OrcaWorkerApi) {
@@ -2706,6 +2708,8 @@ export function createWorker(
     if (stopped) return
     subscriptions.push(
       handlePanel('attachments.save', input => saveAttachment(input, { rootDir: attachmentsRoot })),
+      handlePanel('attachments.saveChunk', attachmentUploads.saveChunk),
+      handlePanel('attachments.cancelUpload', input => ({ cancelled: attachmentUploads.cancel(input?.uploadId) })),
       handlePanel('canvas.getState', input => {
         const includeProbes = input?.includeProbes === true
         const includeHidden = input?.includeHidden === true

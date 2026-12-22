@@ -170,7 +170,7 @@ test('面板快照携带运行时目录、缓存退回、失效标记与两层 B
   const fresh = await fetchOrcaCatalog(orcaCli().run, null, 99)
   const config = { ...defaultModelConfig(), roles: { ...defaultModelConfig().roles,
     backend: { agent: 'codex', model: 'gpt-retired', effort: 'high' } } }
-  const host = mockHost({ settings: { dataSourceMode: 'bots' } })
+  const host = mockHost({ settings: { dataSourceMode: 'bots', managerBotName: '项目经理' } })
   let w = await mountWorker(catalogWorker(async () => fresh, config), { host })
   try {
     await w.request('queue.syncCatalog')

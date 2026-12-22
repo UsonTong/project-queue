@@ -101,7 +101,7 @@
       {
         "key": "managerBotName",
         "type": "string",
-        "default": "项目经理",
+        "default": "",
         "title": "历史待办 Bot 名称（可选，已废弃）",
         "description": "可选。删除或留空后自动切换为纯单 Bot 模式，不轮询也不报错。"
       },

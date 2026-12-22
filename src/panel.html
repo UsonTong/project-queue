@@ -2172,7 +2172,7 @@ function renderAttPreview(scope, key) {
     ${a.isImage && a.previewUrl ? `<img class="att-thumb" src="${esc(a.previewUrl)}" alt="${esc(a.name)}">` : `<span class="att-kind">${esc(attTypeTag(a.name, a.mimeType))}</span>`}
     <span class="att-meta">
       <span class="att-name">${esc(a.name)}</span>
-      ${a.uploading ? '<span class="att-status">保存中…</span>' : (!a.isImage && a.size > 0 ? `<span class="att-size">${esc(formatBytesPanel(a.size))}</span>` : '')}
+      ${a.uploading ? '<span class="att-status">上传中…</span>' : (!a.isImage && a.size > 0 ? `<span class="att-size">${esc(formatBytesPanel(a.size))}</span>` : '')}
     </span>
     <button type="button" class="att-remove" data-act="remove-attach" data-attach-scope="${esc(scope)}" data-attach-key="${esc(key)}" data-attach-id="${esc(a.id)}" aria-label="移除附件 ${esc(a.name)}" title="移除附件">×</button>
   </div>`).join('');
@@ -2184,6 +2184,31 @@ function renderAttPreview(scope, key) {
 const PAPERCLIP = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
 function renderAttButton(scope, key, disabled) {
   return `<button type="button" class="att-btn" data-act="pick-attach" data-attach-scope="${esc(scope)}" data-attach-key="${esc(key)}" title="添加附件（支持 Ctrl+V 粘贴截图或拖入文件）" aria-label="添加附件" ${disabled ? 'disabled' : ''}>${PAPERCLIP}</button><input type="file" multiple data-attach-file="${esc(scope)}" data-attach-key="${esc(key)}" style="display:none">`;
+}
+// Keep the inline panel in sync with ATTACHMENT_CHUNK_BASE64_CHARS in protocol.ts.
+const PANEL_ATTACHMENT_CHUNK_CHARS = 160_000;
+async function savePanelFile(payload, sizeBytes) {
+  const data = payload.dataBase64;
+  const limit = PANEL_ATTACHMENT_CHUNK_CHARS;
+  if (payload.localPath || !data || data.length < limit) return request('attachments.save', payload);
+
+  const uploadId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+  const totalChunks = Math.ceil(data.length / limit);
+  try {
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+      const start = chunkIndex * limit;
+      const { attachment } = await request('attachments.saveChunk', {
+        uploadId, chunkIndex, totalChunks, sizeBytes,
+        dataBase64: data.slice(start, start + limit),
+        ...(chunkIndex === 0 ? { name: payload.name?.slice(0, 256), mimeType: payload.mimeType?.slice(0, 256) } : {})
+      });
+      if (attachment) return attachment;
+    }
+    throw new Error('附件上传未完成，请重试');
+  } catch (error) {
+    void request('attachments.cancelUpload', { uploadId }).catch(() => {});
+    throw error;
+  }
 }
 async function uploadPanelFiles(scope, key, fileList) {
   const files = Array.from(fileList || []);
@@ -2214,7 +2239,7 @@ async function uploadPanelFiles(scope, key, fileList) {
       const payload = localPath
         ? { localPath, name, mimeType: mimeType || undefined }
         : { dataBase64: await readPanelFileBase64(file), name, mimeType: mimeType || undefined };
-      const saved = await request('attachments.save', payload);
+      const saved = await savePanelFile(payload, file.size);
       store[key] = (store[key] || []).map(a => a.id === id ? {
         id, name: saved.name, path: saved.path, mimeType: saved.mimeType, size: saved.size, isImage: saved.isImage, previewUrl: a.previewUrl, uploading: false
       } : a);
@@ -2223,7 +2248,10 @@ async function uploadPanelFiles(scope, key, fileList) {
       const next = (store[key] || []).filter(a => a.id !== id);
       if (next.length) store[key] = next;
       else delete store[key];
-      ui.attachErrors[errKey] = err && err.message ? err.message : '附件保存失败，请重试';
+      const message = err?.message || String(err || '');
+      ui.attachErrors[errKey] = /message too large/i.test(message)
+        ? '附件上传数据超出传输限制，请重试或改用本地文件路径'
+        : message || '附件保存失败，请重试';
     }
     render();
   }
@@ -2361,7 +2389,7 @@ function renderProjectRow(p, isArchived) {
           <div class="inline-form">
             ${renderAttButton('task', key, ui.busy)}
             <input class="inline-inp" data-task-input="${esc(key)}" value="${esc(ui.taskDraft)}" placeholder="一句话描述任务，或 Ctrl+V 粘图/拖入文件，回车入队…" ${ui.busy ? 'disabled' : ''}>
-            <button class="btn solid xs" data-act="submit-task" data-proj="${esc(key)}" ${ui.busy || isAttUploading('task', key) || (!ui.taskDraft.trim() && !readyAtts('task', key).length) ? 'disabled' : ''}>${isAttUploading('task', key) ? '保存中…' : '入队'}</button>
+            <button class="btn solid xs" data-act="submit-task" data-proj="${esc(key)}" ${ui.busy || isAttUploading('task', key) || (!ui.taskDraft.trim() && !readyAtts('task', key).length) ? 'disabled' : ''}>${isAttUploading('task', key) ? '上传中…' : '入队'}</button>
             <button class="btn ghost xs" data-act="cancel-task" data-proj="${esc(key)}">取消</button>
           </div>
         </div></div></div>` : '';
@@ -2702,7 +2730,7 @@ function renderQueueView(s) {
             ${renderAttButton('queue', key, ui.busy)}
             ${canGrill ? `<button class="btn ghost xs" data-act="grill-item" data-num="${cur.number}" ${ui.busy ? 'disabled' : ''}>${SPARK}<span>拿不准？Grill me 帮我想清楚</span></button>` : ''}
           </div>
-          <button class="btn solid xs" id="queue-send-btn" data-act="send-draft" data-num="${cur.number}" data-key="${esc(key)}" ${ui.busy || isAttUploading('queue', key) || (!draft.trim() && !readyAtts('queue', key).length) ? 'disabled' : ''}>${isAttUploading('queue', key) ? '附件保存中…' : '发送 ↵'}</button>
+          <button class="btn solid xs" id="queue-send-btn" data-act="send-draft" data-num="${cur.number}" data-key="${esc(key)}" ${ui.busy || isAttUploading('queue', key) || (!draft.trim() && !readyAtts('queue', key).length) ? 'disabled' : ''}>${isAttUploading('queue', key) ? '附件上传中…' : '发送 ↵'}</button>
         </div>
       </div>
       ${disclosuresHtml}`;

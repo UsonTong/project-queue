@@ -1206,8 +1206,11 @@ export function buildProjectWorkspaces(
     const { workflows, nextHint } = buildProjectWorkflows(project, liveTasks, allKnown, usageByTask)
 
     const runningTasks = liveTasks.filter(t => t.tone === 'running')
-    const failedTasks = liveTasks.filter(t => t.tone === 'failed')
-    const pausedKernelTasks = liveTasks.filter(t => t.tone === 'paused' && (!t.source || t.source === 'kernel'))
+    const recentlyMoved = (t: CanvasTask) => now - (t.lastActivityAt ?? t.heartbeat ?? 0) <= DELIVERY_WINDOW_MS
+    const failedTasks = liveTasks.filter(t => t.tone === 'failed' &&
+      (recentlyMoved(t) || (t.source && t.source !== 'kernel')))
+    const pausedKernelTasks = liveTasks.filter(t =>
+      t.tone === 'paused' && (!t.source || t.source === 'kernel') && recentlyMoved(t))
     const hasTrueRunning = runningTasks.length > 0
     const fanoutWf = workflows.find(w => w.flowType === 'fanout')
     const fanoutChildCount = fanoutWf?.children?.length ?? 0
@@ -1237,7 +1240,7 @@ export function buildProjectWorkspaces(
       : 'dot-idle'
 
     const pill = status === 'warn' ? '预警'
-      : status === 'failed' ? '待处理'
+      : status === 'failed' ? '失败'
       : status === 'paused' ? '已暂停'
       : status === 'fanout' ? `${fanoutChildCount}路并行`
       : status === 'running' ? String(Math.max(1, runningTasks.length))
@@ -1254,7 +1257,7 @@ export function buildProjectWorkspaces(
         : status === 'running'
           ? (runningTasks[0]?.source === 'session' ? '本地会话推进中' : '单线施工中')
           : status === 'failed'
-            ? (hasPaused ? '已暂停 / 失败待处理' : '失败待处理')
+            ? (hasPaused ? '已暂停 / 失败' : '失败')
             : status === 'paused'
               ? '已暂停'
               : recentDelivered.length > 0

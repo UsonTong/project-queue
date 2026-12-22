@@ -222,6 +222,18 @@ export type AttachmentSaveRequest = {
   mimeType?: string
 }
 
+export const ATTACHMENT_CHUNK_BASE64_CHARS = 160_000
+
+export type AttachmentChunkRequest = {
+  uploadId: string
+  chunkIndex: number
+  totalChunks: number
+  sizeBytes: number
+  dataBase64: string
+  name?: string
+  mimeType?: string
+}
+
 export type AttachmentSaveResult = {
   name: string
   path: string
@@ -799,6 +811,8 @@ export type CanvasExportUsageResult = {
 declare module 'orca' {
   interface PluginRequests {
     'attachments.save': { input: AttachmentSaveRequest; output: AttachmentSaveResult }
+    'attachments.saveChunk': { input: AttachmentChunkRequest; output: { attachment?: AttachmentSaveResult } }
+    'attachments.cancelUpload': { input: { uploadId: string }; output: { cancelled: boolean } }
     'canvas.getState': { input: CanvasStateRequest; output: CanvasState }
     'canvas.refresh': { input: CanvasStateRequest; output: CanvasState }
     'canvas.taskAction': { input: { taskId: string; action: CanvasAction; reason?: string }; output: { message: string } }
