@@ -33,6 +33,10 @@ import type { ForwardStats } from './protocol'
 import { buildBackgroundRepairHandoff, buildBotCardHandoffs, checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
 import { emptyStallReport, STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
 import { BACKGROUND_CHAT_TITLE, createBackgroundChatSender } from './background-chat.ts'
+import {
+  appendAttachments, DEFAULT_ATTACHMENTS_ROOT, defaultTitleFromAttachments,
+  normalizeAttachments, resolveTextOrAttachments, saveAttachment
+} from './attachments.ts'
 
 type Execute = (args: string[]) => Promise<Row>
 type ConfigLoader = (botName: string) => ProjectConfig
@@ -60,6 +64,7 @@ type WorkerConfig = {
   botLaunchLoader?: BotLaunchLoader
   usageReportDir?: string
   worktreeTimeoutMs?: number
+  attachmentsRoot?: string
 }
 const DEFAULT_USAGE_REPORT_DIR = 'C:\\Users\\SC990785\\Documents\\UT\\归档\\token-reports'
 const WORKTREE_QUERY_TIMEOUT_MS = 4000
@@ -380,7 +385,7 @@ export function createWorker(
   writeArchived: ArchiveSaver = saveProjectArchived,
   { usageReader, botMetaLoader = loadBotMeta, modelConfigLoader = loadModelConfig, modelConfigSaver = saveModelConfig, kernelFetch,
     wsFactory, catalogLoader = loadOrcaCatalog, botLaunchLoader = loadBotLaunch, usageReportDir = DEFAULT_USAGE_REPORT_DIR,
-    worktreeTimeoutMs = WORKTREE_QUERY_TIMEOUT_MS }: WorkerConfig = {}
+    worktreeTimeoutMs = WORKTREE_QUERY_TIMEOUT_MS, attachmentsRoot = DEFAULT_ATTACHMENTS_ROOT }: WorkerConfig = {}
 ) {
   const run = limitCli(executeCommand)
   const readUsage = usageReader?.(args => run(args, true))
@@ -1204,10 +1209,11 @@ export function createWorker(
       return onCard(input, async card => {
         if (card.eventId !== input.eventId || card.projectName !== input.projectName || card.title !== input.itemTitle)
           throw new Error('问题已更新，请先看看最新内容')
-        const response = nonempty(input.responseText)
+        const { text, attachments, combined } = resolveTextOrAttachments(input.responseText, input.attachments)
+        const summaryLabel = text || defaultTitleFromAttachments(attachments)
         if (card.decisionId !== undefined) {
           const { client } = writableKernel()
-          await client.answerDecision(card.decisionId, response)
+          await client.answerDecision(card.decisionId, combined)
           kernelWrites++
           if (ledger?.decisions.some(decision => decision.id === card.decisionId) && kernelStatus) {
             ledger.decisions = ledger.decisions.filter(decision => decision.id !== card.decisionId)
@@ -1221,7 +1227,7 @@ export function createWorker(
           delete state.tailOrder[cardKey(card, bot)]
           for (const item of source.items.filter(item => item.decisionId === card.decisionId && validNumber(item))) {
             state.pendingHandled[itemKey(Number(item.number), belongsTo(item, bot), bot)] = {
-              eventId: str(item.lastEventId), at: clock(), summary: response
+              eventId: str(item.lastEventId), at: clock(), summary: summaryLabel
             }
           }
           return publishAction()
@@ -1242,7 +1248,7 @@ export function createWorker(
 
         await sendCard(card,
           '项目「' + card.projectName + '」的待办 #' + card.number + '「' + card.title + '」。问题：' + (card.techDetails?.rawQuestion || card.question) +
-          '\n主人的回复：' + response + '\n' + action +
+          '\n主人的回复：' + combined + '\n' + action +
           (isGrillStep ? '' : '当前任务完成后，请检查本项目排队列表，自动开始下一条明确任务。') +
           (!input.isNotDone && (complete || isGrillConfirm) ? reportReminder() : ''))
 
@@ -1251,12 +1257,14 @@ export function createWorker(
           state.grilling[key] = {
             eventId: card.eventId,
             at: clock(),
-            note: '已收到「' + short(response, 28) + '」，正在整理下一问或最终方案…'
+            note: text
+              ? '已收到「' + short(text, 28) + '」，正在整理下一问或最终方案…'
+              : '已收到 ' + attachments.length + ' 个附件，正在整理下一问或最终方案…'
           }
           delete state.tailOrder[key]
         } else {
           delete state.grilling[key]
-          state.pendingHandled[key] = { eventId: card.eventId, at: clock(), summary: response }
+          state.pendingHandled[key] = { eventId: card.eventId, at: clock(), summary: summaryLabel }
         }
         return publishAction()
       })
@@ -1294,18 +1302,19 @@ export function createWorker(
     function addTask(input: AddTask) {
       return serialize(async () => {
         const project = projectFor(input)
-        const task = nonempty(input.taskText)
+        const { text, attachments, combined } = resolveTextOrAttachments(input.taskText, input.attachments)
         if (project.projectId !== undefined) {
           const { client, data } = writableKernel()
-          const title = task.length <= 500 ? task : task.slice(0, 499).replace(/[\uD800-\uDBFF]$/, '').trimEnd() + '…'
-          const saved = await client.addTask({ projectId: project.projectId, title, spec: { description: task } })
+          const rawTitle = text || defaultTitleFromAttachments(attachments)
+          const title = rawTitle.length <= 500 ? rawTitle : rawTitle.slice(0, 499).replace(/[\uD800-\uDBFF]$/, '').trimEnd() + '…'
+          const saved = await client.addTask({ projectId: project.projectId, title, spec: { description: combined } })
           data.tasks = [...data.tasks.filter(task => task.id !== saved.id), saved]
           await publish()
           return { message: '已加入内核任务队列' }
         }
         await send(project.primaryBotName, '新任务 · ' + project.name, '项目「' + project.name + '」（仓库 ' + project.repos.map(r => r.name).join('、') +
           '）。请在此后台对话安排执行。' +
-          '请把以下任务加入该项目的排队列表（Planned）。空闲且需求明确时直接开始，正在忙时按顺序排队。\n主人的任务：' + task + reportReminder())
+          '请把以下任务加入该项目的排队列表（Planned）。空闲且需求明确时直接开始，正在忙时按顺序排队。\n主人的任务：' + combined + reportReminder())
         return { message: '已将任务提交到 ' + project.primaryBotName + ' 的「' + BACKGROUND_CHAT_TITLE + '」' }
       })
     }
@@ -1642,8 +1651,9 @@ export function createWorker(
       return interact('canvas/dispatch/' + projectId, async () => {
         const client = canvasClient ?? (mode === 'bots' ? undefined : await KernelClient.fromFile(kernelConfigPath, kernelFetch))
         if (!client || mode === 'bots') throw new Error('内核暂未连接，请刷新后重试')
+        const attachments = normalizeAttachments(input.attachments)
         if (input.mode === 'request') {
-          const prompt = nonempty(input.prompt)
+          const { combined: prompt } = resolveTextOrAttachments(input.prompt, attachments)
           const res = await client.submitRequest({ projectId, prompt, mode: 'auto' })
           kernelWrites++
           reading = undefined
@@ -1661,7 +1671,13 @@ export function createWorker(
         const items = rawTasks
           .map(t => ({ title: str(t?.title), goal: str(t?.goal) }))
           .filter(t => t.title.length > 0)
-        if (!items.length) throw new Error('请至少输入一条任务')
+        if (!items.length) {
+          if (attachments.length > 0) {
+            items.push({ title: defaultTitleFromAttachments(attachments), goal: '' })
+          } else {
+            throw new Error('请至少输入一条任务或添加附件')
+          }
+        }
         const sequential = input.sequential === true
         const kind = str(input.kind)
         const workflowMode: WorkflowMode | undefined = input.workflowMode === 'v0_direct' || input.workflowMode === 'v1_standard' || input.workflowMode === 'v2_guarded'
@@ -1678,7 +1694,7 @@ export function createWorker(
         if (!sequential && joinTaskTitle) {
           const fanoutItems = items.map(item => {
             const title = trimTitle(item.title)
-            const goal = item.goal || title
+            const goal = appendAttachments(item.goal || title, attachments)
             return {
               title,
               ...(workflowMode ? { workflowMode } : {}),
@@ -1695,14 +1711,15 @@ export function createWorker(
             }
           })
           const joinTitle = trimTitle(joinTaskTitle)
+          const joinGoal = appendAttachments(joinTitle, attachments)
           const joinTask = {
             title: joinTitle,
             ...(workflowMode ? { workflowMode } : {}),
             ...(workspaceKind ? { workspaceKind } : {}),
             ...(verifyProfile ? { verifyProfile } : {}),
             spec: {
-              goal: joinTitle,
-              description: joinTitle,
+              goal: joinGoal,
+              description: joinGoal,
               ...(kind && kind !== 'auto' ? { kind } : {}),
               ...(verifyProfile ? { verifyProfile } : {}),
               ...(workflowMode ? { workflowMode } : {}),
@@ -1769,7 +1786,7 @@ export function createWorker(
         for (let i = 0; i < items.length; i++) {
           const item = items[i]
           const title = trimTitle(item.title)
-          const goal = item.goal || title
+          const goal = appendAttachments(item.goal || title, attachments)
           try {
             const saved = await client.addTask({
               projectId,
@@ -1805,6 +1822,7 @@ export function createWorker(
         let joinTaskId: string | null = null
         if (sequential && joinTaskTitle && prevId) {
           const joinTitle = trimTitle(joinTaskTitle)
+          const joinGoal = appendAttachments(joinTitle, attachments)
           const joinSaved = await client.addTask({
             projectId,
             title: joinTitle,
@@ -1812,8 +1830,8 @@ export function createWorker(
             ...(workflowMode ? { workflowMode } : {}),
             ...(workspaceKind ? { workspaceKind } : {}),
             spec: {
-              goal: joinTitle,
-              description: joinTitle,
+              goal: joinGoal,
+              description: joinGoal,
               ...(kind && kind !== 'auto' ? { kind } : {}),
               ...(verifyProfile ? { verifyProfile } : {}),
               ...(workflowMode ? { workflowMode } : {}),
@@ -1842,7 +1860,8 @@ export function createWorker(
     function quickAdd(input: PluginRequestInput<'canvas.quickAdd'>) {
       const projectId = str(input.projectId)
       if (!projectId) throw new Error('请先选择目标项目')
-      const titleRaw = nonempty(input.title)
+      const { text, attachments, combined } = resolveTextOrAttachments(input.title, input.attachments)
+      const titleRaw = text || defaultTitleFromAttachments(attachments)
       const verifyProfile: VerifyProfile = input.verifyProfile === 'fast' ? 'fast' : 'standard'
       const urgent = input.urgent !== false
       return interact('canvas/quickAdd/' + projectId, async () => {
@@ -1858,7 +1877,7 @@ export function createWorker(
           title,
           priority,
           verifyProfile,
-          spec: { goal: title, description: title, verifyProfile }
+          spec: { goal: combined, description: combined, verifyProfile }
         })
         if (ledger) ledger.tasks = [...ledger.tasks.filter(t => t.id !== saved.id), saved]
         kernelWrites++
@@ -2400,10 +2419,12 @@ export function createWorker(
           }
         }
 
+        const attachments = normalizeAttachments(input.attachments)
+
         // Local rework guide (explicit modeOpt === 'rework_guide' or verifying/reviewing without interruptVerify)
         if (modeOpt === 'rework_guide') {
-          const text = nonempty(input.text)
-          const savedGuide: CanvasReworkGuide = { text: short(text, 2000), updatedAt: clock() }
+          const { text, combined } = resolveTextOrAttachments(input.text, attachments)
+          const savedGuide: CanvasReworkGuide = { text: short(combined, 4000), updatedAt: clock() }
           reworkGuides[taskId] = savedGuide
           await enqueueWrite(persistReworkGuides)
           canvas = undefined
@@ -2423,11 +2444,14 @@ export function createWorker(
         if (isKernelTask && mode !== 'bots') {
           const client = await resolveCanvasClient()
           if (interruptVerify) {
-            const msgText = str(input.text) || '立即停验并置顶返工'
+            const rawText = str(input.text)
+            const msgText = attachments.length
+              ? appendAttachments(rawText || '立即停验并置顶返工', attachments)
+              : (rawText || '立即停验并置顶返工')
             if (client) {
               try {
                 const res = await client.steerTask(taskId, { message: msgText, mode: 'steer', interruptVerify: true })
-                const ruleRes = await maybeSaveRule(client, str(input.text))
+                const ruleRes = await maybeSaveRule(client, rawText)
                 kernelWrites++
                 reading = undefined
                 canvas = undefined
@@ -2452,9 +2476,9 @@ export function createWorker(
             throw new Error('当前内核验货持租锁，外部接口暂不支持安全强停；请改用「挂为下轮返工指引」')
           }
 
-          const text = nonempty(input.text)
+          const { text, combined } = resolveTextOrAttachments(input.text, attachments)
           if (task && (task.status === 'verifying' || task.status === 'reviewing') && !interruptVerify && input.mode === undefined) {
-            const savedGuide: CanvasReworkGuide = { text: short(text, 2000), updatedAt: clock() }
+            const savedGuide: CanvasReworkGuide = { text: short(combined, 4000), updatedAt: clock() }
             reworkGuides[taskId] = savedGuide
             await enqueueWrite(persistReworkGuides)
             canvas = undefined
@@ -2475,7 +2499,7 @@ export function createWorker(
             : input.interrupt === true ? 'steer' : 'follow_up'
           if (client) {
             try {
-              const res = await client.steerTask(taskId, { message: text, mode: kernelMode, interruptVerify: false })
+              const res = await client.steerTask(taskId, { message: combined, mode: kernelMode, interruptVerify: false })
               const ruleRes = await maybeSaveRule(client, text)
               const baseMsg = kernelMode === 'steer'
                 ? '已发送【立刻打断改向】Steer 信号'
@@ -2494,7 +2518,7 @@ export function createWorker(
           }
         }
 
-        const text = nonempty(input.text)
+        const { combined: text } = resolveTextOrAttachments(input.text, attachments)
         if (!task) throw new Error('任务状态已变化，请刷新后重试')
         const interrupt = input.interrupt === true
 
@@ -2681,6 +2705,7 @@ export function createWorker(
 
     if (stopped) return
     subscriptions.push(
+      handlePanel('attachments.save', input => saveAttachment(input, { rootDir: attachmentsRoot })),
       handlePanel('canvas.getState', input => {
         const includeProbes = input?.includeProbes === true
         const includeHidden = input?.includeHidden === true
