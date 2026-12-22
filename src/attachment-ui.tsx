@@ -4,7 +4,8 @@ import {
   extractClipboardFiles, fileLocalPath, fileTypeLabel, formatBytesLabel,
   isLikelyImage, MAX_ATTACHMENT_UPLOAD_BYTES
 } from './attachment-helpers'
-import type { AttachmentInput } from './protocol'
+import { ATTACHMENT_CHUNK_BASE64_CHARS } from './protocol'
+import type { AttachmentInput, AttachmentSaveRequest, AttachmentSaveResult } from './protocol'
 
 export { extractClipboardFiles, fileLocalPath, fileTypeLabel, formatBytesLabel, isLikelyImage }
 
@@ -35,6 +36,32 @@ function readFileAsBase64(file: File): Promise<string> {
     reader.onerror = () => reject(new Error('读取本地文件失败，请重试'))
     reader.readAsDataURL(file)
   })
+}
+
+async function saveFile(payload: AttachmentSaveRequest, sizeBytes: number): Promise<AttachmentSaveResult> {
+  const data = payload.dataBase64
+  const limit = ATTACHMENT_CHUNK_BASE64_CHARS
+  if (payload.localPath || !data || data.length < limit) {
+    return window.orca.plugin.request('attachments.save', payload)
+  }
+
+  const uploadId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+  const totalChunks = Math.ceil(data.length / limit)
+  try {
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+      const start = chunkIndex * limit
+      const { attachment } = await window.orca.plugin.request('attachments.saveChunk', {
+        uploadId, chunkIndex, totalChunks, sizeBytes,
+        dataBase64: data.slice(start, start + limit),
+        ...(chunkIndex === 0 ? { name: payload.name?.slice(0, 256), mimeType: payload.mimeType?.slice(0, 256) } : {})
+      })
+      if (attachment) return attachment
+    }
+    throw new Error('附件上传未完成，请重试')
+  } catch (error) {
+    void window.orca.plugin.request('attachments.cancelUpload', { uploadId }).catch(() => {})
+    throw error
+  }
 }
 
 function fallbackAttachmentName(file: File): string {
@@ -144,7 +171,7 @@ export function useAttachments(onError?: (msg: string) => void) {
         const payload = localPath
           ? { localPath, name, ...(mimeType ? { mimeType } : {}) }
           : { dataBase64: await readFileAsBase64(file), name, ...(mimeType ? { mimeType } : {}) }
-        const saved = await window.orca.plugin.request('attachments.save', payload)
+        const saved = await saveFile(payload, file.size)
         if (!mountedRef.current) {
           if (previewUrl) {
             revokeUrl(previewUrl)
@@ -163,14 +190,18 @@ export function useAttachments(onError?: (msg: string) => void) {
           uploading: false
         } : entry))
       } catch (err) {
-        const msg = err instanceof Error ? err.message : '附件保存失败，请重试'
+        const msg = err && typeof err === 'object' && 'message' in err
+          ? String(err.message || '') : String(err || '')
+        const message = /message too large/i.test(msg)
+          ? '附件上传数据超出传输限制，请重试或改用本地文件路径'
+          : msg || '附件保存失败，请重试'
         if (previewUrl) {
           revokeUrl(previewUrl)
           urlsRef.current.delete(previewUrl)
         }
         if (mountedRef.current) {
           setItems(prev => prev.filter(entry => entry.id !== id))
-          reportError(msg)
+          reportError(message)
         }
       }
     }
@@ -308,7 +339,7 @@ export function AttachmentPreview({
               <span className="attMeta">
                 <span className="attName">{item.name}</span>
                 {item.uploading ? (
-                  <small className="attStatus">保存中…</small>
+                  <small className="attStatus">上传中…</small>
                 ) : !item.isImage && item.size > 0 ? (
                   <small className="attSize">{formatBytesLabel(item.size)}</small>
                 ) : null}

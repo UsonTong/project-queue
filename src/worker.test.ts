@@ -558,12 +558,12 @@ function parallelBotCommands() {
   return { commands, run, peak: () => peak }
 }
 
-test('默认混合模式按仓库合并、按 ID 去重，内核离线时保留双 Bot，CLI 最多两路', async () => {
+test('混合模式显式启用双 Bot 后按仓库合并、按 ID 去重，内核离线时保留双 Bot，CLI 最多两路', async () => {
   const kernel = fakeKernel()
   const cli = parallelBotCommands()
   kernel.projects.push(kernel.project('k-same-name', '双 Bot 项目', '/repos/unrelated'))
   const w = await mountWorker(createTestWorker(cli.run, { botMetaLoader: dualBotMeta, kernelFetch: kernel.fetcher }),
-    { host: mockHost({ settings: kernel.settings }) })
+    { host: mockHost({ settings: { ...kernel.settings, managerBotName: '项目经理' } }) })
   try {
     const projects = await w.request('queue.getState', { tab: 'projects' })
     assert.equal(projects.kernelStatus?.mode, 'hybrid')
@@ -606,7 +606,7 @@ test('仅双 Bot 模式只读后台待办，五条 CLI 最多两路且无内核�
   const cli = parallelBotCommands()
   const kernel = fakeKernel()
   const w = await mountWorker(createTestWorker(cli.run, { botMetaLoader: dualBotMeta, kernelFetch: kernel.fetcher }),
-    { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'bots' } }) })
+    { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'bots', managerBotName: '项目经理' } }) })
   try {
     assert.equal((await w.request('queue.getState')).activeCount, 2)
     assert.equal((await w.request('queue.getState')).kernelStatus, undefined)
@@ -1240,7 +1240,7 @@ test('五条历史单无对话列表仍能逐条展示，刷新和本地跳过�
     calls.push(args)
     if (args.includes('项目经理')) return { items }
     return emptySources()
-  }, { botMetaLoader: dualBotMeta }), { host: mockHost({ settings: { dataSourceMode: 'bots' } }) })
+  }, { botMetaLoader: dualBotMeta }), { host: mockHost({ settings: { dataSourceMode: 'bots', managerBotName: '项目经理' } }) })
   try {
     await worker.request('queue.refresh')
     const seen = new Set<number>()
@@ -1281,7 +1281,8 @@ test('双 Bot 聚合同号待办，历史单回复按归属投递，派活走前
     if (args[0] === 'worktree') return { worktrees: [] }
     return {}
   }
-  const w = await mountWorker(createTestWorker(run, { botMetaLoader: dualBotMeta }))
+  const w = await mountWorker(createTestWorker(run, { botMetaLoader: dualBotMeta }),
+    { host: mockHost({ settings: { managerBotName: '项目经理' } }) })
   try {
     for (const operation of ['item', 'chats']) {
       assert.deepEqual(calls.filter(args => args[1] === operation && !args.includes('UT')).map(args => args[args.indexOf('--bot') + 1]),
@@ -1352,7 +1353,8 @@ test('模型页从前台 Bot 读取默认值，校验和保存配置、保留项
       modelConfigLoader: bot => loadModelConfig(bot, root),
       modelConfigSaver: (bot, config) => saveModelConfig(bot, config, root)
     })
-    let w = await mountWorker(makeWorker())
+    const host = mockHost({ settings: { managerBotName: '项目经理' } })
+    let w = await mountWorker(makeWorker(), { host })
     try {
       const initial = await w.request('queue.getState', { tab: 'models' })
       assert.equal(initial.tab, 'models')
@@ -1390,7 +1392,7 @@ test('模型页从前台 Bot 读取默认值，校验和保存配置、保留项
       assert.deepEqual((await w.request('queue.getState', { tab: 'models' })).modelConfig, configured)
 
       await w.deactivate()
-      w = await mountWorker(makeWorker())
+      w = await mountWorker(makeWorker(), { host })
       assert.deepEqual((await w.request('queue.getState', { tab: 'models' })).modelConfig, configured)
       await w.request('queue.resetModelConfig')
       assert.deepEqual(loadModelConfig('项目', root), { config: defaults })
@@ -1423,7 +1425,7 @@ test('完工兜底静默记录两 Bot 的历史基线，只补发缺失回传的
     if (args[0] === 'orchestration' && args.includes('handoff')) sends.push(args)
     return emptySources()
   }
-  const host = mockHost()
+  const host = mockHost({ settings: { managerBotName: '项目经理' } })
   const makeWorker = () => createTestWorker(run, { clock: () => now, botMetaLoader: dualBotMeta })
   let w = await mountWorker(makeWorker(), { host })
   try {
@@ -2858,7 +2860,7 @@ test('项目经理 #295 技术卡不进主人队列：折叠为后台处理、�
     if (args[1] === 'item') return args.includes('项目经理') ? { items } : { items: [] }
     return {}
   }
-  const host = mockHost({ settings: { dataSourceMode: 'bots' } })
+  const host = mockHost({ settings: { dataSourceMode: 'bots', managerBotName: '项目经理' } })
   let worker = await mountWorker(createTestWorker(run, { botMetaLoader: dualBotMeta }), { host })
   try {
     const view = await worker.request('queue.getState', { tab: 'queue' })
@@ -3121,7 +3123,7 @@ test('磁盘残留 bot-7/bot.json 但 CLI 返回未找到 Bot 时静默降级单
     if (args[1] === 'chats') return { chats: [{ id: 'front-home', home: true }] }
     return {}
   }
-  const host = mockHost({ settings: { dataSourceMode: 'bots', stallWatchMode: 'off' } })
+  const host = mockHost({ settings: { dataSourceMode: 'bots', managerBotName: '项目经理', stallWatchMode: 'off' } })
   const w = await mountWorker(createTestWorker(run, { botMetaLoader: dualBotMeta }), { host })
   try {
     const first = await w.request('queue.getState', { tab: 'models' })
@@ -3140,16 +3142,22 @@ test('磁盘残留 bot-7/bot.json 但 CLI 返回未找到 Bot 时静默降级单
     assert.deepEqual((await w.request('queue.getState')).warnings, [])
   } finally { await w.deactivate() }
 
-  // 显式将 managerBotName 置空时，即使本地目录存在也不发起一次轮询
   managerItemPolls = 0
-  const hostEmpty = mockHost({ settings: { dataSourceMode: 'bots', managerBotName: '', stallWatchMode: 'off' } })
-  const w2 = await mountWorker(createTestWorker(run, { botMetaLoader: dualBotMeta }), { host: hostEmpty })
-  try {
-    const view = await w2.request('queue.getState', { tab: 'models' })
-    assert.equal(managerItemPolls, 0)
-    assert.deepEqual(view.warnings, [])
-    assert.deepEqual(view.botLayers, [{ name: '项目', exists: true, agent: 'antigravity' }])
-  } finally { await w2.deactivate() }
+  for (const managerBotName of [undefined, null, '']) {
+    const settings = { dataSourceMode: 'bots', stallWatchMode: 'off',
+      ...(managerBotName === undefined ? {} : { managerBotName }) }
+    const botMetaLoader = (name: string) => {
+      assert.equal(name, '项目')
+      return dualBotMeta(name)
+    }
+    const w2 = await mountWorker(createTestWorker(run, { botMetaLoader }), { host: mockHost({ settings }) })
+    try {
+      const view = await w2.request('queue.getState', { tab: 'models' })
+      assert.equal(managerItemPolls, 0)
+      assert.deepEqual(view.warnings, [])
+      assert.deepEqual(view.botLayers, [{ name: '项目', exists: true, agent: 'antigravity' }])
+    } finally { await w2.deactivate() }
+  }
 })
 
 test('UT-351 即时推送、唤醒触发(兼容404)、WS重连、强制绕过token缓存、kernel模式读取project-groups与schedulerLimits透传', async () => {

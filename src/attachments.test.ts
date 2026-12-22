@@ -1,7 +1,7 @@
 // @ts-ignore Node built-in
 import { Buffer } from 'node:buffer'
 // @ts-ignore Node built-in
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 // @ts-ignore Node built-in
 import { tmpdir } from 'node:os'
 // @ts-ignore Node built-in
@@ -11,10 +11,10 @@ import { fileURLToPath } from 'node:url'
 // @ts-ignore Node built-in
 import { runInNewContext } from 'node:vm'
 // @ts-ignore Node built-in
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID, webcrypto } from 'node:crypto'
 import { assert as orcaAssert, mockHost, mountWorker, test } from 'orca/testing'
 import {
-  appendAttachments, formatAttachmentManifest, normalizeAttachments,
+  appendAttachments, formatAttachmentManifest, MAX_ATTACHMENT_BYTES, normalizeAttachments,
   resolveTextOrAttachments, sanitizeAttachmentName, saveAttachment
 } from './attachments'
 import { createWorker } from './worker'
@@ -23,6 +23,8 @@ import {
   extractClipboardFiles, fileLocalPath, fileTypeLabel, formatBytesLabel, isLikelyImage
 } from './attachment-helpers'
 import type { KernelTask } from './kernel-client'
+import { ATTACHMENT_CHUNK_BASE64_CHARS } from './protocol'
+import type { AttachmentChunkRequest, AttachmentSaveRequest, AttachmentSaveResult } from './protocol'
 
 type FullAssert = typeof orcaAssert & {
   doesNotMatch(value: string, pattern: RegExp): void
@@ -303,6 +305,75 @@ test('worker 端到端：attachments.save 与全部 5 个输入 RPC 支持纯附
     await mounted.request('canvas.steerTask', { taskId: 't-ver', text: '', mode: 'steer', interruptVerify: true, attachments: [atts[0]] })
     const stopVerifyCall = kernelCalls.find(c => c.route === 'POST /api/tasks/t-ver/steer')!
     assert.ok(String(stopVerifyCall.body.message).includes(savedShot.path))
+  } finally {
+    await mounted.deactivate()
+  }
+}))
+
+test('2–4 MB 高清 PNG 通过面板分片 RPC 无损落盘，超限及中断清理临时文件', () => withTempDir(async dir => {
+  const worker = createWorker(async () => ({}), Date.now, () => ({ groups: [], stages: {}, archived: [] }),
+    () => {}, () => {}, {
+      attachmentsRoot: dir,
+      botMetaLoader: name => ({ name, exists: name === '项目', agent: 'antigravity' })
+    })
+  const mounted = await mountWorker(worker, { host: mockHost({ settings: { dataSourceMode: 'bots' } }) })
+  try {
+    const stage = join(dir, '.pending-attachments')
+    mkdirSync(stage)
+    const orphan = join(stage, 'a'.repeat(32) + '.part')
+    writeFileSync(orphan, 'old partial upload')
+    utimesSync(orphan, new Date(0), new Date(0))
+
+    const html = readFileSync(htmlPath, 'utf8')
+    const start = html.indexOf('const PANEL_ATTACHMENT_CHUNK_CHARS')
+    const end = html.indexOf('async function uploadPanelFiles', start)
+    let frameCount = 0
+    let failTransport = false
+    const savePanelFile = runInNewContext(html.slice(start, end) + '\nsavePanelFile', {
+      crypto: webcrypto,
+      async request(name: string, input: AttachmentChunkRequest) {
+        if (name === 'attachments.cancelUpload') return mounted.request(name, { uploadId: input.uploadId })
+        assert.equal(name, 'attachments.saveChunk')
+        assert.ok(Buffer.byteLength(JSON.stringify({ method: name, params: [input] })) < 200_000)
+        assert.ok(input.dataBase64.length <= ATTACHMENT_CHUNK_BASE64_CHARS)
+        frameCount++
+        if (failTransport && input.chunkIndex === 1) throw new Error('message too large')
+        return mounted.request('attachments.saveChunk', input)
+      }
+    }) as (input: AttachmentSaveRequest, size: number) => Promise<AttachmentSaveResult>
+
+    for (const size of [2 * 1024 * 1024, 4 * 1024 * 1024]) {
+      const original = randomBytes(size)
+      Buffer.from(PNG_1X1_BASE64, 'base64').copy(original)
+      const dataBase64 = original.toString('base64')
+      frameCount = 0
+      const saved = await savePanelFile({ name: '../screen.png', mimeType: 'image/png', dataBase64 }, size)
+      assert.equal(frameCount, Math.ceil(dataBase64.length / ATTACHMENT_CHUNK_BASE64_CHARS))
+      assert.equal(saved.name, 'screen.png')
+      assert.equal(saved.size, size)
+      assert.ok(saved.isImage)
+      assert.ok(readFileSync(saved.path).equals(original))
+      assert.deepEqual(readdirSync(stage), [])
+    }
+
+    const dataBase64 = 'A'.repeat(ATTACHMENT_CHUNK_BASE64_CHARS)
+    const chunk = {
+      uploadId: randomUUID().replace(/-/g, ''), chunkIndex: 0, totalChunks: 2, sizeBytes: 240_000, dataBase64
+    }
+    await mounted.request('attachments.saveChunk', chunk)
+    assert.equal(readdirSync(stage).length, 1)
+    await assert.rejects(mounted.request('attachments.saveChunk', {
+      ...chunk, chunkIndex: 1, sizeBytes: MAX_ATTACHMENT_BYTES + 1
+    }), /超过 25 MB/)
+    assert.deepEqual(readdirSync(stage), [])
+    await assert.rejects(mounted.request('attachments.saveChunk', {
+      ...chunk, uploadId: '../escape'
+    }), /编号无效/)
+    assert.deepEqual(readdirSync(stage), [])
+
+    failTransport = true
+    await assert.rejects(savePanelFile({ dataBase64: dataBase64.repeat(2) }, chunk.sizeBytes), /message too large/)
+    assert.deepEqual(readdirSync(stage), [])
   } finally {
     await mounted.deactivate()
   }

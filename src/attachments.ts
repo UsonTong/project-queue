@@ -3,10 +3,11 @@ import { Buffer } from 'node:buffer'
 // @ts-ignore Node built-in
 import { randomBytes } from 'node:crypto'
 // @ts-ignore Node built-in
-import { mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 // @ts-ignore Node built-in
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path'
-import type { AttachmentInput, AttachmentSaveRequest, AttachmentSaveResult } from './protocol'
+import { ATTACHMENT_CHUNK_BASE64_CHARS } from './protocol'
+import type { AttachmentChunkRequest, AttachmentInput, AttachmentSaveRequest, AttachmentSaveResult } from './protocol'
 
 export const DEFAULT_ATTACHMENTS_ROOT = 'C:\\Users\\SC990785\\.orca\\bots\\bot-3\\attachments'
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
@@ -170,10 +171,7 @@ export function saveAttachment(
   if (!input || typeof input !== 'object') {
     throw new Error('缺少附件参数，无法保存')
   }
-  const rootDir = resolve(opts.rootDir || DEFAULT_ATTACHMENTS_ROOT)
   const maxBytes = typeof opts.maxBytes === 'number' && opts.maxBytes > 0 ? opts.maxBytes : MAX_ATTACHMENT_BYTES
-  const now = opts.now ?? Date.now
-  const randomHex = opts.randomHex ?? (() => randomBytes(4).toString('hex'))
 
   const rawLocalPath = typeof input.localPath === 'string' ? input.localPath.trim() : ''
   if (rawLocalPath) {
@@ -232,7 +230,16 @@ export function saveAttachment(
     throw new Error(`附件超过 ${limitMb} MB 上限（当前 ${actualMb} MB），请改用本地路径或压缩后重试`)
   }
 
-  const safeName = sanitizeAttachmentName(input.name, parsedMime || undefined)
+  const attachment = attachmentDestination(input.name, parsedMime, buf.length, opts)
+  writeFileSync(attachment.path, buf)
+  return attachment
+}
+
+function attachmentDestination(name: unknown, parsedMime: string, size: number, opts: SaveAttachmentOptions): AttachmentSaveResult {
+  const rootDir = resolve(opts.rootDir || DEFAULT_ATTACHMENTS_ROOT)
+  const now = opts.now ?? Date.now
+  const randomHex = opts.randomHex ?? (() => randomBytes(4).toString('hex'))
+  const safeName = sanitizeAttachmentName(name, parsedMime || undefined)
   const finalMime = parsedMime || inferMimeType(safeName)
   const ts = now()
   const rand = randomHex().replace(/[^a-z0-9]/gi, '').slice(0, 12) || '0000'
@@ -244,13 +251,115 @@ export function saveAttachment(
     throw new Error('附件目标路径校验失败，已拒绝写入')
   }
   mkdirSync(dayDir, { recursive: true })
-  writeFileSync(dest, buf)
   return {
     name: safeName,
     path: dest,
     mimeType: finalMime,
-    size: buf.length,
+    size,
     isImage: isImageAttachment(finalMime, safeName)
+  }
+}
+
+const UPLOAD_IDLE_MS = 10 * 60_000
+const CHUNK_BYTES = ATTACHMENT_CHUNK_BASE64_CHARS / 4 * 3
+const UPLOAD_ID_RE = /^[a-f0-9]{32}$/
+const STAGED_NAME_RE = /^[a-f0-9]{32}\.part$/
+
+export function createAttachmentUploads(opts: Pick<SaveAttachmentOptions, 'rootDir'> = {}) {
+  const stageDir = join(resolve(opts.rootDir || DEFAULT_ATTACHMENTS_ROOT), '.pending-attachments')
+  const uploads = new Map<string, {
+    path: string
+    name?: string
+    mimeType: string
+    sizeBytes: number
+    nextIndex: number
+    timer?: ReturnType<typeof setTimeout>
+  }>()
+
+  function cancel(uploadId: string): boolean {
+    const upload = uploads.get(uploadId)
+    if (!upload) return false
+    clearTimeout(upload.timer)
+    uploads.delete(uploadId)
+    rmSync(upload.path, { force: true })
+    return true
+  }
+
+  function sweepExpired() {
+    const cutoff = Date.now() - UPLOAD_IDLE_MS
+    for (const entry of readdirSync(stageDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !STAGED_NAME_RE.test(entry.name)) continue
+      const path = join(stageDir, entry.name)
+      const stat = statSync(path, { throwIfNoEntry: false })
+      if (stat && stat.mtimeMs < cutoff) rmSync(path, { force: true })
+    }
+  }
+
+  function saveChunk(input: AttachmentChunkRequest): { attachment?: AttachmentSaveResult } {
+    const uploadId = input?.uploadId
+    if (typeof uploadId !== 'string' || !UPLOAD_ID_RE.test(uploadId)) throw new Error('附件上传编号无效')
+    try {
+      const { chunkIndex, totalChunks, sizeBytes, dataBase64, name, mimeType } = input
+      if (sizeBytes > MAX_ATTACHMENT_BYTES) throw new Error('附件超过 25 MB 上限，请压缩后重试')
+      if (!Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 ||
+          totalChunks !== Math.ceil(sizeBytes / CHUNK_BYTES) ||
+          !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+        throw new Error('附件分片大小或顺序无效，请重新上传')
+      }
+      const final = chunkIndex === totalChunks - 1
+      const expectedBytes = final ? sizeBytes - chunkIndex * CHUNK_BYTES : CHUNK_BYTES
+      if (typeof dataBase64 !== 'string' || dataBase64.length !== Math.ceil(expectedBytes / 3) * 4) {
+        throw new Error('附件分片长度无效，请重新上传')
+      }
+      const bytes = Buffer.from(dataBase64, 'base64')
+      if (bytes.length !== expectedBytes || bytes.toString('base64') !== dataBase64) {
+        throw new Error('附件分片编码无效，请重新上传')
+      }
+
+      let upload = uploads.get(uploadId)
+      if (!upload && chunkIndex === 0) {
+        if (uploads.size >= MAX_ATTACHMENTS_PER_MESSAGE) throw new Error('正在上传的附件过多，请稍后重试')
+        mkdirSync(stageDir, { recursive: true })
+        sweepExpired()
+        const path = join(stageDir, randomBytes(16).toString('hex') + '.part')
+        writeFileSync(path, '', { flag: 'wx' })
+        upload = {
+          path, name, mimeType: typeof mimeType === 'string' ? mimeType.trim().toLowerCase() : '',
+          sizeBytes, nextIndex: 0
+        }
+        uploads.set(uploadId, upload)
+      }
+      if (!upload || upload.nextIndex !== chunkIndex || upload.sizeBytes !== sizeBytes) {
+        throw new Error('附件分片顺序无效或上传已过期，请重新上传')
+      }
+      appendFileSync(upload.path, bytes)
+      clearTimeout(upload.timer)
+      if (final) {
+        if (statSync(upload.path).size !== sizeBytes) throw new Error('附件总大小校验失败，请重新上传')
+        const attachment = attachmentDestination(upload.name, upload.mimeType, sizeBytes, opts)
+        renameSync(upload.path, attachment.path)
+        uploads.delete(uploadId)
+        return { attachment }
+      }
+      upload.nextIndex++
+      upload.timer = setTimeout(() => {
+        try { cancel(uploadId) } catch { /* Retry stale-file cleanup on the next upload. */ }
+      }, UPLOAD_IDLE_MS)
+      return {}
+    } catch (error) {
+      cancel(uploadId)
+      throw error
+    }
+  }
+
+  return {
+    saveChunk,
+    cancel,
+    dispose() {
+      for (const id of uploads.keys()) {
+        try { cancel(id) } catch { /* Stale files are swept on the next upload. */ }
+      }
+    }
   }
 }
 
