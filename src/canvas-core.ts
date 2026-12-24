@@ -49,6 +49,7 @@ export function resolveTaskWorkflowMode(task: Pick<KernelTask, 'projectId' | 'wo
 }
 
 const terminal = new Set(['done', 'cancelled', 'failed'])
+export const CANVAS_RECENT_FAILURE_MS = 48 * 3600_000
 const queued = new Set(['queued', 'rework_queued'])
 const running = new Set(['claimed', 'running', 'verifying', 'reviewing', 'merging'])
 const labels: Record<string, string> = {
@@ -884,6 +885,10 @@ function computeKernelStageTimings(
   return [dispatchItem, codingItem, verifyItem, reviewItem, deliverItem]
 }
 
+function kernelParent(task: KernelTask) {
+  return str(task.parentTaskId ?? task.parent_task_id ?? task.fanoutParentId ?? task.spec?.parentTaskId).trim()
+}
+
 export function describeTask(
   task: KernelTask,
   trace: Trace | undefined,
@@ -924,8 +929,7 @@ export function describeTask(
   const verifyProfile: VerifyProfile = task.spec?.verifyProfile === 'fast' ? 'fast' : 'standard'
   const workflowMode = resolveTaskWorkflowMode(task)
   const blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy.filter((b): b is string => typeof b === 'string' && b.trim().length > 0) : []
-  const rawParent = task.parentTaskId ?? task.parent_task_id ?? task.spec?.parentTaskId
-  const parentTaskId = typeof rawParent === 'string' && rawParent.trim().length > 0 ? rawParent.trim() : undefined
+  const parentTaskId = kernelParent(task)
   const rawDepth = task.fanoutDepth ?? task.fanout_depth ?? task.spec?.fanoutDepth
   const fanoutDepth = typeof rawDepth === 'number' && Number.isFinite(rawDepth) && rawDepth >= 0 ? Math.floor(rawDepth) : undefined
   const wt = options.matchedWorktree
@@ -1032,6 +1036,12 @@ function botItemIdentity(item: Row, owner: string): string {
   return str(item.uid) || (owner + ':' + String(item.number ?? str(item.title)))
 }
 
+function botCanvasTaskId(item: Row, source: CanvasSource) {
+  const number = Number(item.number)
+  return `bot:${source}:${Number.isSafeInteger(number) && number > 0
+    ? number : str(item.uid) || safeText(str(item.title)) || '待办事项'}`
+}
+
 function botStatusOf(item: Row): string {
   const s = str(item.status).toLowerCase()
   return s === 'needs-you' ? 'needs_you' : s
@@ -1067,7 +1077,7 @@ function describeBotItem(
   const number = Number(item.number)
   const validNum = Number.isSafeInteger(number) && number > 0 ? number : undefined
   const title = safeText(str(item.title)) || (validNum ? `${owner} #${validNum}` : '待办事项')
-  const id = `bot:${source}:${validNum ?? (str(item.uid) || title)}`
+  const id = botCanvasTaskId(item, source)
   const createdAt = num(item.createdAt) || botItemTimestamp(item) || now
   const updatedAt = botItemTimestamp(item) || createdAt
   const closedAt = num(item.closedAt) || updatedAt
@@ -1413,6 +1423,36 @@ function readWorktreeReports(h: ReportHistory, wt: ParsedWorktree) {
   else if (wt.isWorking) delete h.exitedAt
 }
 
+function kernelModelFault(task: KernelTask) {
+  const signal = task.executionHealth
+  if (signal?.health !== 'model_failure') return ''
+  if (signal.failureClass === 'insufficient_balance') return '额度不足'
+  if (signal.httpStatus === 401 || signal.failureClass === 'auth_invalid') return '鉴权失败'
+  if (signal.httpStatus === 429 || signal.failureClass === 'rate_limited') return '请求受限'
+  if (signal.httpStatus === 502) return '服务不可用'
+  return '模型调用失败'
+}
+
+function mergeKernelReport(task: KernelTask, reports: ReportHistory, bot: string, model: string): ReportHistory {
+  const next = { ...reports }
+  const signal = task.executionHealth
+  const at = num(signal?.lastProgressAt)
+  const progress = safeText(str(signal?.lastProgress)).slice(0, 130)
+  if (at && progress && at > (next.progress?.at ?? 0)) next.progress = { at, text: progress }
+  const reason = kernelModelFault(task)
+  if (reason && (!next.fault || next.recoveredAt)) {
+    next.fault = { bot, model: model || '未知', reason, at: 0 }
+    delete next.recoveredAt
+  }
+  if (next.fault) next.fault = {
+    ...next.fault,
+    bot: next.fault.bot === '未知' ? bot : next.fault.bot,
+    model: next.fault.model === '未知' ? model || '未知' : next.fault.model
+  }
+  if (signal?.health === 'exited' || signal?.health === 'missing') next.exitedAt = next.exitedAt || -1
+  return next
+}
+
 export function canvasState(
   ledger: KernelLedger,
   history: CanvasHistory,
@@ -1478,9 +1518,42 @@ export function canvasState(
   const consumedBotItems = new Set<string>()
   const visibleKernelTaskIds = new Set<string>()
   const activeKernelTaskIds = new Set<string>()
-  for (const t of ledger.tasks) {
-    if (!includeProbes && probeIds.has(t.id)) continue
+  const eligibleTasks = ledger.tasks.filter(t => includeProbes || !probeIds.has(t.id))
+  const protectedTasks = new Set<string>()
+  const tasksById = new Map(eligibleTasks.map(t => [t.id, t]))
+  const childrenByParent = new Map<string, string[]>()
+  const dependenciesToVisit: KernelTask[] = []
+  for (const t of eligibleTasks) {
+    const parent = kernelParent(t)
+    if (parent) {
+      const children = childrenByParent.get(parent) ?? []
+      children.push(t.id)
+      childrenByParent.set(parent, children)
+    }
     if (!terminal.has(t.status)) activeKernelTaskIds.add(t.id)
+    const trace = history.traces.get(t.id)
+    const reports = trace?.reports ?? history.reports.get(t.id)
+    if (!terminal.has(t.status) || decisionByTask.has(t.id) ||
+      (t.status === 'failed' && now - Math.max(t.updatedAt, trace?.lastEventAt ?? 0) <= CANVAS_RECENT_FAILURE_MS) ||
+      (reports?.fault && !reports.recoveredAt) || kernelModelFault(t)) {
+      protectedTasks.add(t.id)
+      dependenciesToVisit.push(t)
+    }
+  }
+  for (const task of dependenciesToVisit) {
+    const parent = kernelParent(task)
+    const blockedBy: unknown = task.blockedBy
+    const predecessors = task.dependsOn ?? task.spec?.dependsOn
+    const refs = [parent, ...(childrenByParent.get(task.id) ?? []),
+      ...(Array.isArray(blockedBy) ? blockedBy : []),
+      ...(Array.isArray(predecessors) ? predecessors : [])]
+    for (const id of refs) {
+      if (typeof id !== 'string' || protectedTasks.has(id)) continue
+      const target = tasksById.get(id)
+      if (!target) continue
+      protectedTasks.add(id)
+      dependenciesToVisit.push(target)
+    }
   }
 
   const totals = { running: 0, queued: 0, decisions: 0, delivered: 0 }
@@ -1541,11 +1614,13 @@ export function canvasState(
     const closed = tasks.filter(t => terminal.has(t.status)).sort((a, b) => b.updatedAt - a.updatedAt)
     const done = closed.filter(t => t.status === 'done')
     const delivered = done.filter(t => t.updatedAt >= midnight).length
-    const recent = (done.length ? done : closed).slice(0, 2)
-    if (closed[0] && !recent.includes(closed[0])) recent.unshift(closed[0])
+    const recentIds = new Set((done.length ? done : closed).slice(0, 2).map(t => t.id))
+    if (closed[0]) recentIds.add(closed[0].id)
+    const visibleClosed = closed.filter(t => recentIds.has(t.id) || protectedTasks.has(t.id))
 
-    let rowOwnerDecisions = rowDecisions.filter(d => !d.taskId || !taskIds.has(d.taskId)).length
-    for (const t of [...recent.reverse(), ...live]) {
+    let rowOwnerDecisions = rowDecisions.filter(d => !d.taskId || !taskIds.has(d.taskId) ||
+      terminal.has(tasksById.get(d.taskId)?.status ?? '')).length
+    for (const t of [...visibleClosed.reverse(), ...live]) {
       visibleKernelTaskIds.add(t.id)
       const openDecision = decisionByTask.get(t.id)
       const wantsDecision = !terminal.has(t.status) && t.status !== 'paused' && (Boolean(openDecision) || t.status === 'needs_decision')
@@ -1582,7 +1657,11 @@ export function canvasState(
       }
       const recentHeartbeat = !!(reports.fault?.at && trace?.heartbeat && trace.heartbeat > reports.fault.at &&
         now - trace.heartbeat < STALL_THRESHOLD_MS)
-      presentHealth(described, reports, matchedWt?.isWorking || recentHeartbeat)
+      const enriched = mergeKernelReport(t, reports, frontBot, described.model || trace?.model || '')
+      presentHealth(described, enriched, matchedWt?.isWorking || recentHeartbeat)
+      if (enriched.progress && enriched.progress.at > (described.microActions?.[0]?.at ?? 0)) {
+        described.microActions = [enriched.progress, ...(described.microActions ?? [])].slice(0, 3)
+      }
       if (described.tone === 'decision') {
         rowOwnerDecisions += Math.max(1, rowDecisions.filter(d => d.taskId === t.id).length)
         projectHasKernelDecision.add(project.id)
@@ -1593,10 +1672,13 @@ export function canvasState(
     project.decisions += rowOwnerDecisions
     project.active ||= Boolean(live.length || delivered || project.decisions)
     project.delivered += delivered
-    if (closed.length > 0) {
+    const visibleClosedIds = new Set(visibleClosed.map(t => t.id))
+    const historyOnly = closed.filter(t => !visibleClosedIds.has(t.id))
+    if (historyOnly.length > 0) {
       const existingHistory = project.historyTasks ?? []
-      const describedClosed = closed.slice(0, 50).map(ct => describeTask(ct, history.traces.get(ct.id), now, undefined, { environment: env }))
+      const describedClosed = historyOnly.slice(0, 50).map(ct => describeTask(ct, history.traces.get(ct.id), now, undefined, { environment: env }))
       project.historyTasks = [...existingHistory, ...describedClosed]
+      project.omittedHistory = (project.omittedHistory ?? 0) + historyOnly.length - describedClosed.length
     }
     project.running += live.filter(t => running.has(t.status)).length
     project.queued += live.filter(t => queued.has(t.status)).length
@@ -1756,9 +1838,12 @@ export function canvasState(
     const lane = projects.get(laneId)
     if (!lane || !entries.length) continue
     entries.sort((a, b) => b.closedAt - a.closedAt)
-    const hist = entries.slice(0, 50).map(entry =>
+    const shown = new Set(lane.tasks.map(t => t.id))
+    const historyOnly = entries.filter(entry => !shown.has(botCanvasTaskId(entry.item, entry.source)))
+    const hist = historyOnly.slice(0, 50).map(entry =>
       describeBotItem(entry.item, entry.owner, entry.source, lane.members[0]?.id || lane.id, now))
     lane.historyTasks = [...(lane.historyTasks ?? []), ...hist]
+    lane.omittedHistory = (lane.omittedHistory ?? 0) + historyOnly.length - hist.length
   }
 
   const allCollisions = (options.collisions ?? []).filter(c => Boolean(c.file && c.taskIds.length >= 2))
@@ -1785,7 +1870,6 @@ export function canvasState(
     syncedAt: now,
     connected: true,
     totals: finalTotals,
-    ...(allCollisions.length > 0 ? { collisions: allCollisions } : {}),
     hiddenProbes,
     hiddenProjects,
     projects: [...projects.values()].sort((a, b) =>

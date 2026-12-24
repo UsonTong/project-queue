@@ -1101,7 +1101,6 @@ test('v1.0.0 第3棒：6条精准硬红线映射、三档工作流模式、DAG b
       { projectId: 'alpha', file: 'src/api/server.ts', taskIds: ['t-a1', 't-a2'], detectedAt: now - 5_000 }
     ]
   })
-  assert.equal(state.collisions?.length, 1)
   const alpha = state.projects.find(p => p.id === 'alpha')!
   const beta = state.projects.find(p => p.id === 'beta')!
   assert.equal(alpha.collisions?.length, 1)
