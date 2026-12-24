@@ -539,6 +539,7 @@ export function WorkbenchView({
               <span>显示隐藏/测试仓{hiddenProjects > 0 ? ` (${hiddenProjects})` : ''}</span>
             </label>
             <div className="sb-hint">已剥离 UT 个人待办与待拍板卡片（专归「项目待处理队列」）。</div>
+            {Boolean(state?.omittedHistory) && <div className="sb-hint">已省略 {state?.omittedHistory} 条更早历史记录</div>}
           </div>
         </aside>
 

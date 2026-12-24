@@ -22,8 +22,10 @@ import type { Row } from './queue-core'
 import { createWorker, loadBotMeta, loadModelConfig, loadProjectConfig, loadProjectGroups, resolveOrcaCli, saveModelConfig, saveProjectArchived, saveProjectStage } from './worker'
 import { fixture, scenarios } from './test-fixture'
 import { KernelClient, type KernelEvent, type KernelTask } from './kernel-client'
-import type { QueueCard } from './protocol'
+import type { CanvasStateChunk, QueueCard } from './protocol'
 import { BACKGROUND_CHAT_TITLE } from './background-chat'
+import { CANVAS_STATE_BYTE_LIMIT, canvasJsonBytes } from './canvas-snapshot'
+import { health } from './canvas-health'
 
 const testChat = { id: 'queue-background', title: BACKGROUND_CHAT_TITLE, home: false, closed: false }
 const botSend = (args: string[]) => args[0] === 'orchestration' && args[1] === 'send' && args[3]?.startsWith('bot:')
@@ -218,6 +220,121 @@ function fakeKernel() {
   const cleanup = () => rmSync(root, { recursive: true, force: true })
   return { seen, token, url, kernelConfigPath, settings, controls, fetcher, projects, tasks, decisions, project, decision, events, cursors, cleanup }
 }
+
+test('画布快照保留活跃、近期失败、决策、依赖和可信进度，历史裁剪不影响统计', async () => {
+  const now = new Date(2026, 0, 2, 12).getTime()
+  const kernel = fakeKernel()
+  const long = '说明🚧\n\\\"'.repeat(900)
+  const makeTask = (id: string, status: string, updatedAt = now): KernelTask => ({
+    id, status, projectId: 'k-alpha', title: id, priority: 0, queueOrder: 1, createdAt: updatedAt, updatedAt,
+    spec: { goal: long, acceptance: [long, long], constraints: [long] },
+    verdictEvidence: {
+      review: { status: 'passed', summary: long },
+      checks: [{ id: 'check', status: 'passed', detail: long }],
+      commands: [{ file: 'test', args: [long], exitCode: 0 }]
+    }
+  })
+  const day = 86400000
+  const history = Array.from({ length: 560 }, (_, i) => makeTask(
+    `history-${i}`, i < 32 ? 'done' : i % 2 ? 'cancelled' : 'done', i < 32 ? now - i * 100 : now - 12 * day
+  ))
+  const ancestor = makeTask('older-dependency', 'done', now - 20 * day)
+  const queued = { ...makeTask('queued', 'queued'), dependsOn: [ancestor.id], blockedBy: [ancestor.id], parentTaskId: ancestor.id }
+  const recentFailures = ['failed-1', 'failed-2', 'failed-3'].map(id => makeTask(id, 'failed', now - 1000))
+  const persistedFault: KernelTask = { ...makeTask('model-fault', 'failed', now - 9 * day), executionHealth: {
+    health: 'model_failure', failureClass: 'insufficient_balance', lastProgress: '已完成 2/5', lastProgressAt: now - 10 * day
+  } }
+  const active = [queued, makeTask('running', 'running'), makeTask('verifying', 'verifying'), makeTask('decision', 'needs_decision')]
+  kernel.tasks.splice(0, kernel.tasks.length, ...active, ...recentFailures, persistedFault, ancestor, ...history)
+  kernel.decisions.splice(0, kernel.decisions.length, { ...kernel.decision('open', 'decision', now), contextMd: long, question: long })
+  for (const [index, [eventType, payload]] of ([
+    ['task.dispatched', { provider: 'codex', model: 'fixture-model' }],
+    ['execution.progress', { message: '已完成 2/6' }],
+    ['execution.progress', { error: 'HTTP 429 model error ' + long, botName: '执行Bot', model: 'fixture-model' }],
+    ['lease.heartbeat', {}]
+  ] as const).entries()) {
+    kernel.events.push({ seq: index + 1, eventId: 'event-' + index, eventType, entityId: 'running', taskId: 'running', ts: now - 5000 + index, payload })
+  }
+  const w = await mountWorker(createTestWorker(async () => emptySources(), { clock: () => now, kernelFetch: kernel.fetcher }),
+    { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    const state = await w.request('canvas.getState')
+    const size = canvasJsonBytes(JSON.stringify(state))
+    console.log('Canvas mixed-load UTF-8 bytes:', size)
+    assert.ok(size < CANVAS_STATE_BYTE_LIMIT)
+    assert.equal(state.snapshotId, undefined)
+    assert.deepEqual(state.totals, { running: 2, queued: 1, decisions: 1, delivered: 32 })
+    const alpha = state.projects.find(project => project.kernelProjectId === 'k-alpha')!
+    const tasks = new Map(alpha.tasks.map(task => [task.id, task]))
+    for (const task of [...active, ...recentFailures, ancestor, persistedFault]) assert.ok(tasks.has(task.id), task.id)
+    assert.equal(state.omittedHistory, 552)
+    assert.equal(alpha.omittedHistory, 552)
+    assert.equal(tasks.get('decision')?.decision?.id, 'open')
+    assert.deepEqual(tasks.get('queued')?.predecessors, [ancestor.id])
+    assert.deepEqual(tasks.get('queued')?.blockedBy, [ancestor.id])
+    assert.equal(tasks.get('queued')?.parentTaskId, ancestor.id)
+    assert.ok((tasks.get('queued')?.spec?.goal?.length ?? 0) <= 320)
+    const reporting = health(tasks.get('running')!)
+    assert.equal(reporting?.bot, '执行Bot')
+    assert.equal(reporting?.model, 'fixture-model')
+    assert.equal(reporting?.execution, '执行中')
+    assert.equal(reporting?.reason, '请求受限')
+    assert.deepEqual(reporting?.progress, { text: '已完成 2/6', at: now - 4999 })
+    assert.deepEqual(health(tasks.get(persistedFault.id)!)?.progress, { text: '已完成 2/5', at: now - 10 * day })
+    assert.equal(health(tasks.get(persistedFault.id)!)?.execution, '失败')
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
+test('画布在必要数据本身超限时分帧，刷新期间仍能完整读取同一快照', async () => {
+  const kernel = fakeKernel()
+  const now = new Date(2026, 0, 2, 12).getTime()
+  const title = '多字节🚧\n\\\"\t'.repeat(100)
+  kernel.tasks.splice(0, kernel.tasks.length, ...Array.from({ length: 600 }, (_, i): KernelTask => ({
+    id: 'queue-' + i, projectId: 'k-alpha', title, status: 'queued', priority: 0, queueOrder: i, createdAt: now, updatedAt: now,
+    ...(i > 0 ? { blockedBy: ['queue-' + (i - 1)] } : {})
+  })))
+  kernel.decisions.length = 0
+  const w = await mountWorker(createTestWorker(async () => emptySources(), { clock: () => now, kernelFetch: kernel.fetcher }),
+    { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    const first = await w.request('canvas.getState')
+    const headerBytes = canvasJsonBytes(JSON.stringify(first))
+    assert.ok(headerBytes < CANVAS_STATE_BYTE_LIMIT)
+    assert.ok(first.snapshotId !== undefined)
+    const snapshotId = first.snapshotId!
+    kernel.tasks.pop()
+    const updated = await w.request('canvas.refresh', { forceUsage: false })
+    assert.ok(updated.snapshotId !== undefined && updated.snapshotId !== snapshotId)
+    assert.ok(canvasJsonBytes(JSON.stringify(updated)) < CANVAS_STATE_BYTE_LIMIT)
+    const pieces: string[] = []
+    let largest = 0
+    let offset: number | undefined = 0
+    while (offset !== undefined) {
+      const chunk: CanvasStateChunk = await w.request('canvas.stateChunk', { snapshotId, offset })
+      const size = canvasJsonBytes(JSON.stringify(chunk))
+      largest = Math.max(size, largest)
+      assert.ok(size < CANVAS_STATE_BYTE_LIMIT)
+      assert.ok(chunk.nextOffset === undefined || chunk.nextOffset > offset)
+      pieces.push(chunk.text)
+      offset = chunk.nextOffset
+    }
+    const full = JSON.parse(pieces.join('')) as typeof first
+    console.log('Canvas overflow UTF-8 bytes:', { headerBytes, largest, chunks: pieces.length })
+    assert.ok(pieces.length > 1)
+    assert.equal(full.compactDetails, true)
+    assert.equal(full.totals.queued, 600)
+    const tasks = full.projects.flatMap(project => project.tasks)
+    assert.deepEqual(tasks.map(task => task.id), Array.from({ length: 600 }, (_, i) => 'queue-' + i))
+    assert.deepEqual(tasks.at(-1)?.blockedBy, ['queue-598'])
+    assert.equal(tasks.at(-1)?.title, tasks[0].title)
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
 
 test('内核转发随后台刷新启动，重启接续游标，不重发历史完工或已投递事件', async () => {
   const kernel = fakeKernel()
@@ -2234,7 +2351,7 @@ test('v1.0.0 旧版 V1 内核 404/409 优雅降级，绝不崩溃并提示需切
     // Wave 3 endpoints gracefully degrade on legacy V1 404
     const state = await w.request('canvas.refresh')
     assert.equal(state.connected, true)
-    assert.equal(state.collisions, undefined)
+    assert.ok(state.projects.every(project => project.collisions === undefined))
 
     const rules = await w.request('canvas.projectRules', { projectId: 'k-alpha' })
     assert.equal(rules.supported, false)
@@ -2338,7 +2455,6 @@ test('v1.0.0 第3棒 V2 全链路：DAG 扇出汇聚、adhoc 无仓草稿、文�
   try {
     // 1. Collisions silently fetched and mounted on project
     const state = await w.request('canvas.getState')
-    assert.equal(state.collisions?.length, 1)
     const alpha = state.projects.find(p => p.kernelProjectId === 'k-alpha')!
     assert.equal(alpha.collisions?.length, 1)
     assert.equal(alpha.collisions?.[0].file, 'src/api/server.ts')

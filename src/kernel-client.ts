@@ -71,11 +71,18 @@ export type KernelTask = {
   createdAt: number; updatedAt: number; verdict?: string | null
   reworkCount?: number; maxRework?: number; deferCount?: number
   dependsOn?: string[]; blockedBy?: string[]; dagStatus?: string
-  parentTaskId?: string | null; parent_task_id?: string | null
+  parentTaskId?: string | null; parent_task_id?: string | null; fanoutParentId?: string | null
   fanoutDepth?: number | null; fanout_depth?: number | null
   workflowMode?: KernelWorkflowMode
   spec?: KernelTaskSpec
   verdictEvidence?: KernelVerdictEvidence | null
+  executionHealth?: {
+    health?: string
+    failureClass?: string | null
+    httpStatus?: number | null
+    lastProgress?: string | null
+    lastProgressAt?: number | null
+  } | null
 }
 export type KernelDecision = {
   id: string; projectId: string; taskId: string | null; kind: string; title: string; contextMd: string

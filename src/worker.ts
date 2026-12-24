@@ -27,6 +27,7 @@ import {
 import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
 import { CanvasHistory, canvasState, isBotHomeWorktree, stripAnsi } from './canvas-core.ts'
+import { createCanvasSnapshotTransport } from './canvas-snapshot.ts'
 import type { CanvasCollision, CanvasReworkGuide, CanvasState, VerifyProfile, WorkflowMode, WorkspaceKind } from './protocol'
 import type { KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
@@ -1508,6 +1509,7 @@ export function createWorker(
     // The canvas owns its HTTP reads and cursor. Both panels share CLI queries.
     const UT_BOT = 'UT'
     let history = new CanvasHistory()
+    const canvasTransport = createCanvasSnapshotTransport(clock)
     let canvas: CanvasState | undefined, reading: Promise<CanvasState> | undefined
     let readingForced = false
     let canvasClient: KernelClient | undefined
@@ -2788,14 +2790,14 @@ export function createWorker(
         else visiblePanels.delete(panel.id)
         return null
       }),
-      handlePanel('canvas.getState', input => {
+      handlePanel('canvas.getState', async input => {
         const includeProbes = input?.includeProbes === true
         const includeHidden = input?.includeHidden === true
         if (canvas && clock() - canvas.syncedAt < 3000) {
-          return withUsage((canvasIncludeProbes === includeProbes && canvasIncludeHidden === includeHidden) || !canvasLedger
-            ? canvas : buildCanvas(canvasLedger, canvas.syncedAt, includeProbes, canvasError, canvasCollisions, canvasLimits, includeHidden))
+          return canvasTransport.send(await withUsage((canvasIncludeProbes === includeProbes && canvasIncludeHidden === includeHidden) || !canvasLedger
+            ? canvas : buildCanvas(canvasLedger, canvas.syncedAt, includeProbes, canvasError, canvasCollisions, canvasLimits, includeHidden)))
         }
-        return withUsage(refreshCanvas(includeProbes, false, includeHidden))
+        return canvasTransport.send(await withUsage(refreshCanvas(includeProbes, false, includeHidden)))
       }),
       handlePanel('canvas.refresh', async input => {
         const force = input?.forceUsage !== false
@@ -2806,10 +2808,11 @@ export function createWorker(
           refreshCanvas(includeProbes, force, includeHidden),
           refreshBots ? refresh('manual') : undefined
         ])
-        return withUsage(refreshBots && result.connected && canvasLedger
+        return canvasTransport.send(await withUsage(refreshBots && result.connected && canvasLedger
           ? buildCanvas(canvasLedger, result.syncedAt, includeProbes, canvasError, canvasCollisions, canvasLimits, includeHidden)
-          : result, force)
+          : result, force))
       }),
+      handlePanel('canvas.stateChunk', canvasTransport.read),
       handlePanel('canvas.taskAction', taskAction),
       handlePanel('canvas.setConcurrency', setConcurrency),
       handlePanel('canvas.batchDispatch', batchDispatch),

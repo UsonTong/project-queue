@@ -11,7 +11,7 @@ import { executionLabel, health, reportingFault } from './canvas-health'
 import type {
   AttachmentInput, CanvasAction, CanvasCancelTaskResult, CanvasCheckItem, CanvasOpenQueueRequest, CanvasPolicy, CanvasPolicyPatch,
   CanvasPolicyResponse, CanvasProject, CanvasProjectRulesResult, CanvasSource, CanvasStageItem,
-  CanvasState, CanvasTask, CanvasTaskArtifactsResult, CanvasTaskLogsResult, CanvasTaskSignal, CanvasTaskSignalsResult,
+  CanvasState, CanvasStateChunk, CanvasTask, CanvasTaskArtifactsResult, CanvasTaskLogsResult, CanvasTaskSignal, CanvasTaskSignalsResult,
   CanvasTaskUsageResult, CanvasTrustMode, SchedulerLimits, VerifyProfile, WorkflowMode
 } from './protocol'
 import {
@@ -2681,7 +2681,19 @@ function App() {
     try {
       const req: { includeProbes: boolean; includeHidden: boolean; forceUsage?: boolean } = { includeProbes: probes, includeHidden: hidden }
       if (forceUsage !== undefined) req.forceUsage = forceUsage
-      const next = await rpc.request(force ? 'canvas.refresh' : 'canvas.getState', req)
+      let next = await rpc.request(force ? 'canvas.refresh' : 'canvas.getState', req)
+      if (next.snapshotId !== undefined) {
+        const snapshotId = next.snapshotId
+        const chunks: string[] = []
+        let offset: number | undefined = 0
+        while (offset !== undefined) {
+          if (n !== generation.current) return
+          const chunk: CanvasStateChunk = await rpc.request('canvas.stateChunk', { snapshotId, offset })
+          chunks.push(chunk.text)
+          offset = chunk.nextOffset
+        }
+        next = JSON.parse(chunks.join('')) as CanvasState
+      }
       if (n !== generation.current) return
       setState(next)
       setFailure(false)
@@ -3067,6 +3079,7 @@ function App() {
   return <CanvasContext.Provider value={contextValue}>
     <header>
       <div className="metrics">
+        {Boolean(state?.omittedHistory) && <span>已省略 {state?.omittedHistory} 条更早历史记录</span>}
         <span className="running"><i/>进行中 <b>{totals?.running ?? '–'}</b></span>
         {stalledTotal > 0 && (
           <span className="decision"><i/>疑似卡住 <b>{stalledTotal}</b></span>

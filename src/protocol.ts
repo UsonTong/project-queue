@@ -469,22 +469,27 @@ export type CanvasProject = {
   collisions?: CanvasCollision[]
   tasks: CanvasTask[]
   historyTasks?: CanvasTask[]
+  omittedHistory?: number
 }
 export type CanvasState = {
   connected: boolean
   syncedAt: number
   error?: string
   projects: CanvasProject[]
-  collisions?: CanvasCollision[]
   totals: { running: number; queued: number; delivered: number; decisions: number; stalled?: number }
   hiddenProbes?: number
   hiddenProjects?: number
   schedulerLimits?: SchedulerLimits
   modelIssues?: ModelIssue[]
   modelWarnings?: string[]
+  omittedHistory?: number
+  compactDetails?: boolean
+  snapshotId?: number
 }
 
 export type CanvasStateRequest = { includeProbes?: boolean; includeHidden?: boolean; forceUsage?: boolean } | undefined
+export type CanvasStateChunkRequest = { snapshotId: number; offset: number }
+export type CanvasStateChunk = { text: string; nextOffset?: number }
 export type CanvasUpdatedEvent = { reason: string; at: number; policy?: CanvasPolicy }
 export type CanvasOpenQueueRequest = { decisionId?: string; itemNumber?: number; botName?: string; tab?: TabId } | undefined
 export type CanvasSetConcurrencyRequest = { projectId: string; maxConcurrency: number }
@@ -817,6 +822,7 @@ declare module 'orca' {
     'attachments.cancelUpload': { input: { uploadId: string }; output: { cancelled: boolean } }
     'canvas.getState': { input: CanvasStateRequest; output: CanvasState }
     'canvas.refresh': { input: CanvasStateRequest; output: CanvasState }
+    'canvas.stateChunk': { input: CanvasStateChunkRequest; output: CanvasStateChunk }
     'canvas.taskAction': { input: { taskId: string; action: CanvasAction; reason?: string }; output: { message: string } }
     'canvas.setConcurrency': { input: CanvasSetConcurrencyRequest; output: CanvasSetConcurrencyResult }
     'canvas.batchDispatch': { input: CanvasBatchDispatchRequest; output: CanvasBatchDispatchResult }
