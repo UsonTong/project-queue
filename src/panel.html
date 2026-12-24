@@ -3846,6 +3846,12 @@ document.addEventListener('click', (e) => {
     } else if (act === 'toggle-archived') {
       ui.showArchived = !ui.showArchived;
       render();
+      if (ui.showArchived) {
+        void request('queue.refresh', undefined, { timeoutMs: 120000 }).then(acceptUpdate).catch(err => {
+          ui.error = String(err);
+          render();
+        });
+      }
     } else if (act === 'toggle-bg-expand') {
       const k = actBtn.dataset.key;
       if (k) {
@@ -4123,6 +4129,19 @@ window.orca.plugin.on('queue.focus', (payload) => {
   void loadView().catch(err => { ui.error = String(err); render(); });
 });
 window.orca.on('theme', () => { render(); });
+if (typeof IntersectionObserver === 'function') {
+  let intersecting = false;
+  const reportVisibility = () => {
+    void request('polling.visibility', { visible: intersecting && !document.hidden }).catch(() => {});
+  };
+  const observer = new IntersectionObserver(([entry]) => {
+    intersecting = entry.isIntersecting;
+    reportVisibility();
+  });
+  observer.observe(document.body);
+  document.addEventListener('visibilitychange', reportVisibility);
+  setInterval(reportVisibility, 30000);
+}
 if (typeof window.addEventListener === 'function') {
   window.addEventListener('resize', positionPopovers);
   window.addEventListener('scroll', positionPopovers, true);

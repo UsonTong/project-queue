@@ -1,6 +1,6 @@
 # 现行架构
 
-基线为 `master @ 40c039f`（2026-12-22，v1.0.5）。Orca 插件 `local.project-queue` 是无头多 Agent 编排的可视化控制面。默认由 `bot:项目` 与 `agent-kernel` V2 独立闭环运转。
+Orca 插件 `local.project-queue` 是无头多 Agent 编排的可视化控制面。默认由 `bot:项目` 与 `agent-kernel` V2 独立闭环运转。
 
 ```mermaid
 flowchart LR
@@ -31,6 +31,9 @@ flowchart LR
 ## 数据与通信
 
 - [`kernel-client.ts`](../src/kernel-client.ts) 从 `~/.config/agent-kernel/client.json` 读取地址与凭据。本机部署使用 `127.0.0.1:7420`。数据源默认 `hybrid`，也支持 `kernel` 和 `bots`。旧「项目经理」待办数据源须显式配置。
+- v1.0.6 起，队列的内核 WebSocket 推送和最多 15 秒一次的 HTTP 兜底与 CLI 缓存独立。画布保留自己的 HTTP 快照读取。插件设置默认 60 秒，Orca 活跃待办、Bot 对话和工作区查询在任一面板可见时至少间隔 60 秒，双面板不可见时至少间隔 180 秒。面板定期上报可见状态，关闭后租约自动过期。
+- 单次活跃查询最多取 100 条。逐页历史读取共享 10 分钟缓存，仓库注册表共享 5 分钟缓存。手动刷新及展开归档立即重新读取活跃和历史待办，提交答复或派活后立即安排活跃待办刷新。完工兜底回传随历史同步发现新结案项，自动同步时最多等到下一次历史刷新。
+- 同一 CLI 查询在进行中由调用方共用。停工巡检每 5 分钟独立运行，按页读取全局 worker 清单，其首页可供画布用量复用。巡检需要执行动作时按 Run 重新核对派发。
 - [`background-chat.ts`](../src/background-chat.ts) 按 Bot 串行发现、创建并复用「队列后台执行」专用子会话。后台投递用 `--chat`，禁传 `--item`。启动通道自检只读取会话列表。
 - [`attachments.ts`](../src/attachments.ts) 校验本地绝对路径后直接引用，零拷贝。有内容的上传经 `attachments.saveChunk` 传输，每片最多 160,000 个 Base64 字符，组装后写入 `~/.orca/bots/bot-3/attachments/`。
 - [`model-catalog.ts`](../src/model-catalog.ts) 实时读取 `orca agent models`，目录读取失败时用缓存降级。角色和项目覆写由 worker 保存在前台 Bot 的 `model-config.json`，本机对应 `~/.orca/bots/bot-3/model-config.json`。

@@ -68,6 +68,42 @@ test('停工巡检在后台运行，巡检未返回时仍可读取和刷新面�
   }
 })
 
+test('停工巡检与画布用量共用进行中的 worker-list，画布内核快照先返回', async () => {
+  const kernel = fakeKernel()
+  const started = gate(), blocked = gate()
+  let inventories = 0, usageReads = 0
+  const worker = await mountWorker(createTestWorker(async args => {
+    if (args[1] === 'run-list') return { runs: [{ id: 'run_1' }] }
+    if (args[1] === 'worker-list') {
+      inventories++
+      started.release()
+      await blocked.ready
+      return { workers: [] }
+    }
+    return fixture
+  }, {
+    kernelFetch: kernel.fetcher,
+    usageReader: run => async () => {
+      usageReads++
+      await run(['orchestration', 'worker-list', '--limit', '100', '--json', '--full'])
+      return undefined
+    }
+  }), { host: mockHost({ settings: { ...kernel.settings, stallWatchMode: 'dry-run' } }) })
+  try {
+    await promptly(started.ready)
+    assert.equal((await promptly(worker.request('canvas.getState'))).connected, true)
+    assert.equal(usageReads, 1)
+    assert.equal(inventories, 1)
+    blocked.release()
+    assert.equal((await worker.request('queue.stallReport')).runs, 1)
+    assert.equal(inventories, 1)
+  } finally {
+    blocked.release()
+    await worker.deactivate()
+    kernel.cleanup()
+  }
+})
+
 const dualBotMeta: NonNullable<TestWorkerOptions['botMetaLoader']> = name => ({
   name, exists: name === '项目' || name === '项目经理', agent: name === '项目' ? 'antigravity' : 'claude'
 })
@@ -573,13 +609,13 @@ test('混合模式显式启用双 Bot 后按仓库合并、按 ID 去重，内�
     const online = await w.request('queue.getState')
     assert.equal(online.activeCount, 4)
     assert.deepEqual(online.activeQueue.map(card => card.source), ['bot', 'kernel'])
-    assert.equal(cli.commands.length, 6)
+    assert.equal(cli.commands.length, 8)
     assert.equal(cli.commands.filter(args => args[0] === 'bot' && args[1] === 'chats' && args.includes('UT')).length, 1)
     assert.equal(cli.peak(), 2)
 
     await w.request('queue.addTask', { projectName: '双 Bot 项目', projectId: 'k-same-name', taskText: '指定内核项目' })
     assert.equal(kernel.tasks.at(-1)?.projectId, 'k-same-name')
-    assert.equal(cli.commands.length, 6)
+    assert.equal(cli.commands.length, 8)
     kernel.controls.offline = true
     await w.request('queue.refresh')
     const fallback = await w.request('queue.getState')
@@ -589,7 +625,7 @@ test('混合模式显式启用双 Bot 后按仓库合并、按 ID 去重，内�
     assert.ok(fallback.activeQueue.every(card => card.source === 'bot'))
     assert.equal((await w.request('queue.getState', { tab: 'projects' })).projects.length, 2)
     assert.ok(!JSON.stringify(fallback).includes(kernel.token))
-    assert.equal(cli.commands.length, 11)
+    assert.equal(cli.commands.filter(args => args[0] === 'repo').length, 1)
     assert.equal(cli.peak(), 2)
 
     kernel.controls.offline = false
@@ -602,7 +638,7 @@ test('混合模式显式启用双 Bot 后按仓库合并、按 ID 去重，内�
   }
 })
 
-test('仅双 Bot 模式只读后台待办，五条 CLI 最多两路且无内核请求', async () => {
+test('仅双 Bot 模式分别读取活跃及历史待办，CLI 最多两路且无内核请求', async () => {
   const cli = parallelBotCommands()
   const kernel = fakeKernel()
   const w = await mountWorker(createTestWorker(cli.run, { botMetaLoader: dualBotMeta, kernelFetch: kernel.fetcher }),
@@ -610,7 +646,7 @@ test('仅双 Bot 模式只读后台待办，五条 CLI 最多两路且无内核�
   try {
     assert.equal((await w.request('queue.getState')).activeCount, 2)
     assert.equal((await w.request('queue.getState')).kernelStatus, undefined)
-    assert.equal(cli.commands.length, 5)
+    assert.equal(cli.commands.length, 7)
     assert.equal(cli.peak(), 2)
     assert.deepEqual(kernel.seen, [])
   } finally {
@@ -627,9 +663,11 @@ function createTestWorker(run: NonNullable<WorkerArgs[0]>, {
   modelConfigLoader = () => ({ config: defaultModelConfig() }),
   modelConfigSaver = () => { throw new Error('测试需要注入模型配置写入器') },
   kernelFetch = async () => { throw new Error('测试需要注入内核连接') },
+  wsFactory,
   catalogLoader = async () => ({ agents: [], synced: true, fetchedAt: 0 }),
   botLaunchLoader = async () => null,
-  worktreeTimeoutMs
+  worktreeTimeoutMs,
+  usageReader
 }: TestWorkerOptions = {}) {
   return createWorker(async args => {
     if (botSend(args)) {
@@ -642,7 +680,7 @@ function createTestWorker(run: NonNullable<WorkerArgs[0]>, {
     }
     return result
   }, clock, readConfig, writeStage, writeArchived,
-    { botMetaLoader, modelConfigLoader, modelConfigSaver, kernelFetch, catalogLoader, botLaunchLoader, worktreeTimeoutMs })
+    { botMetaLoader, modelConfigLoader, modelConfigSaver, kernelFetch, wsFactory, catalogLoader, botLaunchLoader, worktreeTimeoutMs, usageReader })
 }
 
 test('识别决策、验收、Grill 盘点与盘清确认四类卡片并提取推荐项', () => {
@@ -772,16 +810,18 @@ async function promptly<T>(result: Promise<T>) {
 
 test('queue.respond 复用缓存，在两路刷新均阻塞时立即更新，随后自动推送新问题', async () => {
   const blocked = gate(), busy = gate(), followup = gate()
-  let reads = 0, waiting = 0
+  let worktreeReads = 0, activeReads = 0, waiting = 0
   const calls: string[][] = []
   const worker = await mountWorker(createTestWorker(async args => {
     calls.push(args)
-    if (args[0] === 'repo') reads++
-    if (reads === 2 && ['repo', 'worktree'].includes(args[0])) {
+    const activeItems = args[1] === 'item' && !args.includes('--all')
+    if (activeItems) activeReads++
+    if (args[0] === 'worktree') worktreeReads++
+    if (args[0] === 'worktree' && worktreeReads === 2 || activeItems && activeReads === 2) {
       if (++waiting === 2) busy.release()
       await blocked.ready
     }
-    if (args[1] === 'item' && reads >= 3) {
+    if (activeItems && activeReads >= 3) {
       followup.release()
       return { items: [{ ...fixture.items[0], lastEventId: 'next' }] }
     }
@@ -934,6 +974,7 @@ test('注入命令执行器检查分页、重复提交与后台路由', async ()
     if (args[0] === 'repo') return { repos: fixture.repos }
     if (args[0] === 'worktree') return { worktrees: [] }
     if (args[1] === 'item') {
+      if (!args.includes('--all')) return { items: [{ ...fixture.items[1], lastEventId: eventId }], nextCursor: 'open-more' }
       if (!args.includes('--cursor')) return { items: [{ ...fixture.items[1], lastEventId: eventId }], nextCursor: 'p2' }
       if (failPage) throw new Error('读取中断')
       return { items: [{ number: 90, title: '工作笔记归档', status: 'needs_you', lastEventId: 'e90' }] }
@@ -970,52 +1011,141 @@ test('注入命令执行器检查分页、重复提交与后台路由', async ()
     failPage = true
     await w.request('queue.refresh')
     const partial = await w.request('queue.getState')
-    assert.match(partial.warnings[0], /读取中断/)
+    assert.ok(partial.warnings.some(warning => /读取中断/.test(warning)))
     assert.equal(partial.activeCount, 2)
     assert.deepEqual(w.refusals, [])
   } finally { await w.deactivate() }
 })
 
-test('分页上限与重复游标保留已加载的页', async () => {
+test('历史读超过五页，重复游标保留已加载的页并告警', async () => {
   for (const repeating of [true, false]) {
     let pages = 0
     const run = async (args: string[]) => {
       if (args[1] !== 'item') return emptySources()
+      if (!args.includes('--all')) return { items: [], nextCursor: 'open-more' }
       pages++
-      return { items: [{ number: pages, status: 'needs_you' }], nextCursor: repeating ? 'again' : String(pages) }
+      return { items: [{ number: pages, status: 'needs_you' }], nextCursor: repeating ? 'again' : pages < 6 ? String(pages) : '' }
     }
     const w = await mountWorker(createTestWorker(run))
     try {
       const s = await w.request('queue.getState')
-      assert.equal(pages, repeating ? 2 : 5)
+      assert.equal(pages, repeating ? 2 : 6)
       assert.equal(s.activeCount, pages)
-      assert.equal(s.warnings.length, 1)
+      assert.equal(s.warnings.length, repeating ? 2 : 1)
     } finally { await w.deactivate() }
   }
 })
 
-test('状态事件合并刷新，定时刷新生效，停用时取消尚未触发的事件', async () => {
-  let reads = 0
+test('状态事件和定时刷新在 CLI 冷却内继续读取内核，停用时取消尚未触发的事件', async () => {
+  let reads = 0, httpReads = 0
+  const kernel = fakeKernel()
   const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
   const run = async (args: string[]) => {
     if (args[0] === 'repo') reads++
     return emptySources()
   }
-  const host = mockHost({ settings: { refreshSeconds: 5 } })
-  const w = await mountWorker(createTestWorker(run), { host })
+  const host = mockHost({ settings: { ...kernel.settings, refreshSeconds: 5 } })
+  const w = await mountWorker(createTestWorker(run, { kernelFetch: async (input, init) => {
+    if (new URL(String(input)).pathname === '/health') httpReads++
+    return kernel.fetcher(input, init)
+  } }), { host })
   const event = { workspaceId: 'ws', paneKey: 'main', state: 'working' as const, receivedAt: Date.now() }
   try {
     await w.emit('agent.status.changed', event)
     await w.emit('agent.status.changed', event)
     assert.equal(reads, 1)
     await delay(1700)
-    assert.equal(reads, 2)
+    assert.equal(reads, 1)
+    assert.equal(httpReads, 2)
     await delay(3600)
-    assert.equal(reads, 3)
+    assert.equal(reads, 1)
+    assert.equal(httpReads, 3)
     await w.emit('agent.status.changed', event)
-  } finally { await w.deactivate() }
+  } finally { await w.deactivate(); kernel.cleanup() }
   await delay(1650)
-  assert.equal(reads, 3)
+  assert.equal(httpReads, 3)
+})
+
+test('双面板共享 CLI 冷却，隐藏 180 秒、可见 60 秒、仓库 5 分钟、历史 10 分钟', async () => {
+  const kernel = fakeKernel()
+  const start = Date.now()
+  let now = start
+  let onMessage: ((message: unknown) => void) | undefined
+  let activeGate: ReturnType<typeof gate> | undefined
+  const calls: string[][] = []
+  const run = async (args: string[]) => {
+    calls.push(args)
+    if (args[1] === 'item') {
+      if (!args.includes('--all')) {
+        await activeGate?.ready
+        return { items: [{ ...fixture.items[0], lastEventId: 'bot-' + now }] }
+      }
+      return args.includes('--cursor')
+        ? { items: [fixture.items[6]] } : { items: [], nextCursor: 'history-2' }
+    }
+    return fixture
+  }
+  const counts = () => ({
+    repo: calls.filter(a => a[0] === 'repo').length,
+    worktrees: calls.filter(a => a[0] === 'worktree').length,
+    active: calls.filter(a => a[1] === 'item' && !a.includes('--all')).length,
+    history: calls.filter(a => a.includes('--all')).length
+  })
+  const w = await mountWorker(createTestWorker(run, {
+    clock: () => now, kernelFetch: kernel.fetcher,
+    wsFactory: () => ({
+      addEventListener: (type, fn) => { if (type === 'message') onMessage = fn },
+      close() {}
+    })
+  }), { host: mockHost({ settings: { ...kernel.settings, refreshSeconds: 15 } }) })
+  async function tick(elapsed: number) {
+    now = start + elapsed
+    onMessage?.({ data: '{"type":"changed"}' })
+    await new Promise(resolve => setTimeout(resolve, 300))
+    await w.request('canvas.getState')
+  }
+  try {
+    assert.deepEqual(counts(), { repo: 1, worktrees: 1, active: 1, history: 2 })
+    await tick(15_000)
+    await tick(179_000)
+    assert.deepEqual(counts(), { repo: 1, worktrees: 1, active: 1, history: 2 })
+    await tick(180_000)
+    assert.deepEqual(counts(), { repo: 1, worktrees: 2, active: 2, history: 2 })
+
+    await w.request('polling.visibility', { visible: true })
+    await tick(239_000)
+    assert.equal(counts().active, 2)
+    activeGate = gate()
+    kernel.decisions.push({ ...kernel.decisions[0], id: '新内核卡', taskId: null })
+    kernel.tasks.push({ ...kernel.tasks[0], id: '新内核任务', status: 'running' })
+    await tick(240_000)
+    assert.deepEqual(counts(), { repo: 1, worktrees: 3, active: 3, history: 2 })
+    assert.equal((await w.request('queue.getState')).kernelStatus?.pendingDecisions, 4)
+    assert.ok((await w.request('canvas.getState')).projects.some(p => p.tasks.some(t => t.id === '新内核任务')))
+    activeGate.release()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    await w.request('polling.visibility', { visible: true })
+    await tick(300_000)
+    assert.deepEqual(counts(), { repo: 2, worktrees: 4, active: 4, history: 2 })
+    await tick(600_000)
+    assert.deepEqual(counts(), { repo: 3, worktrees: 5, active: 5, history: 4 })
+
+    now += 1000
+    for (const decision of kernel.decisions) decision.status = 'answered'
+    activeGate = gate()
+    const manual = [w.request('queue.refresh'), w.request('queue.refresh')]
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(counts().active, 6)
+    activeGate.release()
+    await Promise.all(manual)
+    const updated = await w.request('queue.getState')
+    assert.equal(updated.activeQueue.find(card => card.source === 'bot')?.eventId, 'bot-' + now)
+    assert.deepEqual(counts(), { repo: 3, worktrees: 6, active: 6, history: 6 })
+  } finally {
+    activeGate?.release()
+    await w.deactivate()
+    kernel.cleanup()
+  }
 })
 
 test('Windows 下优先定位 resources/bin/orca.exe 且同步失败时底栏不误报已清空', async () => {
@@ -1254,8 +1384,8 @@ test('五条历史单无对话列表仍能逐条展示，刷新和本地跳过�
       await worker.request('queue.defer', { itemNumber: card.number, botName: card.botName })
     }
     assert.equal(seen.size, 5)
-    assert.deepEqual(calls.filter(args => args.includes('项目经理')).map(args => args.slice(0, 3)),
-      [['bot', 'item', 'list'], ['bot', 'item', 'list']])
+    assert.deepEqual(calls.filter(args => args.includes('项目经理')).map(args => args.includes('--all')),
+      [false, true, false, true])
     assert.ok(calls.every(args => !args.includes('send')))
   } finally { await worker.deactivate() }
 })
@@ -1285,7 +1415,7 @@ test('双 Bot 聚合同号待办，历史单回复按归属投递，派活走前
     { host: mockHost({ settings: { managerBotName: '项目经理' } }) })
   try {
     for (const operation of ['item', 'chats']) {
-      assert.deepEqual(calls.filter(args => args[1] === operation && !args.includes('UT')).map(args => args[args.indexOf('--bot') + 1]),
+      assert.deepEqual(calls.filter(args => args[1] === operation && !args.includes('UT') && !args.includes('--all')).map(args => args[args.indexOf('--bot') + 1]),
         operation === 'item' ? ['项目', '项目经理'] : ['项目'])
     }
     const queue = await w.request('queue.getState')

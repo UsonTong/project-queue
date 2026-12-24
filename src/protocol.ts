@@ -811,6 +811,7 @@ export type CanvasExportUsageResult = {
 
 declare module 'orca' {
   interface PluginRequests {
+    'polling.visibility': { input: { visible: boolean }; output: null }
     'attachments.save': { input: AttachmentSaveRequest; output: AttachmentSaveResult }
     'attachments.saveChunk': { input: AttachmentChunkRequest; output: { attachment?: AttachmentSaveResult } }
     'attachments.cancelUpload': { input: { uploadId: string }; output: { cancelled: boolean } }

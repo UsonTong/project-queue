@@ -2698,6 +2698,7 @@ function App() {
     let timer: number
     const poll = () => {
       clearTimeout(timer)
+      void rpc.request('polling.visibility', { visible: visible && !document.hidden }).catch(() => {})
       void load()
       timer = window.setTimeout(poll, visible && !document.hidden ? 4500 : 30000)
     }
@@ -2710,7 +2711,12 @@ function App() {
     observer.observe(document.body)
     document.addEventListener('visibilitychange', poll)
     poll()
-    return () => { observer.disconnect(); clearTimeout(timer); document.removeEventListener('visibilitychange', poll) }
+    return () => {
+      observer.disconnect()
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', poll)
+      void rpc.request('polling.visibility', { visible: false }).catch(() => {})
+    }
   }, [load])
 
   const prevProbes = useRef(includeProbes)
