@@ -10,6 +10,7 @@ function host() {
   const sends: string[][] = []
   const workers: Row[] = [], messages: Row[] = [], gates: Row[] = []
   const otherRun: Row[] = [], itemLookups: string[][] = []
+  const inventoryQueries: string[][] = []
   const reads = new Map<string, Row>(), inspectionCount = new Map<string, number>()
   let linkedItems = (_bot: string, _link: string, _cursor: string): Row => ({ items: [] })
   const storage = {
@@ -38,6 +39,15 @@ function host() {
       case 'run-list': return arg('--cursor') ? { runs: [{ id: 'run_2' }] } :
         { runs: [{ id: 'run_1', objective: '示例项目' }], nextCursor: 'page2' }
       case 'worker-list': {
+        if (!arg('--run')) {
+          inventoryQueries.push(args)
+          const inventory = [
+            ...workers.map(row => ({ ...row, runId: 'run_1' })),
+            ...otherRun.map(row => ({ ...row, runId: 'run_2' }))
+          ]
+          return arg('--cursor') ? { workers: inventory.slice(1) } :
+            { workers: inventory.slice(0, 1), nextCursor: inventory.length > 1 ? 'inventory2' : '' }
+        }
         if (arg('--run') === 'run_2') return { workers: otherRun }
         return arg('--cursor') ? { workers: workers.slice(1), page: { hasMore: false } } :
           { workers: workers.slice(0, 1), page: workers.length > 1 ? { hasMore: true, nextCursor: 'workers2' } : {} }
@@ -63,7 +73,7 @@ function host() {
       default: throw new Error('Unexpected command: ' + args.join(' '))
     }
   }
-  return { workers, messages, gates, reads, sends, add, run, storage, itemLookups, otherRun,
+  return { workers, messages, gates, reads, sends, add, run, storage, itemLookups, otherRun, inventoryQueries,
     linkItems: (lookup: typeof linkedItems) => { linkedItems = lookup }, advance: (delta: number) => { now += delta },
     failSend: () => { failSend = true }, waitAtSend: () => { waitingAtSend = true },
     options: { run, storage, clock: () => now, active: () => true, kernelWorkspace: (workspace: string) => workspace.includes('/pilot/'),
@@ -86,6 +96,7 @@ test('停工巡检按真实 CLI 字段分页识别四种停法，dry-run 零续�
   const report = await sweepStalls({ ...h.options, mode: 'dry-run' })
   assert.equal(report.runs, 2)
   assert.equal(report.errors, 0)
+  assert.equal(h.inventoryQueries.length, 2)
   assert.deepEqual(report.stalled.map(d => [d.dispatchId, d.kind]), [
     ['exited', 'exited'], ['idle', 'idle'], ['interrupt', 'interruption'], ['old-quota', 'exited'], ['quota', 'quota']
   ])

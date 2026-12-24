@@ -251,7 +251,24 @@ export async function sweepStalls(options: Options): Promise<StallReport> {
     if (dispatchId) return { reason: 'newer-dispatch', dispatchId }
   }
 
-  const openRuns = await paged(run, args('run-list'), 'runs')
+  const openRuns = (await paged(run, args('run-list'), 'runs')).filter(row =>
+    !['closed', 'completed', 'cancelled', 'canceled', 'archived', 'done', 'failed'].includes(field(row, 'status', 'state')))
+  // One inventory covers all runs and shares its first page with canvas usage.
+  // A scoped read is still required if Orca binds the CLI to a single run.
+  let bound = false
+  const inventory = await paged(async argv => {
+    const result = await run(argv)
+    bound ||= object(result.scope).source === 'bound'
+    return result
+  }, args('worker-list'), 'workers')
+  const workersByRun = new Map<string, Row[]>()
+  for (const worker of inventory) {
+    const id = field(worker, 'runId') || field(object(worker.projection), 'runId')
+    if (!id) continue
+    const workers = workersByRun.get(id)
+    if (workers) workers.push(worker)
+    else workersByRun.set(id, [worker])
+  }
   const pending: { stall: StalledDispatch; worker: ReturnType<typeof workerFields>; activity: number; fingerprint: string }[] = []
   const probed = new Set<string>()
   let index = 0
@@ -261,7 +278,7 @@ export async function sweepStalls(options: Options): Promise<StallReport> {
       const runRow = openRuns[index++], runId = str(runRow.id)
       if (!runId) continue
       try {
-        const workers = await readWorkers(runId)
+        const workers = bound ? await readWorkers(runId) : workersByRun.get(runId) ?? []
         report.runs++
         const candidates = workers.filter(row => {
           const w = workerFields(row)

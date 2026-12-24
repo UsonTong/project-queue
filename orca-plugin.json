@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "project-queue",
   "name": "项目待处理队列",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "集中查看各项目等你回复的事、盘一盘需求、防失联复盘，并给项目负责人发决定和新任务。",
   "engines": {
     "orca": ">=1.4.291"
@@ -108,11 +108,11 @@
       {
         "key": "refreshSeconds",
         "type": "integer",
-        "default": 15,
+        "default": 60,
         "minimum": 5,
-        "maximum": 120,
+        "maximum": 300,
         "title": "自动刷新间隔（秒）",
-        "description": "后台静默同步间隔，不消耗 AI 额度。"
+        "description": "内核最多每 15 秒兜底同步。Orca 活跃待办可见时至少间隔 60 秒，隐藏时至少 180 秒。"
       },
       {
         "key": "stallWatchMode",

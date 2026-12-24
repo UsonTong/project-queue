@@ -68,7 +68,11 @@ type WorkerConfig = {
 }
 const DEFAULT_USAGE_REPORT_DIR = 'C:\\Users\\SC990785\\Documents\\UT\\归档\\token-reports'
 const WORKTREE_QUERY_TIMEOUT_MS = 4000
-const WORKTREE_FAILURE_COOLDOWN_MS = 30000
+const VISIBLE_CLI_TTL_MS = 60_000
+const HIDDEN_CLI_TTL_MS = 180_000
+const REPO_CACHE_TTL_MS = 5 * 60_000
+const HISTORY_CACHE_TTL_MS = 10 * 60_000
+const PANEL_VISIBILITY_LEASE_MS = 75_000
 const WS_RETRY_BASE_MS = 1000
 const WS_RETRY_MAX_MS = 30000
 const WS_EVENT_DEBOUNCE_MS = 150
@@ -294,63 +298,46 @@ function limitCli(executeCommand: Execute): (args: string[], lowPriority?: boole
   }
 }
 
-async function loadSources(
-  run: Execute,
-  frontBot: string,
-  managerBot: string | null,
-  previous: Sources,
-  loadWorktrees?: (fallback: Row[]) => Promise<Row[]>
-) {
-  const warnings: string[] = []
-  let itemsComplete = true
-  let managerMissing = false
-  async function load(key: keyof Sources, label: string, args: string[], bot?: string): Promise<Row[]> {
-    const found = new Map<number, Row>(), cursors = new Set<string>()
-    const tag = (row: Row) => bot ? { ...row, __botName: bot } : row
-    const previousRows = previous[key].filter(row => !bot || belongsTo(row, frontBot) === bot)
-    let cursor = ''
-    try {
-      for (let page = 0; page < 5; page++) {
-        const result = await run(cursor ? [...args, '--cursor', cursor] : args)
-        if (!Array.isArray(result[key])) throw new Error('返回的数据缺少列表')
-        if (key !== 'items') return rows(result[key]).map(tag)
-        for (const row of rows(result.items)) found.set(Number(row.number), tag(row))
-        cursor = str(result.nextCursor)
-        if (!cursor) return [...found.values()]
-        if (cursors.has(cursor)) throw new Error('分页位置重复')
-        cursors.add(cursor)
-      }
-      throw new Error('已读取前 5 页，还有更多待办')
-    } catch (error) {
-      if (bot && bot === managerBot && isBotMissingError(error)) {
-        managerMissing = true
-        return []
-      }
-      warnings.push(label + '没有读全：' + errorText(error))
-      if (key !== 'items') return previousRows
-      itemsComplete = false
-      for (const old of previousRows) if (!found.has(Number(old.number))) found.set(Number(old.number), old)
-      return [...found.values()]
+function queryCache<T>(clock: () => number) {
+  const entries = new Map<string, { at: number; pending: boolean; result: Promise<T> }>()
+  return (key: string, ttl: number, force: boolean, load: () => Promise<T>): Promise<T> => {
+    const now = clock()
+    const entry = entries.get(key)
+    if (entry && (entry.pending || !force && now - entry.at < ttl)) return entry.result
+    for (const [name, cached] of entries) {
+      if (!cached.pending && now - cached.at >= HISTORY_CACHE_TTL_MS) entries.delete(name)
     }
+    const next = { at: now, pending: true, result: Promise.resolve().then(load).finally(() => {
+      next.at = clock()
+      next.pending = false
+    }) }
+    entries.set(key, next)
+    return next.result
   }
-  const bots = managerBot ? [frontBot, managerBot] : [frontBot]
-  const [repos, worktrees, botSources] = await Promise.all([
-    load('repos', '仓库', ['repo', 'list', '--json']),
-    loadWorktrees
-      ? loadWorktrees(previous.worktrees)
-      : load('worktrees', '工作区', ['worktree', 'ps', '--since', '24h', '--limit', '100', '--json']),
-    Promise.all(bots.map(async bot => {
-      const prefix = managerBot ? bot + ' · ' : ''
-      const [items, chats] = await Promise.all([
-        load('items', prefix + '待办', ['bot', 'item', 'list', '--bot', bot, '--all', '--limit', '100', '--json'], bot),
-        // Historical items carry their own chat metadata. Only the front Bot is routable.
-        bot === frontBot ? load('chats', prefix + '负责人对话', ['bot', 'chats', '--bot', bot, '--json'], bot) : []
-      ])
-      return { items, chats }
-    }))
-  ])
-  const data: Sources = { repos, worktrees, items: botSources.flatMap(s => s.items), chats: botSources.flatMap(s => s.chats) }
-  return { data, warnings, itemsComplete, managerMissing }
+}
+
+const REPO_LIST = ['repo', 'list', '--json']
+const WORKTREE_PS = ['worktree', 'ps', '--since', '24h', '--limit', '100', '--json']
+const closedBotItem = (row: Row) => ['done', 'closed', 'canceled', 'cancelled'].includes(str(row.status))
+const nextCursor = (result: Row) => str(result.nextCursor) || str(object(result.page).nextCursor)
+const hasMore = (result: Row) => Boolean(nextCursor(result)) || object(result.page).hasMore === true
+
+async function readItemHistory(run: Execute, args: string[]) {
+  const items: Row[] = [], cursors = new Set<string>()
+  let cursor = ''
+  try {
+    do {
+      const result = await run(cursor ? [...args, '--cursor', cursor] : args)
+      if (!Array.isArray(result.items)) throw new Error('返回的数据缺少列表')
+      items.push(...rows(result.items))
+      cursor = nextCursor(result)
+      if (cursors.has(cursor) || !cursor && hasMore(result)) throw new Error('待办历史分页未完成')
+      if (cursor) cursors.add(cursor)
+    } while (cursor)
+    return { items }
+  } catch (error) {
+    return { items, error }
+  }
 }
 
 function completionBody(item: Row, owner: string, number: number, title: string) {
@@ -388,12 +375,17 @@ export function createWorker(
     worktreeTimeoutMs = WORKTREE_QUERY_TIMEOUT_MS, attachmentsRoot = DEFAULT_ATTACHMENTS_ROOT }: WorkerConfig = {}
 ) {
   const run = limitCli(executeCommand)
-  const readUsage = usageReader?.(args => run(args, true))
+  const cliCache = queryCache<Row>(clock)
+  const historyCache = queryCache<Awaited<ReturnType<typeof readItemHistory>>>(clock)
+  const queryCli = (args: string[], ttl: number, force = false) =>
+    cliCache(JSON.stringify(args), ttl, force, () => run(args, true))
+  const workerInventory = (args: string[]) => queryCli(args, STALL_INTERVAL)
+  const readUsage = usageReader?.(args => args[0] === 'repo' ? queryCli(args, REPO_CACHE_TTL_MS) : workerInventory(args))
   // Polling and stall scans can occupy both read slots for an entire panel RPC.
   const deliver = limitCli(executeCommand)
   const attachmentUploads = createAttachmentUploads({ rootDir: attachmentsRoot })
   const subscriptions: Disposable[] = []
-  let poll: ReturnType<typeof setInterval> | undefined, configPoll: ReturnType<typeof setInterval> | undefined
+  let poll: ReturnType<typeof setInterval> | undefined
   let stallPoll: ReturnType<typeof setInterval> | undefined
   let debounce: ReturnType<typeof setTimeout> | undefined
   let afterAction: ReturnType<typeof setTimeout> | undefined
@@ -409,7 +401,6 @@ export function createWorker(
     clearTimeout(debounce)
     clearTimeout(afterAction)
     clearInterval(poll)
-    clearInterval(configPoll)
     clearInterval(stallPoll)
     attachmentUploads.dispose()
     for (const subscription of subscriptions.splice(0)) subscription.dispose()
@@ -591,7 +582,7 @@ export function createWorker(
     let modelConfig = defaultModelConfig(), modelWarning = ''
     let catalog: ModelCatalog = emptyCatalog(), catalogCheckedAt = 0, catalogSync: Promise<void> | undefined
     let launches: { launch: BotLaunch | null; error: string }[] = []
-    let revision = 0, warnings: string[] = [], itemsComplete = true
+    let revision = 0, warnings: string[] = [], itemsComplete = simulated
     let projectGroups: ProjectGroup[] = DEFAULT_GROUPS
     let projectStages: Record<string, string> = {}
     let projectArchived: string[] = []
@@ -600,6 +591,15 @@ export function createWorker(
     const bgRepairInFlight = new Set<string>()
     let state: QueueLocalState, snapshot: Snapshot
     let refreshing: Promise<Snapshot> | undefined
+    let backgroundRefreshing: Promise<Snapshot> | undefined
+    let refreshesHistory = false
+    const visiblePanels = new Map<string, number>()
+    let configuredCliInterval = VISIBLE_CLI_TTL_MS
+    const cliTtl = () => {
+      const now = clock()
+      for (const [id, expires] of visiblePanels) if (expires <= now) visiblePanels.delete(id)
+      return Math.max(configuredCliInterval, visiblePanels.size ? VISIBLE_CLI_TTL_MS : HIDDEN_CLI_TTL_MS)
+    }
     const storageKey = 'queueState'
     const archiveKey = (name: string) => 'queueState:' + name
     const stored = await orca.storage.get(storageKey)
@@ -815,6 +815,7 @@ export function createWorker(
       const home = homeChatFor(source.chats, bot, bot)
       const manager = separateManager()
       for (const item of done) {
+        if (stopped) return
         const key = keyOf(item), owner = belongsTo(item, bot), chatId = str(object(item.chat).id)
         if (!validNumber(item) || Object.hasOwn(state.reportedDone, key)) continue
         if (owner !== manager && !(owner === bot && chatId && chatId !== home)) continue
@@ -875,25 +876,96 @@ export function createWorker(
       return cfg
     }
 
-    async function loadBotData() {
+    async function readBotItems(name: string, previous: Row[], force: boolean, forceHistory: boolean) {
+      const args = ['bot', 'item', 'list', '--bot', name, '--limit', '100', '--json']
+      const historyArgs = [...args, '--all']
+      const active = await queryCli(args, cliTtl(), force).then(result => {
+        if (!Array.isArray(result.items)) throw new Error('返回的数据缺少列表')
+        return { items: rows(result.items), incomplete: hasMore(result), error: undefined }
+      }).catch(error => ({ items: [], incomplete: true, error }))
+      if (isBotMissingError(active.error)) throw active.error
+      const archived = await historyCache(name, HISTORY_CACHE_TTL_MS, forceHistory,
+        () => readItemHistory(args => run(args, true), historyArgs))
+      const items = new Map<number, Row>()
+      if (archived.error || active.incomplete) {
+        for (const row of previous) {
+          if (closedBotItem(row) ? archived.error : active.incomplete) items.set(Number(row.number), row)
+        }
+      }
+      for (const row of archived.items) {
+        if (closedBotItem(row) || active.incomplete && (forceHistory || !previous.length)) items.set(Number(row.number), row)
+      }
+      for (const row of active.items) items.set(Number(row.number), row)
+      return {
+        items: [...items.values()].map(row => ({ ...row, __botName: name })),
+        warnings: [
+          ...(active.error ? ['活跃待办读取失败：' + errorText(active.error)] : []),
+          ...(active.incomplete && !active.error ? ['活跃待办超过 100 条，可刷新历史以补全'] : []),
+          ...(archived.error ? ['待办历史没有读全：' + errorText(archived.error)] : [])
+        ],
+        complete: !active.incomplete && !archived.error
+      }
+    }
+
+    const botSyncs = new Map<string, Promise<void>>()
+    function loadBotData(force = false, forceHistory = false): Promise<void> {
       if (simulated) {
         for (const key of Object.keys(source) as (keyof Sources)[]) source[key] = rows(fixture[key])
-        return
+        return Promise.resolve()
       }
+      const front = bot
       const manager = separateManager()
-      const loaded = await loadSources(run, bot, manager, source, fallback => fetchWorktrees({ respectTtl: false, force: false, fallback }))
-      if (loaded.managerMissing && manager) {
-        absentManagers.add(manager)
-        botLayers = botLayers.slice(0, 1)
-      }
-      source = loaded.data
-      if (loaded.data.worktrees.length) {
-        canvasWorktreesCache = loaded.data.worktrees
-        canvasWorktreesFetchedAt = clock()
-      }
-      applyProjectGroupsConfig(loaded.warnings)
-      itemsComplete = loaded.itemsComplete
-      await checkDone()
+      const key = JSON.stringify([front, manager])
+      const existing = botSyncs.get(key)
+      if (existing) return existing
+      const previous = source
+      const pending = (async () => {
+        const notices: string[] = []
+        let complete = true, managerMissing = false
+        async function list(field: 'repos' | 'chats', label: string, args: string[], ttl: number, force = false) {
+          try {
+            const result = await queryCli(args, ttl, force)
+            if (!Array.isArray(result[field])) throw new Error('返回的数据缺少列表')
+            return rows(result[field])
+          } catch (error) {
+            notices.push(label + '没有读全：' + errorText(error))
+            return previous[field]
+          }
+        }
+        const [repos, worktrees, chats, items] = await Promise.all([
+          list('repos', '仓库', REPO_LIST, REPO_CACHE_TTL_MS),
+          fetchWorktrees(force),
+          list('chats', '负责人对话', ['bot', 'chats', '--bot', front, '--json'], cliTtl(), force),
+          Promise.all((manager ? [front, manager] : [front]).map(async name => {
+            const previousItems = previous.items.filter(row => belongsTo(row, front) === name)
+            try {
+              const result = await readBotItems(name, previousItems, force, forceHistory)
+              notices.push(...result.warnings.map(warning => name + ' · ' + warning))
+              complete &&= result.complete
+              return result.items
+            } catch (error) {
+              if (name === manager && isBotMissingError(error)) {
+                managerMissing = true
+                return []
+              }
+              notices.push(name + ' · 待办没有读全：' + errorText(error))
+              complete = false
+              return previousItems
+            }
+          }))
+        ])
+        if (stopped || front !== bot || manager !== separateManager() || mode === 'kernel') return
+        if (managerMissing && manager) {
+          absentManagers.add(manager)
+          botLayers = botLayers.slice(0, 1)
+        }
+        source = { repos, worktrees, chats, items: items.flat() }
+        applyProjectGroupsConfig(notices)
+        itemsComplete = complete
+        await checkDone()
+      })().finally(() => { botSyncs.delete(key) })
+      botSyncs.set(key, pending)
+      return pending
     }
 
     function journalStorage(key: string): ForwardStorage {
@@ -942,7 +1014,7 @@ export function createWorker(
       const beforeRead = kernelWrites
       if (!forwardCheck) {
         forwardCheck = '进行中'
-        void checkForwardChannel(args => run(args, true)).then(result => {
+        void checkForwardChannel(args => queryCli(args, cliTtl())).then(result => {
           if (stopped) return
           forwardCheck = result
           orca.log('转发通道自检 → bot:UT ' + result)
@@ -981,14 +1053,6 @@ export function createWorker(
         ledger = undefined
         truncated = false
       }
-    }
-
-    async function loadData() {
-      if (mode === 'kernel' && !simulated) applyProjectGroupsConfig()
-      await Promise.all([
-        mode === 'kernel' ? undefined : loadBotData(),
-        mode === 'bots' ? undefined : loadKernelData()
-      ])
     }
 
     async function loadLaunches() {
@@ -1039,18 +1103,54 @@ export function createWorker(
       return catalogSync
     }
 
-    async function refreshState() {
-      loadLayerConfig()
-      await Promise.all([loadData(), loadLaunches()])
-      rules.clear()
-      void syncCatalog()
+    async function publishRefresh() {
       const current = await publish()
       await dispatchBackgroundRepairs(current.backgroundRepair ?? [])
       return snapshot
     }
 
-    function refresh() {
-      if (!refreshing) refreshing = serialize(refreshState).finally(() => { refreshing = undefined })
+    const botPublications = new WeakMap<Promise<void>, Promise<Snapshot | undefined>>()
+    async function refreshState(force = false, forceHistory = false, waitBot = true) {
+      loadLayerConfig()
+      if (mode === 'kernel' && !simulated) applyProjectGroupsConfig()
+      const botRead = mode === 'kernel' ? undefined : loadBotData(force, forceHistory)
+      let botPublished = botRead && botPublications.get(botRead)
+      if (!waitBot && botRead && !botPublished) {
+        botPublished = botRead.then(() => {
+          if (!stopped) return serialize(publishRefresh)
+        }).catch(e => {
+          if (!stopped) orca.log(errorText(e))
+          return undefined
+        })
+        botPublications.set(botRead, botPublished)
+      }
+      await Promise.all([mode === 'bots' ? undefined : loadKernelData(), loadLaunches()])
+      rules.clear()
+      void syncCatalog()
+      if (waitBot && botRead) {
+        await botRead
+      }
+      return { current: await publishRefresh(), botPublished }
+    }
+
+    function refresh(reason: 'automatic' | 'action' | 'manual' = 'automatic', waitForInitialBot = false): Promise<Snapshot> {
+      if (reason === 'automatic' && backgroundRefreshing) return backgroundRefreshing
+      if (reason === 'automatic') {
+        const kicked = serialize(() => refreshState(false, false, simulated))
+        backgroundRefreshing = kicked.then(({ current }) => current).finally(() => { backgroundRefreshing = undefined })
+        return waitForInitialBot
+          ? backgroundRefreshing.then(() => kicked).then(async ({ current, botPublished }) => await botPublished || current)
+          : backgroundRefreshing
+      }
+      if (refreshing && reason === 'manual' && !refreshesHistory) {
+        return refreshing.then(() => refresh(reason), () => refresh(reason))
+      }
+      if (!refreshing) {
+        refreshesHistory = reason === 'manual'
+        refreshing = serialize(() => refreshState(true, refreshesHistory, simulated))
+          .then(async ({ current, botPublished }) => await botPublished || current)
+          .finally(() => { refreshing = undefined })
+      }
       return refreshing
     }
 
@@ -1077,12 +1177,15 @@ export function createWorker(
         return project?.name || str(repo?.name) || workspace.replaceAll('\\', '/').match(/\/workspaces\/([^/]+)\//)?.[1] || ''
       }
       stallScan = sweepStalls({
-        run: args => run(args, true), sendBackground, clock, mode: sampledMode, active: () => !stopped && watchMode === 'active',
+        run: args => args[1] === 'worker-list'
+          ? args.includes('--run') ? queryCli(args, 0) : workerInventory(args)
+          : run(args, true),
+        sendBackground, clock, mode: sampledMode, active: () => !stopped && watchMode === 'active',
         botForSession: async address => {
           const id = address.slice('orca_session_id:'.length)
           for (const name of new Set([bot, KERNEL_TARGET.slice(4)])) {
             try {
-              const result = await run(['bot', 'chats', '--bot', name, '--json'], true)
+              const result = await queryCli(['bot', 'chats', '--bot', name, '--json'], cliTtl())
               if (!Array.isArray(result.chats)) throw new Error('无法核对停工通知的 Bot 对话')
               if (rows(result.chats).some(chat => str(chat.id) === id)) return 'bot:' + name
             } catch (error) {
@@ -1110,8 +1213,10 @@ export function createWorker(
       clearTimeout(afterAction)
       afterAction = setTimeout(() => {
         // An overlapping poll may have sampled the queue before delivery.
-        if (refreshing) void refreshing.then(refreshAfterAction, refreshAfterAction)
-        else background()
+        if (refreshing || botSyncs.size) {
+          void Promise.allSettled([refreshing, ...botSyncs.values()]).then(refreshAfterAction)
+        }
+        else void refresh('action').catch(e => { if (!stopped) orca.log(String(e)) })
       }, 250)
     }
     function publishAction() {
@@ -1137,6 +1242,7 @@ export function createWorker(
         switchingSource = true
         try {
           await Promise.allSettled(inFlight.values())
+          await Promise.allSettled(botSyncs.values())
           await writes
           await change()
         } finally { switchingSource = false }
@@ -1144,18 +1250,10 @@ export function createWorker(
     }
     function schedule(seconds: unknown) {
       clearInterval(poll)
-      clearInterval(configPoll)
       if (simulated || stopped) return
-      const interval = Math.min(120, Math.max(5, Number(seconds) || 15))
-      poll = setInterval(background, 1000 * interval)
-      if (interval > 15) configPoll = setInterval(() => {
-        void serialize(async () => {
-          const previousManager = separateManager()
-          loadLayerConfig()
-          if (previousManager !== separateManager()) await loadData()
-          await publish()
-        }).catch(e => { if (!stopped) orca.log(String(e)) })
-      }, 15000)
+      const interval = Math.min(300, Math.max(5, Number(seconds) || 60))
+      configuredCliInterval = 1000 * interval
+      poll = setInterval(background, 1000 * Math.min(15, interval))
     }
     function onCard({ itemNumber, botName, decisionId }: PluginRequestInput<'queue.defer'>,
       action: (card: QueueCard) => Promise<QueueUpdate>) {
@@ -1407,13 +1505,11 @@ export function createWorker(
       })
     }
 
-    // The canvas owns its reads and cursor. It never runs the Bot CLI scan,
-    // waits for serialize(), or consumes the notification journal's receipts.
+    // The canvas owns its HTTP reads and cursor. Both panels share CLI queries.
     const UT_BOT = 'UT'
-    const UT_CACHE_TTL_MS = 15000
-    const WORKTREE_CACHE_TTL_MS = 10000
     let history = new CanvasHistory()
     let canvas: CanvasState | undefined, reading: Promise<CanvasState> | undefined
+    let readingForced = false
     let canvasClient: KernelClient | undefined
     let canvasLedger: KernelLedger | undefined
     let canvasLimits: SchedulerLimits | undefined
@@ -1422,61 +1518,30 @@ export function createWorker(
     let canvasIncludeProbes = false
     let canvasIncludeHidden = false
     let utItemsCache: Row[] = []
-    let utItemsFetchedAt = 0
+    let utItemsFetchedAt = -Infinity
     let utItemsLoading: Promise<Row[]> | undefined
-    let canvasWorktreesCache: Row[] = []
-    let canvasWorktreesFetchedAt = 0
-    let canvasWorktreesFailedAt = 0
-    let canvasWorktreesLoading: Promise<Row[]> | undefined
+    let canvasWorktreesCache: Row[] | undefined
+    let cachedUsage: Awaited<ReturnType<NonNullable<typeof readUsage>>>
+    let usageLoading: Promise<void> | undefined
     function invalidateCanvas() {
       canvas = reading = canvasClient = canvasLedger = canvasLimits = canvasError = undefined
       canvasCollisions = []
       history = new CanvasHistory()
     }
-    async function fetchWorktrees({
-      respectTtl = true,
-      force = false,
-      fallback = source.worktrees
-    }: { respectTtl?: boolean; force?: boolean; fallback?: Row[] } = {}): Promise<Row[]> {
+    async function fetchWorktrees(force = false): Promise<Row[]> {
       if (simulated) return source.worktrees
-      const cached = () => canvasWorktreesCache.length ? canvasWorktreesCache : fallback
-      const now = clock()
-      if (!force && respectTtl && canvasWorktreesFetchedAt && now - canvasWorktreesFetchedAt < WORKTREE_CACHE_TTL_MS) {
+      const cached = () => canvasWorktreesCache ?? source.worktrees
+      const inflight = queryCli(WORKTREE_PS, cliTtl(), force).then(result => {
+        if (Array.isArray(result.worktrees) && result.worktrees !== canvasWorktreesRaw) {
+          canvasWorktreesRaw = result.worktrees
+          canvasWorktreesCache = rows(result.worktrees)
+        }
         return cached()
-      }
-      if (!force && canvasWorktreesFailedAt && now - canvasWorktreesFailedAt < WORKTREE_FAILURE_COOLDOWN_MS) {
-        return cached()
-      }
-      if (!canvasWorktreesLoading) {
-        const pending = run(['worktree', 'ps', '--since', '24h', '--limit', '100', '--json'], true)
-          .then(result => {
-            if (Array.isArray(result.worktrees)) {
-              canvasWorktreesCache = rows(result.worktrees)
-              canvasWorktreesFetchedAt = clock()
-              canvasWorktreesFailedAt = 0
-              if (source.worktrees !== canvasWorktreesCache) source = { ...source, worktrees: canvasWorktreesCache }
-              return canvasWorktreesCache
-            }
-            canvasWorktreesFailedAt = clock()
-            return cached()
-          })
-          .catch(() => {
-            canvasWorktreesFailedAt = clock()
-            return cached()
-          })
-          .finally(() => {
-            if (canvasWorktreesLoading === pending) canvasWorktreesLoading = undefined
-          })
-        canvasWorktreesLoading = pending
-      }
-      const inflight = canvasWorktreesLoading
+      }).catch(cached)
       if (!(worktreeTimeoutMs > 0)) return inflight
       let timer: ReturnType<typeof setTimeout> | undefined
       const timedOut = new Promise<Row[]>(resolve => {
-        timer = setTimeout(() => {
-          canvasWorktreesFailedAt = clock()
-          resolve(cached())
-        }, worktreeTimeoutMs)
+        timer = setTimeout(() => resolve(cached()), worktreeTimeoutMs)
         const maybeTimer = timer as { unref?: () => void }
         maybeTimer.unref?.()
       })
@@ -1486,22 +1551,18 @@ export function createWorker(
         clearTimeout(timer)
       }
     }
-    function loadCanvasWorktrees(force = false): Promise<Row[]> {
-      return fetchWorktrees({ respectTtl: true, force, fallback: source.worktrees })
-    }
+    let canvasWorktreesRaw: unknown
     async function loadCanvasUtItems(force = false): Promise<Row[]> {
       if (simulated || mode === 'kernel') return utItemsCache
       if (!botMetaLoader(UT_BOT).exists) return []
       const now = clock()
-      if (!force && utItemsFetchedAt && now - utItemsFetchedAt < UT_CACHE_TTL_MS) return utItemsCache
       if (utItemsLoading) return utItemsLoading
+      if (!force && now - utItemsFetchedAt < cliTtl()) return utItemsCache
+      utItemsFetchedAt = now
       utItemsLoading = (async () => {
         try {
-          const result = await run(['bot', 'item', 'list', '--bot', UT_BOT, '--all', '--limit', '100', '--json'], true)
-          if (Array.isArray(result.items)) {
-            utItemsCache = rows(result.items).map(row => ({ ...row, __botName: UT_BOT }))
-            utItemsFetchedAt = clock()
-          }
+          const result = await readBotItems(UT_BOT, utItemsCache, force, force)
+          utItemsCache = result.items
         } catch {
           // Keep previous cache on transient CLI errors; never block or break canvas.
         }
@@ -1512,8 +1573,15 @@ export function createWorker(
     async function withUsage(result: CanvasState | Promise<CanvasState>, force = false) {
       const state = await result
       if (!readUsage) return state
-      const trees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
-      return { ...state, usage: await readUsage(state.projects, trees, clock(), history.dispatches, source.repos, force) }
+      const trees = canvasWorktreesCache ?? source.worktrees
+      if (!usageLoading) {
+        usageLoading = readUsage(state.projects, trees, clock(), history.dispatches, source.repos, force)
+          .then(usage => { cachedUsage = usage })
+          .catch(error => { if (!stopped) orca.log('用量读取失败：' + errorText(error)) })
+          .finally(() => { usageLoading = undefined })
+      }
+      if (force) await usageLoading
+      return { ...state, usage: cachedUsage }
     }
     function buildCanvas(
       data: KernelLedger,
@@ -1525,7 +1593,7 @@ export function createWorker(
       includeHidden = false
     ): CanvasState {
       const frontItems = source.items.filter(item => belongsTo(item, bot) === bot)
-      const activeWorktrees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
+      const activeWorktrees = canvasWorktreesCache ?? source.worktrees
       const next = canvasState(data, history, at, snapshot.projects, {
         includeProbes,
         includeHidden,
@@ -1571,13 +1639,14 @@ export function createWorker(
           applyProjectGroupsConfig()
           if (forceUt && ledger) await publish()
         }
+        const cliReads = Promise.all([loadCanvasUtItems(forceUt), fetchWorktrees(forceUt && mode === 'kernel')])
+          .catch(error => { if (!stopped) orca.log('画布 Orca 查询失败：' + errorText(error)) })
         const [data, eventError, collisions] = await Promise.all([
           client.readLedger(),
           readEvents().catch(() => '事件同步延迟'),
-          client.listCollisions().catch(() => [] as CanvasCollision[]),
-          loadCanvasUtItems(forceUt),
-          loadCanvasWorktrees(forceUt)
+          client.listCollisions().catch(() => [] as CanvasCollision[])
         ])
+        if (forceUt) await cliReads
         const limits = data.health.schedulerLimits ?? (await client.readSchedulerLimits())
         if (history !== events || version !== kernelWrites || stopped) return canvas ?? offlineCanvas('正在重新同步')
         canvasClient = client
@@ -1595,8 +1664,12 @@ export function createWorker(
         return canvas ?? offlineCanvas('等待同步')
       }
     }
-    function refreshCanvas(includeProbes = false, forceUt = false, includeHidden = false) {
+    function refreshCanvas(includeProbes = false, forceUt = false, includeHidden = false): Promise<CanvasState> {
+      if (reading && forceUt && !readingForced) {
+        return reading.then(() => refreshCanvas(includeProbes, forceUt, includeHidden))
+      }
       if (!reading) {
+        readingForced = forceUt
         const pending = readCanvas(history, includeProbes, forceUt, includeHidden).finally(() => { if (reading === pending) reading = undefined })
         reading = pending
       }
@@ -1944,7 +2017,7 @@ export function createWorker(
     function isProtectedBotWorkspace(workspaceId: string): boolean {
       if (!workspaceId) return false
       if (/^folder:/i.test(workspaceId)) return true
-      const activeWorktrees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
+      const activeWorktrees = canvasWorktreesCache ?? source.worktrees
       const hit = activeWorktrees.find(w => str(w.worktreeId) === workspaceId || str(w.id) === workspaceId)
       if (hit && isBotHomeWorktree(hit)) return true
       return /[\\/]\.orca[\\/]bots(?:[\\/]|$)/i.test(workspaceId)
@@ -2588,7 +2661,7 @@ export function createWorker(
         const branch = str(input.branch)
         const dispatchId = str(input.dispatchId)
         const workspace = str(input.workspace)
-        const activeWorktrees = canvasWorktreesCache.length ? canvasWorktreesCache : source.worktrees
+        const activeWorktrees = canvasWorktreesCache ?? source.worktrees
         const matchedTree = activeWorktrees.find(tree => {
           const id = str(tree.id) || str(tree.worktreeId)
           const treeBranch = str(tree.branch)
@@ -2710,6 +2783,11 @@ export function createWorker(
       handlePanel('attachments.save', input => saveAttachment(input, { rootDir: attachmentsRoot })),
       handlePanel('attachments.saveChunk', attachmentUploads.saveChunk),
       handlePanel('attachments.cancelUpload', input => ({ cancelled: attachmentUploads.cancel(input?.uploadId) })),
+      handlePanel('polling.visibility', (input, { panel }) => {
+        if (input?.visible === true) visiblePanels.set(panel.id, clock() + PANEL_VISIBILITY_LEASE_MS)
+        else visiblePanels.delete(panel.id)
+        return null
+      }),
       handlePanel('canvas.getState', input => {
         const includeProbes = input?.includeProbes === true
         const includeHidden = input?.includeHidden === true
@@ -2719,7 +2797,19 @@ export function createWorker(
         }
         return withUsage(refreshCanvas(includeProbes, false, includeHidden))
       }),
-      handlePanel('canvas.refresh', input => withUsage(refreshCanvas(input?.includeProbes === true, true, input?.includeHidden === true), input?.forceUsage !== false)),
+      handlePanel('canvas.refresh', async input => {
+        const force = input?.forceUsage !== false
+        const includeProbes = input?.includeProbes === true
+        const includeHidden = input?.includeHidden === true
+        const refreshBots = force && !simulated && mode !== 'kernel'
+        const [result] = await Promise.all([
+          refreshCanvas(includeProbes, force, includeHidden),
+          refreshBots ? refresh('manual') : undefined
+        ])
+        return withUsage(refreshBots && result.connected && canvasLedger
+          ? buildCanvas(canvasLedger, result.syncedAt, includeProbes, canvasError, canvasCollisions, canvasLimits, includeHidden)
+          : result, force)
+      }),
       handlePanel('canvas.taskAction', taskAction),
       handlePanel('canvas.setConcurrency', setConcurrency),
       handlePanel('canvas.batchDispatch', batchDispatch),
@@ -2788,7 +2878,7 @@ export function createWorker(
         return { message: '已打开项目对话' }
       })),
       handlePanel('queue.getState', input => currentView(snapshot, input)),
-      handlePanel('queue.refresh', async () => counts(await refresh())),
+      handlePanel('queue.refresh', async () => counts(await refresh('manual'))),
       handlePanel('queue.confirmForward', ({ eventId }) => serialize(async () => {
         await forwarding
         if (!forwardKey || !forwardStats || !eventId) throw new Error('请先同步内核事件')
@@ -2848,7 +2938,7 @@ export function createWorker(
       })),
       orca.commands.register('project-queue.open', async () => (await openQueue()).message),
       orca.commands.register('project-queue.refresh', async () => {
-        const updated = await refresh()
+        const updated = await refresh('manual')
         return '待处理 ' + updated.activeQueue.length + ' 条'
       }),
       orca.events.on('agent.status.changed', () => {
@@ -2892,9 +2982,10 @@ export function createWorker(
             }
             if (mode === 'kernel' && previous !== mode) {
               source = emptySources()
+              itemsComplete = false
               warnings = []
             }
-            await refreshState()
+            await refreshState(true)
             postCanvasUpdated('settings:' + key)
           }
           if (key === 'refreshSeconds') {
@@ -2913,7 +3004,8 @@ export function createWorker(
             bot = nextBot
             state = localState(await orca.storage.get(archiveKey(bot)))
             source = emptySources()
-            await refreshState()
+            itemsComplete = false
+            await refreshState(true)
             postCanvasUpdated('settings:' + key)
           }
           if (key === 'managerBotName') {
@@ -2921,7 +3013,7 @@ export function createWorker(
             if (managerBot === nextManager) return
             absentManagers.delete(nextManager)
             managerBot = nextManager
-            await refreshState()
+            await refreshState(true)
             postCanvasUpdated('settings:' + key)
           }
         }).catch(e => orca.log(String(e)))
@@ -2929,10 +3021,10 @@ export function createWorker(
     )
     schedule(prefs.refreshSeconds)
     if (simulated) {
-      initialRefresh = refresh()
+      initialRefresh = refresh('automatic', true)
       await initialRefresh
     } else {
-      initialRefresh = refresh()
+      initialRefresh = refresh('automatic', true)
       void initialRefresh.catch(error => { if (!stopped) orca.log('初始同步失败：' + errorText(error)) })
       stallPoll = setInterval(scanStalls, STALL_INTERVAL)
       scanStalls()
@@ -2945,8 +3037,7 @@ let live: ReturnType<typeof createWorker> | undefined
 export default function activate(orca: OrcaWorkerApi) {
   const usageCommand = executeWithin(2500)
   const worktreeCommand = executeWithin(WORKTREE_QUERY_TIMEOUT_MS)
-  const usageRepos = ['repo', 'list', '--json']
-  const local: Execute = args => args === usageRepos || (args[0] === 'orchestration' && args[1] === 'worker-list')
+  const local: Execute = args => (args[0] === 'orchestration' && args[1] === 'worker-list' && !args.includes('--run'))
     ? usageCommand(args)
     : args[0] === 'worktree' && (args[1] === 'ps' || args[1] === 'list')
     ? worktreeCommand(args)
@@ -2954,9 +3045,9 @@ export default function activate(orca: OrcaWorkerApi) {
   live = createWorker(local, Date.now, loadProjectConfig, saveProjectStage, saveProjectArchived, {
     usageReader: run => tokenReader(join(homedir(), '.cc-switch', 'cc-switch.db'), join(homedir(), '.orca', 'project-queue-usage.json'), {
       file: join(orcaDataDir(), 'agent-session-domain.db'),
-      repos: async () => rows((await run(usageRepos)).repos),
+      repos: async () => rows((await run(REPO_LIST)).repos),
       workers: async () => rows((await run([
-        'orchestration', 'worker-list', '--limit', '100', '--full', '--json'
+        'orchestration', 'worker-list', '--limit', '100', '--json', '--full'
       ])).workers)
     })
   })
