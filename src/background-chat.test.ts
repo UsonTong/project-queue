@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { BACKGROUND_CHAT_TITLE, createBackgroundChatSender } from './background-chat.ts'
+import { BACKGROUND_CHAT_TITLE, createBackgroundChatSender, createHomeChatSender } from './background-chat.ts'
 import type { Row } from './queue-core'
 
 const message = { target: 'bot:项目', subject: '卡片 #397', body: '项目 alpha，待办 #397，选择 A' }
@@ -111,4 +111,52 @@ test('无法验证对话时停止投递，发送超时也不重试或创建对�
   h.onSend(() => { throw Object.assign(new Error('超时'), { code: 'runtime_timeout' }) })
   await assert.rejects(h.send()(message), /超时/)
   assert.deepEqual(h.sends.map(args => args[5]), ['active'])
+})
+
+test('createHomeChatSender 仅投递活跃 Home Chat，支持缓存刷新、缺主聊报错且超时不重放', async () => {
+  const sends: string[][] = []
+  let discoveries = 0
+  let chats: Row[] = [
+    { id: 'bg-1', title: BACKGROUND_CHAT_TITLE, home: false, closed: false },
+    { id: 'home-closed', home: true, closed: true },
+    { id: 'home-archived', home: true, closed: false, archived: true },
+    { id: 'home-live', home: true, closed: false }
+  ]
+  let failOnce = false
+  let timeoutNext = false
+  const run = async (args: string[]) => {
+    if (args[0] === 'bot') {
+      discoveries++
+      return { chats }
+    }
+    sends.push(args)
+    if (timeoutNext) throw Object.assign(new Error('超时'), { code: 'runtime_timeout' })
+    if (failOnce) {
+      failOnce = false
+      chats = [{ id: 'home-reborn', home: true, closed: false }]
+      throw Object.assign(new Error('对话已关闭'), { code: 'chat_closed' })
+    }
+    return { messageId: 'ok' }
+  }
+  const sendHome = createHomeChatSender(run)
+  await sendHome(message)
+  await sendHome(message)
+  assert.equal(discoveries, 1)
+  assert.deepEqual(sends.map(a => a[5]), ['home-live', 'home-live'])
+  assert.ok(sends.every(a => !a.includes('--item') && a[a.indexOf('--type') + 1] === 'handoff'))
+
+  // Stale cached ID refreshes once and succeeds on new Home Chat
+  failOnce = true
+  await sendHome(message)
+  assert.equal(discoveries, 2)
+  assert.deepEqual(sends.slice(2).map(a => a[5]), ['home-live', 'home-reborn'])
+
+  // Uncertain timeout must never replay
+  timeoutNext = true
+  await assert.rejects(sendHome(message), /超时/)
+  assert.equal(sends.length, 5)
+
+  // Missing Home Chat fails with structured code for graceful fallback
+  const noHome = createHomeChatSender(async () => ({ chats: [{ id: 'bg-only', home: false, closed: false }] }))
+  await assert.rejects(noHome(message), (err: unknown) => (err as { code?: string })?.code === 'home_chat_unavailable')
 })

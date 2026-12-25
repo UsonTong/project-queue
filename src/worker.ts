@@ -33,7 +33,7 @@ import type { KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
 import { buildBackgroundRepairHandoff, buildBotCardHandoffs, checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
 import { emptyStallReport, STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
-import { BACKGROUND_CHAT_TITLE, createBackgroundChatSender } from './background-chat.ts'
+import { BACKGROUND_CHAT_TITLE, createBackgroundChatSender, createHomeChatSender } from './background-chat.ts'
 import {
   appendAttachments, createAttachmentUploads, DEFAULT_ATTACHMENTS_ROOT, defaultTitleFromAttachments,
   normalizeAttachments, resolveTextOrAttachments, saveAttachment
@@ -411,6 +411,10 @@ export function createWorker(
       read: name => orca.storage.get('queueBackgroundChat:' + name),
       write: (name, id) => orca.storage.set('queueBackgroundChat:' + name, id)
     })
+    const sendHome = createHomeChatSender(
+      args => deliver(args),
+      name => name === bot ? (snapshot?.homeChatId || homeChatFor(source.chats, bot, bot)) : null
+    )
     function handlePanel<K extends keyof PluginRequests>(name: K, handler: (
       input: PluginRequestInput<K>, context: PanelRequestContext
     ) => PluginRequestOutput<K> | Promise<PluginRequestOutput<K>>) {
@@ -984,7 +988,7 @@ export function createWorker(
       forwardKey = key
       forwarding = forwardKernelEvents({
         client, active, clock, now: data.health.now, snapshot: data,
-        run: args => run(args, true), sendBackground, log: message => orca.log(message),
+        run: args => run(args, true), sendBackground, sendHome, log: message => orca.log(message),
         onEvents: events => {
           const prevSize = queueHistory.traces.size
           const prevCursor = queueHistory.cursor
@@ -1003,7 +1007,7 @@ export function createWorker(
         if (!active()) return
         if (JSON.stringify(stats) === JSON.stringify(forwardStats)) return
         if (stats.error) orca.log(stats.error)
-        else if (!forwardStats?.running) orca.log('内核事件转发已启动 → ' + KERNEL_TARGET + '/' + BACKGROUND_CHAT_TITLE + '，累计已转发 ' + stats.sent + ' 条')
+        else if (!forwardStats?.running) orca.log('内核事件转发已启动 → ' + KERNEL_TARGET + '（里程碑直推主聊，中间波次记入' + BACKGROUND_CHAT_TITLE + '），累计已转发 ' + stats.sent + ' 条')
         forwardStats = stats
         // Manual confirmations hold the UI queue while waiting for this writer.
         void serialize(() => publish()).catch(error => { if (!stopped) orca.log(errorText(error)) })

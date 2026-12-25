@@ -3795,3 +3795,97 @@ test('慢或失败的 worktree ps 静默降级为缓存/空列表，不拖垮刷
     await w.deactivate()
   }
 })
+
+test('v1.0.9 worker 端到端：关键里程碑直推主聊、中间波次留后台、重启严格幂等、缺主聊优雅回退', async () => {
+  const kernel = fakeKernel()
+  kernel.projects[0].autopilotEnabled = true
+  kernel.tasks.splice(0, kernel.tasks.length,
+    { id: 't-top', projectId: 'k-alpha', title: '独立顶层单', status: 'done', priority: 0, queueOrder: 1, createdAt: 10, updatedAt: 20 },
+    { id: 't-mid', projectId: 'k-alpha', title: '波次1中间单', status: 'done', priority: 0, queueOrder: 2, createdAt: 10, updatedAt: 20, waveRole: 'intermediate' },
+    { id: 't-join', projectId: 'k-alpha', title: '波次2合龙单', status: 'done', priority: 0, queueOrder: 3, createdAt: 10, updatedAt: 20, waveRole: 'join', dependsOn: ['t-mid'] },
+    { id: 't-express', projectId: 'k-alpha', title: '急诊单', status: 'done', priority: 5, queueOrder: 0, createdAt: 10, updatedAt: 20, waveRole: 'intermediate', spec: { lane: 'express' } }
+  )
+  const now = Date.now()
+  kernel.events.push(
+    { seq: 1, eventId: 'm-top', ts: now + 1, eventType: 'task.completed', entityId: 't-top', taskId: 't-top',
+      payload: { delivery: { branch: 'feat/top', commit: '111aaa' }, verdict: 'verified' } },
+    { seq: 2, eventId: 'm-mid', ts: now + 2, eventType: 'task.completed', entityId: 't-mid', taskId: 't-mid', payload: {} },
+    { seq: 3, eventId: 'm-join', ts: now + 3, eventType: 'task.completed', entityId: 't-join', taskId: 't-join',
+      payload: { delivery: { branch: 'feat/join', commit: '222bbb' }, verdict: 'verified' } },
+    { seq: 4, eventId: 'm-express', ts: now + 4, eventType: 'task.completed', entityId: 't-express', taskId: 't-express',
+      payload: { delivery: { branch: 'feat/express', commit: '333ccc' }, verdict: 'verified' } },
+    { seq: 5, eventId: 'm-fail', ts: now + 5, eventType: 'task.failed', entityId: 't-mid', taskId: 't-mid',
+      payload: { reason: '验收失败' } }
+  )
+
+  const sends: string[][] = []
+  let includeHome = true
+  const host = mockHost({
+    settings: { ...kernel.settings, dataSourceMode: 'kernel' },
+    storage: { ['kernelEventJournal:' + kernel.url]: { cursor: 0, sent: 0, receipts: [], seedBefore: 0, lastFailure: '' } }
+  })
+  const start = () => mountWorker(createWorker(async args => {
+    if (args[0] === 'bot' && args[1] === 'chats') {
+      return { chats: includeHome ? [{ id: 'front-home', home: true, closed: false }, testChat] : [testChat] }
+    }
+    if (args[0] === 'orchestration' && args[1] === 'send') {
+      assert.ok(!args.includes('--item'))
+      sends.push(args)
+      return { messageId: 'msg-' + sends.length }
+    }
+    return {}
+  }, Date.now, () => ({ groups: DEFAULT_GROUPS, stages: {}, archived: [] }), () => {}, () => {}, {
+    kernelFetch: kernel.fetcher,
+    botMetaLoader: name => ({ name, exists: name === '项目', agent: 'antigravity' }),
+    modelConfigLoader: () => ({ config: defaultModelConfig() }),
+    modelConfigSaver: () => {},
+    catalogLoader: async () => ({ agents: [], synced: true, fetchedAt: 0 }),
+    botLaunchLoader: async () => null
+  }), { host })
+
+  const waitSent = async (w: Awaited<ReturnType<typeof start>>, expected: number) => {
+    for (let i = 0; i < 80; i++) {
+      const stats = (await w.request('queue.getState')).forwardStats
+      if (stats?.running && stats.sent === expected) return stats
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    throw new Error('等待转发计数超时')
+  }
+
+  let worker = await start()
+  try {
+    await waitSent(worker, 5)
+    assert.equal(sends.length, 5)
+    const chatOf = (evId: string) => {
+      const args = sends.find(a => a[a.indexOf('--subject') + 1].endsWith(' · ' + evId))
+      return args?.[args.indexOf('--chat') + 1]
+    }
+    assert.equal(chatOf('m-top'), 'front-home')
+    assert.equal(chatOf('m-mid'), testChat.id)
+    assert.equal(chatOf('m-join'), 'front-home')
+    assert.equal(chatOf('m-express'), 'front-home')
+    assert.equal(chatOf('m-fail'), 'front-home')
+
+    // Restart with same storage: already-delivered events are never re-sent
+    await worker.deactivate()
+    worker = await start()
+    await waitSent(worker, 5)
+    assert.equal(sends.length, 5)
+
+    // When Home Chat is unavailable, new milestone gracefully falls back to background chat
+    includeHome = false
+    await worker.deactivate()
+    kernel.events.push({
+      seq: 6, eventId: 'm-fallback', ts: now + 6, eventType: 'circuit.tripped', entityId: 't-top', taskId: 't-top',
+      payload: { provider: 'codex', category: 'auth', detail: '需重新授权' }
+    })
+    worker = await start()
+    const afterFallback = await waitSent(worker, 6)
+    assert.deepEqual(afterFallback.alerts, [])
+    assert.equal(sends.length, 6)
+    assert.equal(chatOf('m-fallback'), testChat.id)
+  } finally {
+    await worker.deactivate()
+    kernel.cleanup()
+  }
+})

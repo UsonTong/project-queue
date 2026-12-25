@@ -1,6 +1,7 @@
-import { object, rows, str, type Row } from './queue-core.ts'
+import { homeChatFor, object, rows, str, type Row } from './queue-core.ts'
 
 export const BACKGROUND_CHAT_TITLE = '队列后台执行'
+export const HOME_CHAT_LABEL = 'Home'
 export const PLUGIN_SENDER = 'plugin:local.project-queue'
 export type BotHandoff = { target: string; subject: string; body: string; sender?: string }
 export type SendBotHandoff = (message: BotHandoff) => Promise<Row>
@@ -86,5 +87,57 @@ export function createBackgroundChatSender(run: Run, storage?: Storage): SendBot
     return operation.finally(() => {
       if (pending.get(bot) === operation) pending.delete(bot)
     })
+  }
+}
+
+export function createHomeChatSender(
+  run: Run,
+  cachedHomeId?: (bot: string) => string | null | undefined
+): SendBotHandoff {
+  const cached = new Map<string, string>()
+
+  async function findHome(bot: string): Promise<string> {
+    const result = await run(['bot', 'chats', '--bot', bot, '--json'])
+    if (!Array.isArray(result.chats)) {
+      throw Object.assign(new Error('Orca 未返回 Bot 对话列表'), { code: 'home_chat_unavailable' })
+    }
+    const active = rows(result.chats).filter(chat => !chat.archived && !chat.archivedAt)
+    const id = chatId(homeChatFor(active, bot, bot))
+    if (!id || id === 'new') {
+      throw Object.assign(new Error('没有找到前台 Bot 的主聊天'), { code: 'home_chat_unavailable' })
+    }
+    return id
+  }
+
+  return async message => {
+    const bot = message.target.startsWith('bot:') ? message.target.slice(4) : ''
+    if (!bot.trim()) throw Object.assign(new Error('缺少主聊投递的 Bot 名称'), { code: 'home_chat_unavailable' })
+
+    const send = (chat: string) =>
+      run([
+        'orchestration', 'send', '--to', message.target, '--chat', chat,
+        '--type', 'handoff', '--from', message.sender ?? PLUGIN_SENDER,
+        '--subject', message.subject, '--body', message.body, '--json'
+      ])
+
+    const fromHost = chatId(cachedHomeId?.(bot))
+    const initial = (fromHost && fromHost !== 'new' ? fromHost : '') || cached.get(bot) || ''
+    const id = initial || await findHome(bot)
+    cached.set(bot, id)
+    try {
+      return await send(id)
+    } catch (error) {
+      if (unknownDelivery(error)) throw error
+      cached.delete(bot)
+      // Verify once against the live chat list if a cached ID failed.
+      if (initial) {
+        const refreshed = await findHome(bot)
+        if (refreshed !== id) {
+          cached.set(bot, refreshed)
+          return await send(refreshed)
+        }
+      }
+      throw error
+    }
   }
 }

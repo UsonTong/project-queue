@@ -1,9 +1,11 @@
-import type { KernelClient, KernelEvent, KernelLedger } from './kernel-client'
+import type { KernelClient, KernelEvent, KernelLedger, KernelTask } from './kernel-client'
 import type { ForwardStats } from './protocol'
 import type { Row } from './queue-core'
 import { botHandoffKey, botHandoffTargets, object, rows, short, str } from './queue-core.ts'
 import type { QueueCard } from './protocol'
-import { BACKGROUND_CHAT_TITLE, createBackgroundChatSender, PLUGIN_SENDER, type SendBotHandoff } from './background-chat.ts'
+import { BACKGROUND_CHAT_TITLE, createBackgroundChatSender, HOME_CHAT_LABEL, PLUGIN_SENDER, type SendBotHandoff } from './background-chat.ts'
+
+export type ForwardRoute = 'home' | 'background'
 
 const PAGE_SIZE = 1000
 const MAX_ATTEMPTS = 3
@@ -121,6 +123,91 @@ function kindOf(event: KernelEvent) {
   }
 }
 
+function isCancelledStatus(status: unknown) {
+  const value = str(status).toLowerCase()
+  return value === 'cancelled' || value === 'canceled'
+}
+
+function taskLane(task: KernelTask | undefined, payload: Row) {
+  return str(task?.lane ?? task?.spec?.lane ?? payload.lane ?? object(payload.spec).lane).toLowerCase()
+}
+
+function taskWaveRole(task: KernelTask | undefined, payload: Row) {
+  const spec = object(task?.spec)
+  const payloadSpec = object(payload.spec)
+  return str(
+    task?.waveRole ?? task?.wave_role ?? spec.waveRole ?? spec.wave_role ??
+    payload.waveRole ?? payload.wave_role ?? payloadSpec.waveRole ?? payloadSpec.wave_role
+  ).toLowerCase()
+}
+
+function explicitBatchId(task: KernelTask | undefined) {
+  const spec = object(task?.spec)
+  return str(task?.batchId ?? task?.batch_id ?? spec.batchId ?? spec.batch_id)
+}
+
+function taskDependencies(task: KernelTask): string[] {
+  const raw = [
+    ...(Array.isArray(task.dependsOn) ? task.dependsOn : []),
+    ...(Array.isArray(task.spec?.dependsOn) ? task.spec.dependsOn : []),
+    ...(Array.isArray(task.blockedBy) ? task.blockedBy : [])
+  ]
+  return [...new Set(raw.map(v => str(v)).filter(Boolean))]
+}
+
+function sameProjectAndBatch(upstream: KernelTask | undefined, downstream: KernelTask) {
+  if (!upstream) return true
+  if (upstream.projectId && downstream.projectId && upstream.projectId !== downstream.projectId) return false
+  const a = explicitBatchId(upstream), b = explicitBatchId(downstream)
+  return !a || !b || a === b
+}
+
+function hasPendingDownstream(taskId: string, task: KernelTask | undefined, ledger: KernelLedger): boolean {
+  if (!taskId) return false
+  for (const other of ledger.tasks) {
+    if (other.id === taskId || isCancelledStatus(other.status)) continue
+    if (!sameProjectAndBatch(task, other)) continue
+    if (taskDependencies(other).includes(taskId)) return true
+  }
+  const edges = Array.isArray(ledger.edges) ? ledger.edges : []
+  const upstreamBatch = explicitBatchId(task)
+  for (const raw of edges) {
+    const edge = object(raw)
+    const from = str(edge.from || edge.fromTaskId || edge.from_task_id || edge.source || edge.upstreamTaskId)
+    const to = str(edge.to || edge.toTaskId || edge.to_task_id || edge.target || edge.downstreamTaskId)
+    if (from !== taskId || !to || to === taskId) continue
+    const edgeBatch = str(edge.batchId || edge.batch_id)
+    if (upstreamBatch && edgeBatch && upstreamBatch !== edgeBatch) continue
+    const downstream = ledger.tasks.find(t => t.id === to)
+    if (downstream) {
+      if (isCancelledStatus(downstream.status)) continue
+      if (!sameProjectAndBatch(task, downstream)) continue
+      return true
+    }
+    if (!isCancelledStatus(edge.status)) return true
+  }
+  return false
+}
+
+/**
+ * Determine whether a kernel event is a user-facing milestone that should be pushed
+ * directly to the front Bot's Home Chat instead of staying silent in the background chat.
+ */
+export function isHomeChatMilestone(event: KernelEvent, ledger: KernelLedger): boolean {
+  const kind = kindOf(event)
+  if (!kind) return false
+  if (kind !== '任务完成') return true
+  const p = object(event.payload)
+  const taskId = event.taskId || str(p.taskId) ||
+    (event.eventType.startsWith('task.') ? event.entityId : '')
+  const task = ledger.tasks.find(t => t.id === taskId)
+  if (taskLane(task, p) === 'express') return true
+  const role = taskWaveRole(task, p)
+  if (role === 'join') return true
+  if (role === 'intermediate') return false
+  return !hasPendingDownstream(taskId, task, ledger)
+}
+
 export function kernelHandoff(event: KernelEvent, ledger: KernelLedger) {
   const kind = kindOf(event)
   if (!kind) return
@@ -132,6 +219,7 @@ export function kernelHandoff(event: KernelEvent, ledger: KernelLedger) {
   const project = ledger.projects.find(item => item.id === projectId)
   if (project?.autopilotEnabled !== true ||
     /^(?:proj-)?e2e-sandbox$/i.test(project.id) || /^e2e-sandbox$/i.test(project.name.trim())) return
+  const route: ForwardRoute = isHomeChatMilestone(event, ledger) ? 'home' : 'background'
   const subject = '[内核 ' + kind + '] ' + projectId + ' #' + event.seq + ' · ' + event.eventId
   const lines = ['项目：' + project.name + (project.name === projectId ? '' : '（' + projectId + '）')]
   lines.push('状态：' + kind)
@@ -150,8 +238,10 @@ export function kernelHandoff(event: KernelEvent, ledger: KernelLedger) {
     lines.push(kind + '原因：' + (short(reason, 1200) || '内核未提供原因' + (p.fromStatus ? '（从 ' + str(p.fromStatus) + ' 转入 failed）' : '')),
       '请核对内核记录，说明影响和下一步。')
   }
-  lines.push('请在当前后台对话用 3~5 行中文记录项目、任务、状态和要点，无需另发回传。')
-  return { projectId, subject, body: lines.join('\n') }
+  lines.push(route === 'home'
+    ? '请直接在本主聊天用 2~4 行简洁中文向用户汇报结论、关键分支/链接/实测结果及下一步；若无额外信息则简短交代收口即可。'
+    : '请在当前后台对话用 3~5 行中文记录项目、任务、状态和要点，无需另发回传。')
+  return { projectId, subject, body: lines.join('\n'), route }
 }
 
 type Receipt = {
@@ -170,11 +260,17 @@ type Options = {
   snapshot?: Awaited<ReturnType<KernelClient['readLedger']>>
   run: Run
   sendBackground?: SendBotHandoff
+  sendHome?: SendBotHandoff
   log?(message: string): void
   onEvents?(events: KernelEvent[]): void
   active(): boolean
   clock(): number
   now: string
+}
+
+function isUncertainError(error: unknown) {
+  return Boolean(object(error).uncertain) ||
+    ['runtime_timeout', 'runtime_unavailable', 'operation_unknown'].includes(forwardErrorCode(error))
 }
 
 function retryable(r: Receipt) {
@@ -257,7 +353,7 @@ async function wasDelivered(run: Run, receipt: Receipt) {
 }
 
 export async function forwardKernelEvents(options: Options): Promise<ForwardStats> {
-  const { storage, run, client, clock, active } = options
+  const { storage, run, client, clock, active, sendHome } = options
   const sendBackground = options.sendBackground ?? createBackgroundChatSender(run)
   const saved = await storage.read() as Journal | null
   const journal = saved ?? { cursor: 0, sent: 0, receipts: [], seedBefore: Date.parse(options.now) || clock(), lastFailure: '' }
@@ -332,10 +428,12 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
       if (!previous && journal.lastFailure === key) continue
       journal.lastFailure = key
     }
+    const useHome = message.route === 'home' && Boolean(sendHome)
     const receipt: Receipt = {
       eventId: event.eventId, seq: event.seq, subject: message.subject, projectId: message.projectId,
       ...(event.eventType === 'decision.opened' ? { decisionId: event.entityId } : {}),
-      attempts: (previous?.attempts ?? 0) + 1, state: 'reserved', at: clock(), target: KERNEL_TARGET + '/' + BACKGROUND_CHAT_TITLE
+      attempts: (previous?.attempts ?? 0) + 1, state: 'reserved', at: clock(),
+      target: KERNEL_TARGET + '/' + (useHome ? HOME_CHAT_LABEL : BACKGROUND_CHAT_TITLE)
     }
     if (previous) journal.receipts.splice(journal.receipts.indexOf(previous), 1)
     journal.receipts.push(receipt)
@@ -344,13 +442,24 @@ export async function forwardKernelEvents(options: Options): Promise<ForwardStat
     if (!active()) break
     attempts++
     try {
-      await sendBackground({ target: KERNEL_TARGET, ...message })
+      if (useHome && sendHome) {
+        try {
+          await sendHome({ target: KERNEL_TARGET, ...message })
+        } catch (homeError) {
+          if (isUncertainError(homeError)) throw homeError
+          options.log?.('内核事件主聊投递失败，回退后台对话 #' + event.seq + ' ' + forwardErrorCode(homeError))
+          receipt.target = KERNEL_TARGET + '/' + BACKGROUND_CHAT_TITLE
+          await sendBackground({ target: KERNEL_TARGET, ...message })
+        }
+      } else {
+        await sendBackground({ target: KERNEL_TARGET, ...message })
+      }
       receipt.state = 'sent'
       journal.sent++
     } catch (error) {
       receipt.errorCode = forwardErrorCode(error)
       // If the reply was lost, check the inbox before risking a second wake.
-      if (!object(error).uncertain && !['runtime_timeout', 'runtime_unavailable', 'operation_unknown'].includes(receipt.errorCode))
+      if (!isUncertainError(error))
         receipt.state = 'failed'
     }
     await storage.write(journal)

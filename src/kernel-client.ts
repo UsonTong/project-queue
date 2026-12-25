@@ -65,6 +65,10 @@ export type KernelTaskSpec = {
   provider?: string
   verifyProfile?: 'standard' | 'fast'
   lane?: TaskLane
+  waveRole?: string
+  wave_role?: string
+  batchId?: string
+  batch_id?: string
   workflowMode?: KernelWorkflowMode
   workspaceKind?: KernelWorkspaceKind
 }
@@ -75,6 +79,11 @@ export type KernelTask = {
   dependsOn?: string[]; blockedBy?: string[]; dagStatus?: string
   parentTaskId?: string | null; parent_task_id?: string | null; fanoutParentId?: string | null
   fanoutDepth?: number | null; fanout_depth?: number | null
+  lane?: TaskLane
+  waveRole?: string
+  wave_role?: string
+  batchId?: string | null
+  batch_id?: string | null
   workflowMode?: KernelWorkflowMode
   spec?: KernelTaskSpec
   verdictEvidence?: KernelVerdictEvidence | null
@@ -91,7 +100,27 @@ export type KernelDecision = {
   question: string; options: unknown; recommendedOption: string | null; status: string
   answerText: string | null; answeredAt: number | null; createdAt: number
 }
-export type KernelLedger = { projects: KernelProject[]; tasks: KernelTask[]; decisions: KernelDecision[] }
+export type KernelEdge = {
+  from?: string
+  to?: string
+  fromTaskId?: string
+  toTaskId?: string
+  from_task_id?: string
+  to_task_id?: string
+  source?: string
+  target?: string
+  upstreamTaskId?: string
+  downstreamTaskId?: string
+  batchId?: string
+  batch_id?: string
+  status?: string
+}
+export type KernelLedger = {
+  projects: KernelProject[]
+  tasks: KernelTask[]
+  decisions: KernelDecision[]
+  edges?: KernelEdge[]
+}
 export type TaskInput = {
   projectId: string
   title: string

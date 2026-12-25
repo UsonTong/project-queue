@@ -1,8 +1,8 @@
 import { assert, test } from 'orca/testing'
-import { checkForwardChannel, confirmForward, forwardKernelEvents, kernelHandoff } from './kernel-forward'
+import { checkForwardChannel, confirmForward, forwardKernelEvents, isHomeChatMilestone, kernelHandoff } from './kernel-forward'
 import type { KernelEvent, KernelLedger } from './kernel-client'
 import type { Row } from './queue-core'
-import { BACKGROUND_CHAT_TITLE } from './background-chat'
+import { BACKGROUND_CHAT_TITLE, HOME_CHAT_LABEL, type BotHandoff } from './background-chat'
 
 const queueChat = { id: 'queue-chat', title: BACKGROUND_CHAT_TITLE, home: false, closed: false }
 
@@ -28,7 +28,7 @@ test('停发待决策聊天刷屏，交付优先用目标分支和提交，失�
   assert.equal(body('decision.opened', { question: '继续吗？', options: ['继续'], recommendedOption: '继续' }), '')
   assert.match(body('task.completed', { branch: 'ak-worker', commit: 'wrong', delivery: { branch: 'kernel/t1', commit: 'abc' },
     verdict: 'verified', reviewer: 'claude', review: 'review\nREVIEW_DECISION=APPROVE' }),
-    /t1 · 修复试用开关\n交付分支：kernel\/t1\n提交号：abc\n审查结论：verified · claude · APPROVE\n.*真机.*\n.*当前后台对话.*3~5 行/)
+    /t1 · 修复试用开关\n交付分支：kernel\/t1\n提交号：abc\n审查结论：verified · claude · APPROVE\n.*真机.*\n.*本主聊天用 2~4 行简洁中文/)
   assert.match(body('task.delivery_failed', { error: '冲突' }), /交付失败原因：冲突/)
   assert.match(body('circuit.tripped', { provider: 'codex', category: 'auth_invalid', detail: '需登录' }), /熔断原因：codex · auth_invalid · 需登录/)
   assert.match(body('task.transitioned', { toStatus: 'failed', reason: '验收失败' }), /任务失败原因：验收失败/)
@@ -68,7 +68,7 @@ test('负责人对话缺少、唯一或重名时，所有内核通知复用指�
       assert.deepEqual(args.slice(0, 10), ['orchestration', 'send', '--to', 'bot:项目', '--chat', queueChat.id, '--type', 'handoff',
         '--from', 'plugin:local.project-queue'])
       assert.ok(!args.includes('--item') && !args.join(' ').includes('项目经理'))
-      assert.match(args[args.indexOf('--body') + 1], /项目：哈啰（halo-sfc）\n状态：.+\n任务：t1 · 修复试用开关[\s\S]*3~5 行/)
+      assert.match(args[args.indexOf('--body') + 1], /^项目：.+\n状态：.+\n任务：t1 · 修复试用开关[\s\S]*2~4 行简洁中文/)
     }
   }
 })
@@ -364,4 +364,150 @@ test('v1.0.2 增补：普通业务与系统故障 decision.opened 均不转发�
   assert.match(h.sends[0].join(' '), /\[内核 任务完成\]/)
   assert.match(h.sends[1].join(' '), /\[内核 任务失败\]/)
   assert.ok(h.sends.every(args => !args.join(' ').includes('[内核 待决策]')))
+})
+
+function waveLedger(): KernelLedger {
+  const project = { id: 'demo-app', name: '示例项目', repoPath: '/repos/demo-app', status: 'active', createdAt: 0, updatedAt: 0, autopilotEnabled: true }
+  return {
+    projects: [project],
+    tasks: [
+      { id: 't-top', projectId: project.id, title: '顶层独立任务', status: 'done', priority: 0, queueOrder: 1, createdAt: 0, updatedAt: 0 },
+      { id: 't-w1-role', projectId: project.id, title: '波次1显式中间单', status: 'done', priority: 0, queueOrder: 2, createdAt: 0, updatedAt: 0, waveRole: 'intermediate' },
+      { id: 't-w1-dep', projectId: project.id, title: '波次1依赖上游单', status: 'done', priority: 0, queueOrder: 3, createdAt: 0, updatedAt: 0, batchId: 'b-1' },
+      { id: 't-join', projectId: project.id, title: '波次2合龙验收单', status: 'queued', priority: 0, queueOrder: 4, createdAt: 0, updatedAt: 0, waveRole: 'join', batchId: 'b-1', dependsOn: ['t-w1-dep'] },
+      { id: 't-express', projectId: project.id, title: '急诊修复单', status: 'done', priority: 5, queueOrder: 0, createdAt: 0, updatedAt: 0, waveRole: 'intermediate', spec: { lane: 'express' } },
+      { id: 't-cancelled-up', projectId: project.id, title: '下游已取消的上游单', status: 'done', priority: 0, queueOrder: 5, createdAt: 0, updatedAt: 0, batchId: 'b-2' },
+      { id: 't-cancelled-join', projectId: project.id, title: '已取消合龙单', status: 'cancelled', priority: 0, queueOrder: 6, createdAt: 0, updatedAt: 0, batchId: 'b-2', dependsOn: ['t-cancelled-up'] },
+      { id: 't-edge-up', projectId: project.id, title: '边表依赖上游单', status: 'done', priority: 0, queueOrder: 7, createdAt: 0, updatedAt: 0 }
+    ],
+    decisions: [],
+    edges: [{ from: 't-edge-up', to: 't-edge-join' }]
+  }
+}
+
+function taskEvent(seq: number, taskId: string, eventType = 'task.completed', payload: Row = {}): KernelEvent {
+  return { seq, eventType, ts: 2000 + seq, eventId: 'ev-' + seq, entityId: taskId, taskId, payload }
+}
+
+test('v1.0.9 分级路由判定：独立顶层/合龙/急诊/终态失败直推主聊，中间波次静默留后台', () => {
+  const data = waveLedger()
+
+  // 1. Standalone top-level completion -> home
+  const top = kernelHandoff(taskEvent(1, 't-top'), data)
+  assert.equal(isHomeChatMilestone(taskEvent(1, 't-top'), data), true)
+  assert.equal(top?.route, 'home')
+  assert.match(top?.body ?? '', /本主聊天用 2~4 行简洁中文/)
+  assert.ok(!(top?.body ?? '').includes('无需另发回传'))
+
+  // 2. Intermediate wave subtask (explicit waveRole, dependsOn downstream, or edges downstream) -> background
+  for (const id of ['t-w1-role', 't-w1-dep', 't-edge-up']) {
+    const ev = taskEvent(2, id)
+    const msg = kernelHandoff(ev, data)
+    assert.equal(isHomeChatMilestone(ev, data), false, id)
+    assert.equal(msg?.route, 'background', id)
+    assert.match(msg?.body ?? '', /当前后台对话用 3~5 行中文.*无需另发回传/)
+  }
+
+  // 2b. Upstream whose only downstream join is cancelled -> home
+  assert.equal(kernelHandoff(taskEvent(3, 't-cancelled-up'), data)?.route, 'home')
+
+  // 3. Wave 2 join task & express lane task (even if intermediate) -> home
+  assert.equal(kernelHandoff(taskEvent(4, 't-join'), data)?.route, 'home')
+  assert.equal(kernelHandoff(taskEvent(5, 't-express'), data)?.route, 'home')
+
+  // 4. Terminal failures / delivery_failed / circuit.tripped / transitioned->failed -> home
+  assert.equal(kernelHandoff(taskEvent(6, 't-w1-role', 'task.failed', { reason: '单测失败' }), data)?.route, 'home')
+  assert.equal(kernelHandoff(taskEvent(7, 't-w1-role', 'task.delivery_failed', { error: '合并冲突' }), data)?.route, 'home')
+  assert.equal(kernelHandoff(taskEvent(8, 't-w1-role', 'circuit.tripped', { provider: 'codex', detail: '限流' }), data)?.route, 'home')
+  assert.equal(kernelHandoff(taskEvent(9, 't-w1-role', 'task.transitioned', { toStatus: 'failed', reason: '超时' }), data)?.route, 'home')
+})
+
+test('v1.0.9 投递分发、重启幂等与不确定超时防重放', async () => {
+  const data = waveLedger()
+  const events = [
+    taskEvent(1, 't-top', 'task.completed', { delivery: { branch: 'feat/top', commit: 'aaa111' }, verdict: 'verified' }),
+    taskEvent(2, 't-w1-role', 'task.completed'),
+    taskEvent(3, 't-w1-dep', 'task.completed'),
+    taskEvent(4, 't-join', 'task.completed', { delivery: { branch: 'feat/join', commit: 'bbb222' }, verdict: 'verified' }),
+    taskEvent(5, 't-express', 'task.completed', { delivery: { branch: 'feat/express', commit: 'ccc333' }, verdict: 'verified' }),
+    taskEvent(6, 't-w1-role', 'task.failed', { reason: '编译失败' }),
+    taskEvent(7, 't-w1-role', 'task.delivery_failed', { error: '推送冲突' }),
+    taskEvent(8, 't-w1-role', 'circuit.tripped', { provider: 'codex', category: 'rate_limit', detail: '配额耗尽' })
+  ]
+  const homeSent: BotHandoff[] = []
+  const bgSent: BotHandoff[] = []
+  const h = harness(events)
+  h.data.projects = data.projects
+  h.data.tasks = data.tasks
+  h.data.decisions = data.decisions
+  h.data.edges = data.edges
+  h.options.sendHome = async msg => { homeSent.push(msg); return { messageId: 'home-' + homeSent.length } }
+  h.options.sendBackground = async msg => { bgSent.push(msg); return { messageId: 'bg-' + bgSent.length } }
+
+  const first = await h.poll()
+  assert.equal(first.sent, 8)
+  assert.equal(homeSent.length, 6)
+  assert.equal(bgSent.length, 2)
+  assert.deepEqual(homeSent.map(m => m.subject.split(' · ').at(-1)), ['ev-1', 'ev-4', 'ev-5', 'ev-6', 'ev-7', 'ev-8'])
+  assert.deepEqual(bgSent.map(m => m.subject.split(' · ').at(-1)), ['ev-2', 'ev-3'])
+  assert.equal(h.journal()?.receipts.find(r => r.seq === 1)?.target, 'bot:项目/' + HOME_CHAT_LABEL)
+  assert.equal(h.journal()?.receipts.find(r => r.seq === 2)?.target, 'bot:项目/' + BACKGROUND_CHAT_TITLE)
+
+  // Repeated polls / restart with same persisted journal must stay strictly idempotent (zero duplicates)
+  assert.equal((await h.poll()).sent, 8)
+  assert.equal(homeSent.length, 6)
+  assert.equal(bgSent.length, 2)
+
+  // Uncertain timeout on sendHome must NOT fall back to sendBackground; next poll reconciles via inbox
+  const h2 = harness([taskEvent(1, 't-top', 'task.completed')])
+  h2.data.projects = data.projects
+  h2.data.tasks = data.tasks
+  const h2Home: BotHandoff[] = [], h2Bg: BotHandoff[] = []
+  h2.options.sendHome = async msg => {
+    h2Home.push(msg)
+    throw Object.assign(new Error('超时'), { code: 'runtime_timeout' })
+  }
+  h2.options.sendBackground = async msg => { h2Bg.push(msg); return { messageId: 'bg' } }
+  await h2.poll()
+  assert.equal(h2Home.length, 1)
+  assert.equal(h2Bg.length, 0)
+  assert.equal(h2.journal()?.receipts[0].state, 'reserved')
+  assert.equal(h2.journal()?.receipts[0].target, 'bot:项目/' + HOME_CHAT_LABEL)
+  h2.inbox.push({ type: 'handoff', subject: h2.journal()?.receipts[0].subject })
+  assert.equal((await h2.poll()).sent, 1)
+  assert.equal(h2Home.length, 1)
+  assert.equal(h2Bg.length, 0)
+})
+
+test('v1.0.9 主聊不可用或未注入 sendHome 时优雅回退后台子对话且不丢消息', async () => {
+  const data = waveLedger()
+
+  // Case A: sendHome throws definite home_chat_unavailable -> falls back to sendBackground
+  const h1 = harness([taskEvent(1, 't-top', 'task.completed')])
+  h1.data.projects = data.projects
+  h1.data.tasks = data.tasks
+  const bgSent1: BotHandoff[] = []
+  const logs: string[] = []
+  h1.options.log = line => logs.push(line)
+  h1.options.sendHome = async () => {
+    throw Object.assign(new Error('没有找到前台 Bot 的主聊天'), { code: 'home_chat_unavailable' })
+  }
+  h1.options.sendBackground = async msg => { bgSent1.push(msg); return { messageId: 'bg-fallback' } }
+  const stats1 = await h1.poll()
+  assert.equal(stats1.sent, 1)
+  assert.deepEqual(stats1.alerts, [])
+  assert.equal(bgSent1.length, 1)
+  assert.equal(h1.journal()?.receipts[0].target, 'bot:项目/' + BACKGROUND_CHAT_TITLE)
+  assert.ok(logs.some(line => line.includes('回退后台对话 #1 home_chat_unavailable')))
+
+  // Case B: sendHome not provided -> routes directly to sendBackground without error
+  const h2 = harness([taskEvent(2, 't-express', 'task.completed')])
+  h2.data.projects = data.projects
+  h2.data.tasks = data.tasks
+  const bgSent2: BotHandoff[] = []
+  h2.options.sendBackground = async msg => { bgSent2.push(msg); return { messageId: 'bg-direct' } }
+  const stats2 = await h2.poll()
+  assert.equal(stats2.sent, 1)
+  assert.equal(bgSent2.length, 1)
+  assert.equal(h2.journal()?.receipts[0].target, 'bot:项目/' + BACKGROUND_CHAT_TITLE)
 })
