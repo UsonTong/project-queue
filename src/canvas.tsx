@@ -1,5 +1,6 @@
 import { TokenMonitor } from './token-monitor'
 import { WorkbenchView } from './workbench'
+import { ExpressAction, ExpressBadge, ExpressConfirm, LaneBadges, type Reprioritize } from './lane-ui'
 import { AttachButton, AttachmentPreview, useAttachments } from './attachment-ui'
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -12,7 +13,7 @@ import type {
   AttachmentInput, CanvasAction, CanvasCancelTaskResult, CanvasCheckItem, CanvasOpenQueueRequest, CanvasPolicy, CanvasPolicyPatch,
   CanvasPolicyResponse, CanvasProject, CanvasProjectRulesResult, CanvasSource, CanvasStageItem,
   CanvasState, CanvasStateChunk, CanvasTask, CanvasTaskArtifactsResult, CanvasTaskLogsResult, CanvasTaskSignal, CanvasTaskSignalsResult,
-  CanvasTaskUsageResult, CanvasTrustMode, SchedulerLimits, VerifyProfile, WorkflowMode
+  CanvasTaskUsageResult, CanvasTrustMode, ExpressSlotBusy, LaneLimits, SchedulerLimits, VerifyProfile, WorkflowMode
 } from './protocol'
 import {
   aggregateTaskStageShares, formatDurationMs, formatPct, formatRoundLabel, formatTokens, formatTokensCompact,
@@ -25,7 +26,7 @@ import { arrange, computeSafeViewport, type DeliveredNode, type FlowNode, type G
 
 const stages = ['派发', '编码', '验收', '审查', '交付']
 const actionLabel: Record<CanvasAction, string> = { pause: '暂停', resume: '恢复', defer: '延后队尾', cancel: '取消任务' }
-const sourceLabel: Record<CanvasSource, string> = { kernel: '内核', ut: 'UT', project: '项目', session: '临时会话' }
+const sourceLabel: Record<CanvasSource, string> = { kernel: '内核', ut: '个人', project: '项目', session: '临时会话' }
 const kindLabel: Record<string, string> = { backend: '后端', frontend: '前端', general: '通用', test: '测试' }
 const checkStatusText: Record<CanvasCheckItem['status'], string> = {
   passed: '通过', failed: '未通过', skipped: '未运行', unknown: '未知'
@@ -199,6 +200,7 @@ type CanvasContextValue = {
   setConcurrency: (projectId: string, maxConcurrency: number) => void
   concurrencyBusy: Record<string, boolean>
   schedulerLimits?: SchedulerLimits
+  laneLimits?: LaneLimits
   online: boolean
 }
 const CanvasContext = createContext<CanvasContextValue>({
@@ -419,7 +421,7 @@ function Task({ data: { task: t, tier, fullHeight, queueIndex, showRepo } }: Nod
       return <article className={'card compact compactFull ' + t.tone + (active ? ' isSelected' : '')}>
         <Handle type="target" position={Position.Left}/>
         <div className="line compactHead">
-          <Badge label={compactLabel} tone={t.tone}/>
+          <span className="laneLabels"><Badge label={compactLabel} tone={t.tone}/><ExpressBadge task={t}/></span>
           <small><Icon name="time" size={12}/>{t.elapsed}</small>
         </div>
         <h3 className="compactFullTitle" title={t.title}>{taskTitle(t)}</h3>
@@ -439,7 +441,7 @@ function Task({ data: { task: t, tier, fullHeight, queueIndex, showRepo } }: Nod
     return <article className={'card compact compactHalf ' + t.tone + (active ? ' isSelected' : '')}>
       <Handle type="target" position={Position.Left}/>
       <div className="line compactHead">
-        <Badge label={compactLabel} tone={t.tone}/>
+        <span className="laneLabels"><Badge label={compactLabel} tone={t.tone}/><ExpressBadge task={t}/></span>
         <div className="compactMeta">
           <SourceChip source={t.source}/>
           <small>{t.elapsed}</small>
@@ -461,7 +463,7 @@ function Task({ data: { task: t, tier, fullHeight, queueIndex, showRepo } }: Nod
   return <article className={'card focus ' + t.tone + (t.stalled ? ' isStalled' : '') + (isBackground ? ' isBackground' : '') + (active ? ' isSelected' : '')}>
     <Handle type="target" position={Position.Left}/>
     <div className="line">
-      <Badge label={t.label} tone={t.tone}/>
+      <span className="laneLabels"><Badge label={t.label} tone={t.tone}/><ExpressBadge task={t}/></span>
       {t.tone === 'running' && t.lastActivityAt
         ? <HeartbeatPill task={t} compact/>
         : <small><Icon name="time" size={12}/>{t.elapsed}</small>}
@@ -542,13 +544,14 @@ function Drawer({
   close: () => void
   act: (action: Operation, opts?: { decisionReq?: CanvasOpenQueueRequest; reason?: string; targetTask?: CanvasTask }) => void
   onForceCancel: (task: CanvasTask, reason?: string) => Promise<void>
-  onPinToTop: (task: CanvasTask) => Promise<void>
+  onPinToTop: Reprioritize
   canceling: boolean
   cancelReceipt?: string
   pinning: boolean
   disabled: boolean
   offline: boolean
 }) {
+  const { laneLimits } = useContext(CanvasContext)
   const [confirmCancel, setConfirmCancel] = useState(false)
   const [signalsState, setSignalsState] = useState<{ loading: boolean; data?: CanvasTaskSignalsResult }>({ loading: false })
   const [artifactsState, setArtifactsState] = useState<{ loading: boolean; data?: CanvasTaskArtifactsResult }>({ loading: false })
@@ -679,7 +682,7 @@ function Drawer({
       )}
       {t.source !== 'session' && (
         <button disabled={disabled} onClick={() => act('chat', { targetTask: t })}>
-          {t.source === 'ut' ? '打开 UT 对话 ↗' : '打开项目对话 ↗'}
+          {t.source === 'ut' ? '打开个人对话 ↗' : '打开项目对话 ↗'}
         </button>
       )}
       {canPin && (
@@ -687,6 +690,7 @@ function Drawer({
           <Icon name="pin" size={13}/>{pinning ? '置顶中…' : '置顶'}
         </button>
       )}
+      <ExpressAction task={t} supported={!!laneLimits?.expressLimits} disabled={disabled || offline || pinning} onChange={onPinToTop}/>
       {nonCancelActions.map(a => (
         <button key={a} disabled={disabled || offline} onClick={() => act(a, { targetTask: t })}>{actionLabel[a]}</button>
       ))}
@@ -1962,12 +1966,13 @@ function SingleProjectCockpit({
   onOpenDispatch: () => void
   onAct: (action: Operation, opts?: { decisionReq?: CanvasOpenQueueRequest; reason?: string; targetTask?: CanvasTask }) => void
   onForceCancel: (task: CanvasTask, reason?: string) => Promise<void>
-  onPinToTop: (task: CanvasTask) => Promise<void>
+  onPinToTop: Reprioritize
   onQuickAdd: (projectId: string, title: string, verifyProfile: VerifyProfile, attachments?: AttachmentInput[]) => Promise<void>
   onSteer: (taskId: string, text: string, opts: { interrupt?: boolean; interruptVerify?: boolean; saveAsRule?: boolean; projectId?: string; mode?: 'follow_up' | 'steer' | 'rework_guide' | 'clear_rework_guide' | 'stop_verify'; attachments?: AttachmentInput[] }) => Promise<boolean>
   onFetchLogs: (task: CanvasTask) => Promise<CanvasTaskLogsResult>
   notify: (msg: string) => void
 }) {
+  const { laneLimits } = useContext(CanvasContext)
   const [quickOpen, setQuickOpen] = useState(false)
   const [quickTitle, setQuickTitle] = useState('')
   const [quickProfile, setQuickProfile] = useState<VerifyProfile>('standard')
@@ -2082,6 +2087,7 @@ function SingleProjectCockpit({
             <SourceChip source={t.source}/>
             <WorkflowModeTag task={t}/>
             <Badge label={t.label} tone={t.tone}/>
+            <ExpressBadge task={t}/>
             {hasCollision && <span className="collisionChip" title="该任务与其他并发任务改动了相同文件">⚠️ 文件碰撞</span>}
             {(t.provider || t.model) && (
               <code className="modelChip">{[t.provider, t.model].filter(Boolean).join(' · ')}</code>
@@ -2089,6 +2095,7 @@ function SingleProjectCockpit({
             <HeartbeatPill task={t}/>
           </div>
           <div className="tcBtns">
+            <ExpressAction task={t} supported={!!laneLimits?.expressLimits} disabled={busy || !online || Boolean(pinBusyMap[t.id])} onChange={onPinToTop} className="btnSm"/>
             {canStop && cancelConfirmId !== t.id && (
               <button
                 type="button"
@@ -2241,6 +2248,7 @@ function SingleProjectCockpit({
               </span>
             ) : null
           })()}
+          {online && <LaneBadges limits={laneLimits} projectIds={project.members.map(p => p.id)}/>}
         </div>
         <div className="ctActions">
           {kernelId && (
@@ -2383,6 +2391,7 @@ function SingleProjectCockpit({
                       <div className="pipeHeadTags">
                         <SourceChip source={t.source}/>
                         <Badge label={t.label} tone={t.tone}/>
+                        <ExpressBadge task={t}/>
                       </div>
                       <HeartbeatPill task={t} compact/>
                     </div>
@@ -2442,6 +2451,7 @@ function SingleProjectCockpit({
                         <SourceChip source={t.source}/>
                         <Badge label={t.label} tone={t.tone}/>
                         {t.source === 'kernel' && t.verifyProfile === 'fast' && <span className="profileTag fast">轻量</span>}
+                        <ExpressBadge task={t}/>
                         <button type="button" className="qTitleBtn" onClick={() => onSelectTask(t.id)}>{taskTitle(t)}</button>
                       </div>
                       <div className="qMetaLine">
@@ -2520,6 +2530,7 @@ function SingleProjectCockpit({
                           <Badge label={t.label} tone={t.tone}/>
                           <BlockedByTag task={t}/>
                           {typeof t.priority === 'number' && t.priority > 0 && <span className="pill pillPurple">高优 {t.priority}</span>}
+                          <ExpressBadge task={t}/>
                           <button type="button" className="qTitleBtn" onClick={() => onSelectTask(t.id)}>{taskTitle(t)}</button>
                         </div>
                         <div className="qMetaLine">
@@ -2544,6 +2555,7 @@ function SingleProjectCockpit({
                             <Icon name="pin" size={11}/>{isPinning ? '置顶中…' : '置顶'}
                           </button>
                         )}
+                        <ExpressAction task={t} supported={!!laneLimits?.expressLimits} disabled={busy || !online || isPinning} onChange={onPinToTop} className="btnSm"/>
                         {otherActs.map(a => (
                           <button key={a} type="button" className="btnSm" disabled={busy || !online} onClick={() => onAct(a, { targetTask: t })}>
                             {actionLabel[a]}
@@ -2636,6 +2648,7 @@ function App() {
   const [cancelReceipts, setCancelReceipts] = useState<Record<string, string>>({})
   const [latestReceipt, setLatestReceipt] = useState<{ taskTitle: string; message: string } | null>(null)
   const [pinBusyMap, setPinBusyMap] = useState<Record<string, boolean>>({})
+  const [expressConfirm, setExpressConfirm] = useState<{ task: CanvasTask; conflict: ExpressSlotBusy } | null>(null)
   const [concurrencyBusy, setConcurrencyBusy] = useState<Record<string, boolean>>({})
   const [nodes, setNodes, rawOnNodesChange] = useNodesState<FlowNode>([])
   const [flow, setFlow] = useState<ReactFlowInstance<FlowNode>>()
@@ -3000,15 +3013,22 @@ function App() {
     }
   }, [cancelingMap, load])
 
-  const handlePinToTop = useCallback(async (t: CanvasTask) => {
+  const handlePinToTop = useCallback<Reprioritize>(async (t, lane, demoteActiveExpress) => {
     if (pinBusyMap[t.id]) return
     setPinBusyMap(prev => ({ ...prev, [t.id]: true }))
     try {
-      const res = await rpc.request('canvas.reprioritizeTask', { taskId: t.id, pinToTop: true })
+      const res = await rpc.request('canvas.reprioritizeTask', {
+        taskId: t.id, ...(lane !== 'normal' && { pinToTop: true }),
+        ...(lane && { lane }), ...(demoteActiveExpress && { demoteActiveExpress })
+      })
+      if (res.code === 'express_slot_busy') {
+        setExpressConfirm({ task: t, conflict: res })
+        return
+      }
       notify(res.message)
       await load(true)
     } catch (err) {
-      notify(err instanceof Error ? err.message : '队列置顶失败，请核对内核版本')
+      notify(err instanceof Error ? err.message : '未能调整任务排队，请稍后重试')
     } finally {
       setPinBusyMap(prev => {
         const next = { ...prev }
@@ -3041,14 +3061,20 @@ function App() {
   const canToggleProbes = all && ((state?.hiddenProbes ?? 0) > 0 || showProbes)
 
   const contextValue = useMemo(
-    () => ({ selectedId: selected, selectTask: select, enterProject, toggleExpand, openDecision, setConcurrency, concurrencyBusy, schedulerLimits: state?.schedulerLimits, online }),
-    [selected, enterProject, toggleExpand, openDecision, setConcurrency, concurrencyBusy, state?.schedulerLimits, online]
+    () => ({ selectedId: selected, selectTask: select, enterProject, toggleExpand, openDecision, setConcurrency, concurrencyBusy, schedulerLimits: state?.schedulerLimits, laneLimits: state, online }),
+    [selected, enterProject, toggleExpand, openDecision, setConcurrency, concurrencyBusy, state, online]
   )
   const limitInfo = formatSchedulerLimits(state?.schedulerLimits)
 
   const openModels = useCallback(() => {
     void act('queue', { decisionReq: { tab: 'models' } })
   }, [act])
+
+  const confirmExpress = expressConfirm && <ExpressConfirm {...expressConfirm}
+    onClose={() => setExpressConfirm(null)} onConfirm={() => {
+      setExpressConfirm(null)
+      void handlePinToTop(expressConfirm.task, 'express', true)
+    }}/>
 
   if (viewMode === 'workbench') {
     return (
@@ -3072,6 +3098,7 @@ function App() {
           notify={notify}
         />
         {(message || failure) && <output>{message || '同步失败，保留上次数据'}</output>}
+        {confirmExpress}
       </CanvasContext.Provider>
     )
   }
@@ -3093,6 +3120,7 @@ function App() {
         </button>
         <span className="queued"><i/>排队 <b>{totals?.queued ?? '–'}</b></span>
         <span className="done"><i/>今日已交付 <b>{totals?.delivered ?? '–'}</b></span>
+        {online && <LaneBadges limits={state}/>}
         {limitInfo && (
           <span className={'limitChip' + (limitInfo.paused ? ' isPaused' : '')} title={limitInfo.title}>
             {limitInfo.text}
@@ -3341,6 +3369,7 @@ function App() {
 
     {idle > 0 && activeProjId === null && <footer><button onClick={() => setAll(true)}>展开空闲项目（{idle}）⌃</button>
       <span>{state?.projects.filter(p => !p.active).map(p => p.name).join('　·　')}</span></footer>}
+    {confirmExpress}
   </CanvasContext.Provider>
 }
 createRoot(document.getElementById('canvas')!).render(<App/>)

@@ -1474,7 +1474,11 @@ function mergeKernel(
     taskIds.add(task.id)
     const item: ItemSummary = {
       source: 'kernel', number: index + 1, title: task.title, status: task.status,
-      at: Math.max(task.createdAt, task.updatedAt)
+      at: Math.max(task.createdAt, task.updatedAt),
+      ...(!['done', 'failed', 'cancelled'].includes(task.status) && {
+        ...(task.status === 'queued' || task.spec?.lane === 'express' ? { taskId: task.id } : {}),
+        ...(task.spec?.lane === 'express' && { lane: 'express' as const })
+      })
     }
     project.lastActiveAt = Math.max(project.lastActiveAt, item.at)
     if (['claimed', 'running', 'verifying', 'reviewing', 'merging'].includes(task.status)) project.runningItems.push(item)

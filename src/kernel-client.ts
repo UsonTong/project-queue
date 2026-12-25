@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 // @ts-ignore Node built-in
 import { join } from 'node:path'
+import type { ExpressLimits, ExpressSlotBusy, LaneLimits, TaskLane, VerifyLimits } from './protocol'
 
 export const DEFAULT_KERNEL_CONFIG = '~/.config/agent-kernel/client.json'
 
@@ -14,7 +15,7 @@ export type KernelSchedulerLimits = {
   maxPendingReview: number
   backpressurePaused: boolean
 }
-export type KernelHealth = {
+export type KernelHealth = LaneLimits & {
   status: string
   now: string
   activeTasks: number
@@ -63,6 +64,7 @@ export type KernelTaskSpec = {
   fanoutDepth?: number
   provider?: string
   verifyProfile?: 'standard' | 'fast'
+  lane?: TaskLane
   workflowMode?: KernelWorkflowMode
   workspaceKind?: KernelWorkspaceKind
 }
@@ -189,6 +191,8 @@ export type KernelSteerResult = {
 export type KernelReprioritizePayload = {
   priority?: number
   pinToTop?: boolean
+  lane?: TaskLane
+  demoteActiveExpress?: boolean
 }
 export type KernelReprioritizeResult = {
   taskId: string
@@ -371,7 +375,7 @@ export type KernelUsageAnalytics = {
 }
 
 export class KernelHttpError extends Error {
-  constructor(readonly status: number) {
+  constructor(readonly status: number, readonly expressConflict?: ExpressSlotBusy) {
     super('内核请求未完成（HTTP ' + status + '）')
   }
 }
@@ -393,8 +397,63 @@ function list<T>(value: unknown, key: string, parse: (row: unknown) => T): T[] {
   return entries.map(parse)
 }
 
-const parseTask = (row: unknown) => record<KernelTask>(row, ['id', 'projectId', 'title', 'status'],
-  ['priority', 'queueOrder', 'createdAt', 'updatedAt'])
+function parseTask(row: unknown): KernelTask {
+  const task = record<KernelTask>(row, ['id', 'projectId', 'title', 'status'],
+    ['priority', 'queueOrder', 'createdAt', 'updatedAt'])
+  const raw = fields(row)
+  if (typeof raw.spec !== 'string' && (raw.spec != null || raw.spec_json === undefined)) return task
+  let spec: unknown = raw.spec ?? raw.spec_json
+  if (typeof spec === 'string') {
+    try { spec = JSON.parse(spec) }
+    catch { spec = undefined }
+  }
+  if (spec && typeof spec === 'object' && !Array.isArray(spec)) return { ...task, spec }
+  const { spec: _invalidSpec, ...rest } = task
+  return rest
+}
+
+function slotCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+function parseVerifyLimits(value: unknown): VerifyLimits | undefined {
+  const raw = fields(value)
+  const global = slotCount(raw.global)
+  const perProject = slotCount(raw.perProject)
+  const perProjectHeavy = slotCount(raw.perProjectHeavy)
+  const perProjectFast = slotCount(raw.perProjectFast)
+  if (global === undefined || perProject === undefined) return undefined
+  return { global, perProject,
+    ...(perProjectHeavy !== undefined && { perProjectHeavy }),
+    ...(perProjectFast !== undefined && { perProjectFast }) }
+}
+
+function parseExpressLimits(value: unknown): ExpressLimits | undefined {
+  const raw = fields(value)
+  const global = slotCount(raw.global ?? raw.maxGlobal)
+  const perProject = slotCount(raw.perProject ?? raw.maxPerProject)
+  const activeGlobal = slotCount(raw.activeGlobal ?? raw.active)
+  if (global === undefined || perProject === undefined || activeGlobal === undefined) return undefined
+  const activeByProject = Object.fromEntries(Object.entries(fields(raw.activeByProject))
+    .filter((entry): entry is [string, number] => (slotCount(entry[1]) ?? 0) > 0))
+  return { global, perProject, activeGlobal, activeByProject }
+}
+
+function parseExpressConflict(value: unknown, token: string): ExpressSlotBusy | undefined {
+  const raw = fields(value)
+  const error = fields(raw.error)
+  if (![raw.code, raw.error, error.code].includes('express_slot_busy')) return undefined
+  const tasks = raw.activeExpressTasks ?? error.activeExpressTasks ?? fields(raw.details ?? error.details).activeExpressTasks
+  const activeExpressTasks: ExpressSlotBusy['activeExpressTasks'] = []
+  for (const task of Array.isArray(tasks) ? tasks.slice(0, 32) : []) {
+    const row = fields(task)
+    const id = row.taskId ?? row.id
+    if (typeof id !== 'string' || !id || id.includes(token)) continue
+    const title = typeof row.title === 'string' ? row.title.replaceAll(token, '[已隐藏]').slice(0, 240) : ''
+    activeExpressTasks.push({ taskId: id.slice(0, 200), ...(title && { title }) })
+  }
+  return { code: 'express_slot_busy', activeExpressTasks }
+}
 
 const TRUST_MODES = new Set<KernelTrustMode>(['trusted-fast', 'balanced', 'strict-unattended'])
 
@@ -811,6 +870,10 @@ export class KernelClient {
         throw new Error('暂时连不上编排内核')
       }
       if (!response.ok) {
+        if (response.status === 409 && path.endsWith('/reprioritize') && body && 'lane' in body && body.lane === 'express') {
+          const conflict = parseExpressConflict(await response.json().catch(() => null), token)
+          throw new KernelHttpError(response.status, conflict)
+        }
         await response.body?.cancel().catch(() => {})
         throw new KernelHttpError(response.status)
       }
@@ -845,7 +908,10 @@ export class KernelClient {
     const result = record<KernelHealth>(raw, ['status', 'now'], ['activeTasks', 'pendingDecisions'])
     if (result.status !== 'ok') throw new Error('编排内核暂未就绪')
     const schedulerLimits = parseSchedulerLimits(raw.schedulerLimits)
-    return schedulerLimits ? { ...result, schedulerLimits } : result
+    const verifyLimits = parseVerifyLimits(raw.verifyLimits)
+    const expressLimits = parseExpressLimits(raw.expressLimits)
+    return { status: result.status, now: result.now, activeTasks: result.activeTasks, pendingDecisions: result.pendingDecisions,
+      ...(schedulerLimits && { schedulerLimits }), ...(verifyLimits && { verifyLimits }), ...(expressLimits && { expressLimits }) }
   }
 
   async readSchedulerLimits(): Promise<KernelSchedulerLimits | undefined> {
@@ -999,6 +1065,8 @@ export class KernelClient {
     const body: Record<string, unknown> = {}
     if (payload.priority !== undefined) body.priority = payload.priority
     if (payload.pinToTop !== undefined) body.pinToTop = payload.pinToTop
+    if (payload.lane !== undefined) body.lane = payload.lane
+    if (payload.demoteActiveExpress !== undefined) body.demoteActiveExpress = payload.demoteActiveExpress
     const raw = record<KernelReprioritizeResult>(
       await this.request('/api/tasks/' + encodeURIComponent(taskId) + '/reprioritize', body),
       ['taskId'],

@@ -552,6 +552,21 @@ html.light {
   min-width: 0;
 }
 .flat-main { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1; color: var(--fg) }
+.lane-chip { white-space: nowrap; font-size: 11px; color: var(--muted) }
+.lane-hot { color: var(--amber-fg) }
+.lane-action { flex-shrink: 0; white-space: nowrap }
+.lane-conflict {
+  width: min(440px, calc(100% - 40px));
+  max-height: 80vh;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.lane-conflict::backdrop { background: rgb(0 0 0 / 45%) }
+.lane-conflict .ops-row { margin-top: 8px }
 .mono-id { font-family: var(--mono); font-size: 11px; color: var(--faint); flex-shrink: 0 }
 .ops-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
 .ops-row .btn {
@@ -1580,6 +1595,7 @@ const ui = {
   showSunk: false,
   page: 0,
   busy: false,
+  laneConflict: null,
   notice: '',
   error: '',
   drafts: {},
@@ -2328,6 +2344,52 @@ function kernelPill(status, managerBotExists) {
   return `<span class="topbar-pill kernel-pill" title="${esc(detail)}"><span class="dot ${status.connected ? 'blue' : 'amber'}"></span>${label}</span>`;
 }
 
+function lanePills(status) {
+  if (!status?.connected) return '';
+  const { expressLimits: express, verifyLimits: verify } = status;
+  return `${express ? `<span class="lane-chip ${express.activeGlobal ? 'lane-hot' : ''}" title="全局急诊占用">⚡ 急诊 ${esc(express.activeGlobal)}/${esc(express.global)}</span>` : ''}
+    ${verify?.perProjectFast !== undefined && verify.perProjectHeavy !== undefined
+      ? `<span class="lane-chip" title="每项目验货槽位上限">快验 ${esc(verify.perProjectFast)} · 重验 ${esc(verify.perProjectHeavy)}</span>` : ''}`.trim();
+}
+
+function laneAction(task) {
+  const status = ui.view?.kernelStatus;
+  if (!status?.connected || !status.expressLimits || task.source !== 'kernel' || !task.taskId) return '';
+  const cancel = task.lane === 'express';
+  if (!cancel && task.status !== 'queued') return '';
+  return `<button type="button" class="btn ghost xs lane-action" data-act="set-task-lane" data-task="${esc(task.taskId)}"
+    data-lane="${cancel ? 'normal' : 'express'}" ${ui.busy ? 'disabled' : ''}>${cancel ? '取消急诊' : '⚡ 急诊置顶'}</button>`;
+}
+
+function renderLaneConflict() {
+  const conflict = ui.laneConflict;
+  if (!conflict) return '';
+  const titles = conflict.activeExpressTasks.map(task => task.title || task.taskId).join('、');
+  return `<dialog id="lane-conflict" class="lane-conflict" aria-label="急诊槽已被占用">
+    <strong>急诊槽已被占用${titles ? `（${esc(titles)}）` : ''}</strong>
+    <div>原任务只会降回普通通道，运行中的任务会继续执行。当前任务将进入急诊槽。</div>
+    <div class="ops-row">
+      <button type="button" class="btn xs" data-act="confirm-task-lane">降级旧急诊并置顶当前</button>
+      <button type="button" class="btn xs" data-act="close-lane-conflict" autofocus>取消</button>
+    </div>
+  </dialog>`;
+}
+
+async function setTaskLane(taskId, lane, demoteActiveExpress = false) {
+  if (!taskId || ui.busy) return;
+  ui.laneConflict = null;
+  await runAction(async () => {
+    const result = await request('canvas.reprioritizeTask', {
+      taskId, lane, ...(lane === 'express' && { pinToTop: true }), ...(demoteActiveExpress && { demoteActiveExpress })
+    });
+    if (result.code === 'express_slot_busy') {
+      ui.laneConflict = { taskId, activeExpressTasks: result.activeExpressTasks };
+      return;
+    }
+    showNotice(result.message);
+  });
+}
+
 function statusGlyph(p) {
   if (p.archived) return `<span class="st-ico">${IDLE_CIRCLE}</span>`;
   if (p.status === 'needs_you') return `<span class="st-ico"><span class="dot amber"></span></span>`;
@@ -2396,7 +2458,9 @@ function renderProjectRow(p, isArchived) {
   const canArchive = botProject && !p.ledgerArchived;
   const editing = ui.editingStage === key;
   const adding = ui.addingTaskFor === key;
-  const taskTag = i => i.source === 'kernel' ? sourceLabel(i.source) : `<span class="mono-id">#${i.number}</span>`;
+  const taskTag = i => i.source === 'kernel'
+    ? sourceLabel(i.source) + (i.lane === 'express' ? '<span class="lane-chip lane-hot">⚡ 急诊</span>' : '')
+    : `<span class="mono-id">#${i.number}</span>`;
 
   let bodyHtml = '';
   if (open) {
@@ -2429,7 +2493,7 @@ function renderProjectRow(p, isArchived) {
             const liveStalls = stalled.filter(d => d.kind !== 'expired').length;
             return `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span>${liveStalls
               ? `<span class="meta-txt coral" title="${esc(stalled.map(stallLabel).join(' / '))}">已停工 ${liveStalls} 项</span>`
-              : `<span class="meta-txt">${esc(relTime(i.at))}</span>`}</div>`;
+              : `<span class="meta-txt">${esc(relTime(i.at))}</span>`}${laneAction(i)}</div>`;
           }).join('')}
           ${p.activeWorkers.map(w => `<div class="flat-item"><span class="flat-main"><span class="mono-id">${esc(w.agent === 'antigravity' ? 'AGY' : w.agent === 'codex' ? 'Codex' : w.agent)}</span><span>${esc(w.title)}</span></span></div>`).join('')}
         </div></div></div>` : '';
@@ -2437,7 +2501,7 @@ function renderProjectRow(p, isArchived) {
     const { queued: queuedList, pending: pendingList } = splitPlannedItems(p);
     const queuedBlock = queuedList.length
       ? `<div class="kv-row"><div class="kv-k">等调度</div><div class="kv-v"><div class="flat-list">
-          ${queuedList.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span></div>`).join('')}
+          ${queuedList.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span>${laneAction(i)}</div>`).join('')}
         </div></div></div>` : '';
     const pendingBlock = pendingList.length
       ? `<div class="kv-row"><div class="kv-k">挂起待办</div><div class="kv-v"><div class="flat-list">
@@ -2447,7 +2511,7 @@ function renderProjectRow(p, isArchived) {
 
     const waitingBlock = p.waitingItems?.length
       ? `<div class="kv-row"><div class="kv-k">暂停或待推进</div><div class="kv-v"><div class="flat-list">
-          ${p.waitingItems.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span><span class="meta-txt">${i.status === 'paused' ? '已暂停' : i.status === 'ready_to_merge' ? '待合并' : '待决策'}</span></div>`).join('')}
+          ${p.waitingItems.map(i => `<div class="flat-item"><span class="flat-main">${taskTag(i)}<span>${esc(cleanTitle(i.title))}</span></span><span class="meta-txt">${i.status === 'paused' ? '已暂停' : i.status === 'ready_to_merge' ? '待合并' : '待决策'}</span>${laneAction(i)}</div>`).join('')}
         </div></div></div>` : '';
 
     const closedBlock = p.recentClosed.length
@@ -3379,7 +3443,7 @@ function renderBackgroundRepairDrawer(s) {
   const cardsHtml = list.map(c => {
     if (c.source === 'bot') {
       const status = c.backgroundRepairDispatchedAt
-        ? `已交给 ${c.botName} 处理${c.botName === 'UT' ? '' : '，并抄送 UT'}（${relTime(c.backgroundRepairDispatchedAt)}）`
+        ? `已交后台处理（${relTime(c.backgroundRepairDispatchedAt)}）`
         : '正在确认后台是否收到提问';
       return `<details class="bg-repair-card bg-repair-bot">
         <summary class="bg-repair-card-title">后台处理中 · ${esc(c.projectName)}</summary>
@@ -3395,11 +3459,11 @@ function renderBackgroundRepairDrawer(s) {
     const round = typeof c.reworkCount === 'number' ? c.reworkCount : 0;
     const statusTxt = c.backgroundKind
       ? (c.backgroundRepairDispatchedAt
-        ? `后台处理中 · 已交 UT 代答（${relTime(c.backgroundRepairDispatchedAt)}）`
-        : '后台处理中 · 正在交给 UT')
+        ? `后台处理中 · 已交后台代答（${relTime(c.backgroundRepairDispatchedAt)}）`
+        : '后台处理中 · 正在转交')
       : c.backgroundRepairDispatchedAt
-        ? `已交 UT 自动排障（第 ${round}/2 轮 · ${relTime(c.backgroundRepairDispatchedAt)}）`
-        : `已分流 UT 后台排障（第 ${round}/2 轮）`;
+        ? `已交后台自动排障（第 ${round}/2 轮 · ${relTime(c.backgroundRepairDispatchedAt)}）`
+        : `已分流后台排障（第 ${round}/2 轮）`;
     const techHtml = renderTechDetails(ctx.tech);
     const bodySum = ctx.summary || (qInfo.translated ? qInfo.question : '');
     return `<div class="bg-repair-card">
@@ -3420,7 +3484,7 @@ function renderBackgroundRepairDrawer(s) {
       ${techHtml}
     </div>`;
   }).join('');
-  const heading = list.some(c => c.source === 'bot') ? '后台处理中（展开查看技术细节或接管作答）' : '后台排障中（已自动分流给 UT，超 2 轮将自动升回待处理）';
+  const heading = list.some(c => c.source === 'bot') ? '后台处理中（展开查看技术细节或接管作答）' : '后台排障中（超 2 轮将自动升回待处理）';
   return `<section class="bg-repair-drawer" aria-label="后台处理列表">
     <div class="bg-repair-head">
       <span class="bg-repair-title"><span class="dot blue"></span><span>${heading}</span></span>
@@ -3470,8 +3534,9 @@ function render() {
   const bgPill = bgCount > 0
     ? `<button type="button" class="bg-repair-pill" data-act="toggle-bg-repair" aria-expanded="${ui.showBgRepair}" ${ui.busy ? 'disabled' : ''}><span class="dot blue"></span><span>${s.backgroundRepair?.some(c => c.source === 'bot') ? '后台处理中' : '后台排障中'} ${bgCount}</span></button>`
     : '';
-  const statusBar = (patrolStatus || bgPill)
-    ? `<div class="stall-status"><div class="stall-status-l">${patrolStatus ? `<span>停工巡检：${patrolStatus}</span>` : ''}</div>${bgPill}</div>`
+  const slots = lanePills(s?.kernelStatus);
+  const statusBar = (patrolStatus || bgPill || slots)
+    ? `<div class="stall-status"><div class="stall-status-l">${slots}${patrolStatus ? `<span>停工巡检：${patrolStatus}</span>` : ''}</div>${bgPill}</div>`
     : '';
 
   root.innerHTML = `
@@ -3485,6 +3550,7 @@ function render() {
       </div>
     </header>
     ${statusBar}
+    ${renderLaneConflict()}
     ${renderBackgroundRepairDrawer(s)}
     ${banners ? `<div class="banners">${banners}</div>` : ''}
     <div id="active-view">${body}</div>`;
@@ -3506,6 +3572,11 @@ function render() {
     }
   }
   if (window.scrollY !== prevScrollY) window.scrollTo(0, prevScrollY);
+  const conflictDialog = document.getElementById('lane-conflict');
+  if (conflictDialog) {
+    conflictDialog.addEventListener('cancel', () => { ui.laneConflict = null; render(); });
+    conflictDialog.showModal();
+  }
 }
 
 function refreshOmDom() {
@@ -3545,7 +3616,14 @@ document.addEventListener('click', (e) => {
   }
   if (actBtn) {
     const act = actBtn.dataset.act;
-    if (act === 'switch-view') {
+    if (act === 'set-task-lane') {
+      void setTaskLane(actBtn.dataset.task, actBtn.dataset.lane);
+    } else if (act === 'confirm-task-lane') {
+      void setTaskLane(ui.laneConflict?.taskId, 'express', true);
+    } else if (act === 'close-lane-conflict') {
+      ui.laneConflict = null;
+      render();
+    } else if (act === 'switch-view') {
       ui.omOpen = null;
       ui.ddOpen = null;
       ui.selectedTab = actBtn.dataset.view;

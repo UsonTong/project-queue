@@ -10,7 +10,11 @@ export type SchedulerLimits = {
   maxPendingReview: number
   backpressurePaused: boolean
 }
-export type KernelStatus = {
+export type TaskLane = 'normal' | 'express'
+export type VerifyLimits = { global: number; perProject: number; perProjectHeavy?: number; perProjectFast?: number }
+export type ExpressLimits = { perProject: number; global: number; activeGlobal: number; activeByProject: Record<string, number> }
+export type LaneLimits = { verifyLimits?: VerifyLimits; expressLimits?: ExpressLimits }
+export type KernelStatus = LaneLimits & {
   mode: DataSourceMode
   connected: boolean
   url: string
@@ -41,7 +45,7 @@ export type QueueLocalState = {
 }
 
 export type Reply = { label: string; detail: string; recommended: boolean; answer?: string }
-export type ItemSummary = { number: number; title: string; at: number; source?: DataSource; status?: string; dispatchIds?: string[] }
+export type ItemSummary = { number: number; title: string; at: number; source?: DataSource; status?: string; dispatchIds?: string[]; taskId?: string; lane?: 'express' }
 
 export type QueueTimelineStep = {
   timeLabel: string
@@ -422,6 +426,7 @@ export type CanvasTask = {
   maxRework?: number
   spec?: CanvasTaskSpec
   verifyProfile?: VerifyProfile
+  lane?: 'express'
   workflowMode?: WorkflowMode
   priority?: number
   parentTaskId?: string
@@ -471,7 +476,7 @@ export type CanvasProject = {
   historyTasks?: CanvasTask[]
   omittedHistory?: number
 }
-export type CanvasState = {
+export type CanvasState = LaneLimits & {
   connected: boolean
   syncedAt: number
   error?: string
@@ -611,14 +616,18 @@ export type CanvasReprioritizeTaskRequest = {
   taskId: string
   priority?: number
   pinToTop?: boolean
+  lane?: TaskLane
+  demoteActiveExpress?: boolean
 }
+export type ExpressSlotBusy = { code: 'express_slot_busy'; activeExpressTasks: { taskId: string; title?: string }[] }
 export type CanvasReprioritizeTaskResult = {
+  code?: never
   taskId: string
   position: number
   priority: number
   queueOrder: number
   message: string
-}
+} | (ExpressSlotBusy & { message: string })
 export type CanvasSteerTaskRequest = {
   taskId: string
   text: string
