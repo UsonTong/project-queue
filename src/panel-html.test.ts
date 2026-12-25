@@ -112,6 +112,59 @@ test('内核连接胶囊、来源与决策内容在单卡和总账视图中正�
   assert.match(root.innerHTML, /同名项目/)
 })
 
+test('总账仅在内核支持时显示急诊入口，占槽后可取消或确认换槽', async () => {
+  const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const root = { innerHTML: '' }
+  const project = { name: '试点项目', projectId: 'pilot', source: 'kernel', status: 'running',
+    repos: [], recentClosed: [], activeWorkers: [],
+    runningItems: [{ source: 'kernel', taskId: 'old', status: 'running', lane: 'express', title: '旧急诊' }],
+    plannedItems: [{ source: 'kernel', taskId: 'next', status: 'queued', title: '等待发布' }] }
+  const kernelStatus = { connected: true, mode: 'kernel', activeTasks: 1, pendingDecisions: 0 }
+  let state = { activeCount: 0, tab: 'projects', page: 0, projects: [project], kernelStatus }
+  const payloads: unknown[] = []
+  let click!: (event: Record<string, unknown>) => void
+  const panel = runInNewContext(script + '\n({ loadView, ui, projectKey });', {
+    document: {
+      addEventListener(name: string, fn: typeof click) { if (name === 'click') click = fn },
+      getElementById: (id: string) => id === 'app' ? root : null
+    },
+    window: { orca: { on() {}, plugin: { on() {}, async request(name: string, input: { lane: string; demoteActiveExpress?: boolean }) {
+      if (name !== 'canvas.reprioritizeTask') return state
+      payloads.push(structuredClone(input))
+      return input.lane === 'express' && !input.demoteActiveExpress
+        ? { code: 'express_slot_busy', activeExpressTasks: [{ taskId: 'old', title: '<旧急诊>' }] }
+        : { message: '已更新急诊通道' }
+    } } } },
+    setInterval() {}, setTimeout() {}, clearTimeout() {}
+  })
+  panel.ui.openRows[panel.projectKey(project)] = true
+  await panel.loadView()
+  assert.doesNotMatch(root.innerHTML, /急诊置顶|取消急诊|快验/)
+  const limits = { expressLimits: { activeGlobal: 1, global: 2 }, verifyLimits: { perProjectFast: 1, perProjectHeavy: 2 } }
+  state = { ...state, kernelStatus: { ...kernelStatus, ...limits } }
+  await panel.loadView()
+  assert.match(root.innerHTML, /⚡ 急诊 1\/2/)
+  assert.match(root.innerHTML, /快验 1 · 重验 2/)
+  assert.match(root.innerHTML, /取消急诊/)
+  const press = async (dataset: Record<string, string>) => {
+    click({ target: { closest: (s: string) => s === '[data-act]' ? { dataset } : null } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  }
+  const promote = { act: 'set-task-lane', task: 'next', lane: 'express' }
+  await press(promote)
+  assert.match(root.innerHTML, /急诊槽已被占用（&lt;旧急诊&gt;）/)
+  await press({ act: 'close-lane-conflict' })
+  assert.equal(payloads.length, 1)
+  assert.doesNotMatch(root.innerHTML, /急诊槽已被占用/)
+  await press(promote)
+  await press({ act: 'confirm-task-lane' })
+  await press({ act: 'set-task-lane', task: 'old', lane: 'normal' })
+  assert.deepEqual(payloads, [{ taskId: 'next', lane: 'express', pinToTop: true },
+    { taskId: 'next', lane: 'express', pinToTop: true },
+    { taskId: 'next', lane: 'express', pinToTop: true, demoteActiveExpress: true }, { taskId: 'old', lane: 'normal' }])
+})
+
 test('面板首屏省略未选中的 tab，IPC 清理嵌套字段并保留可选参数', async () => {
   const html = readFileSync(htmlPath, 'utf8')
   const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1]
@@ -829,7 +882,7 @@ test('v1.0.1 顶部次要状态条展示后台排障中入口、展开排障列�
   click({ target: { closest: (s: string) => s === '[data-act]' ? { dataset: { act: 'toggle-bg-repair' } } : null } })
   assert.match(root.innerHTML, /class="bg-repair-drawer"/)
   assert.match(root.innerHTML, /aidou-ev-platform/)
-  assert.match(root.innerHTML, /已交 UT 自动排障（第 1\/2 轮/)
+  assert.match(root.innerHTML, /已交后台自动排障（第 1\/2 轮/)
   const bgSum = root.innerHTML.match(/<div class="bg-repair-card-sum">([\s\S]*?)<\/div>/)?.[1] ?? ''
   assert.match(bgSum, /离线验收环境缺少 android 目录，导致构建脚本无法启动/)
   assert.doesNotMatch(bgSum, /UsonTong\/|C:\\|ENOENT|gradlew\.bat|`/)

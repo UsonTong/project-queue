@@ -1,5 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { health, reportingFault } from './canvas-health'
+import { ExpressAction, ExpressBadge, LaneBadges, type Reprioritize } from './lane-ui'
+import type { ReactNode } from 'react'
 import { AttachButton, AttachmentPreview, useAttachments } from './attachment-ui'
 import type {
   AttachmentInput, CanvasAction, CanvasOpenQueueRequest, CanvasState, CanvasTask,
@@ -62,22 +64,20 @@ function defaultNodeForWorkflow(wf?: ProjectWorkflow | null): WorkflowNode | nul
 function WorkflowNodeCard({
   node,
   selected,
-  onSelect
+  onSelect,
+  action
 }: {
   node: WorkflowNode
   selected: boolean
   onSelect: (node: WorkflowNode) => void
+  action?: ReactNode
 }) {
   return (
-    <button
-      type="button"
-      className={`wf-node ${node.cls}${selected ? ' selected' : ''}`}
-      data-node={node.id}
-      onClick={() => onSelect(node)}
-    >
+    <div className={`wf-node ${node.cls}${selected ? ' selected' : ''}`} data-node={node.id}>
+      <button type="button" className="wf-node-select" onClick={() => onSelect(node)}>
       <div className="node-top">
         <span className="node-stage">{node.stage}</span>
-        <span className={`node-badge nb-${node.badgeTone}`}>{node.badge}</span>
+        <span className="laneLabels"><span className={`node-badge nb-${node.badgeTone}`}>{node.badge}</span><ExpressBadge task={node.task}/></span>
       </div>
       <div className="node-title" title={node.title}>{node.title}</div>
       {node.detail && <div className="node-detail" title={node.detail}>{node.detail}</div>}
@@ -87,7 +87,9 @@ function WorkflowNodeCard({
           <span>{node.elapsed}</span>
         </div>
       )}
-    </button>
+      </button>
+      {action}
+    </div>
   )
 }
 
@@ -120,7 +122,7 @@ export function WorkbenchView({
   onOpenQueue: (req?: CanvasOpenQueueRequest) => void
   onTaskAction: (action: CanvasAction | 'chat' | 'workspace', task: CanvasTask) => void
   onForceCancel: (task: CanvasTask, reason?: string) => Promise<void>
-  onPinToTop: (task: CanvasTask) => Promise<void>
+  onPinToTop: Reprioritize
   onSteer: (taskId: string, text: string, opts: { interrupt?: boolean; projectId?: string; mode?: 'follow_up' | 'steer'; attachments?: AttachmentInput[] }) => Promise<boolean>
   cancelingMap: Record<string, boolean>
   pinBusyMap: Record<string, boolean>
@@ -304,6 +306,12 @@ export function WorkbenchView({
     setSelectedDeliveryTask(null)
     setSelectedNodeId(node.id)
   }
+
+  const renderNode = (node: WorkflowNode, showAction = true) => (
+    <WorkflowNodeCard key={node.id} node={node} selected={!selectedDeliveryTask && selectedNode?.id === node.id} onSelect={selectWorkflowNode}
+      action={showAction && <ExpressAction task={node.task} supported={!!state?.expressLimits}
+        disabled={busy || !online || Boolean(pinBusyMap[node.taskId])} onChange={onPinToTop} className="act-btn laneNodeAction"/>}/>
+  )
 
   const submitSteer = async (interrupt = false) => {
     if (!detailTask) return
@@ -538,7 +546,7 @@ export function WorkbenchView({
               />
               <span>显示隐藏/测试仓{hiddenProjects > 0 ? ` (${hiddenProjects})` : ''}</span>
             </label>
-            <div className="sb-hint">已剥离 UT 个人待办与待拍板卡片（专归「项目待处理队列」）。</div>
+            <div className="sb-hint">待拍板事项请在「项目待处理队列」处理。</div>
             {Boolean(state?.omittedHistory) && <div className="sb-hint">已省略 {state?.omittedHistory} 条更早历史记录</div>}
           </div>
         </aside>
@@ -555,6 +563,7 @@ export function WorkbenchView({
                     <h2 className="ph-title">
                       全盘在跑总览（此刻 {workspaces.activeCount} 个项目在施工）
                     </h2>
+                    {online && <LaneBadges limits={state}/>}
                   </div>
                   <div className="ph-meta">
                     {workspaces.activeCount > 0
@@ -625,6 +634,7 @@ export function WorkbenchView({
                 <div className="ph-left">
                   <div className="ph-title-row">
                     <h2 className="ph-title">{activeProj.name}</h2>
+                    {online && <LaneBadges limits={state} projectIds={activeProj.project.members.map(p => p.id)}/>}
                     {activeProj.tokenText && (
                       <span className="token-chip">{activeProj.tokenText}</span>
                     )}
@@ -787,11 +797,7 @@ export function WorkbenchView({
                       <div className="wf-flow wf-flow-fanout">
                         {activeWorkflow.planNode && (
                           <>
-                            <WorkflowNodeCard
-                              node={activeWorkflow.planNode}
-                              selected={!selectedDeliveryTask && selectedNode?.id === activeWorkflow.planNode.id}
-                              onSelect={selectWorkflowNode}
-                            />
+                            {renderNode(activeWorkflow.planNode)}
                             <div className={`wf-arrow ${activeWorkflow.planNode.cls === 'done' ? 'done' : 'active'}`} />
                           </>
                         )}
@@ -799,23 +805,12 @@ export function WorkbenchView({
                           <div className="fanout-label">
                             🌿 子智能体并行扇出（{activeWorkflow.children?.length ?? 0} 路同时施工）
                           </div>
-                          {(activeWorkflow.children ?? []).map(child => (
-                            <WorkflowNodeCard
-                              key={child.id}
-                              node={child}
-                              selected={!selectedDeliveryTask && selectedNode?.id === child.id}
-                              onSelect={selectWorkflowNode}
-                            />
-                          ))}
+                          {(activeWorkflow.children ?? []).map(child => renderNode(child))}
                         </div>
                         {activeWorkflow.joinNode && (
                           <>
                             <div className={`wf-arrow ${activeWorkflow.joinNode.cls === 'done' ? 'done' : 'active'}`} />
-                            <WorkflowNodeCard
-                              node={activeWorkflow.joinNode}
-                              selected={!selectedDeliveryTask && selectedNode?.id === activeWorkflow.joinNode.id}
-                              onSelect={selectWorkflowNode}
-                            />
+                            {renderNode(activeWorkflow.joinNode)}
                           </>
                         )}
                       </div>
@@ -823,11 +818,7 @@ export function WorkbenchView({
                       <div className="wf-flow wf-flow-linear">
                         {(activeWorkflow.linearNodes ?? []).map((n, i, arr) => (
                           <Fragment key={n.id}>
-                            <WorkflowNodeCard
-                              node={n}
-                              selected={!selectedDeliveryTask && selectedNode?.id === n.id}
-                              onSelect={selectWorkflowNode}
-                            />
+                            {renderNode(n, n.id === defaultNodeForWorkflow(activeWorkflow)?.id)}
                             {i < arr.length - 1 && (
                               <div className={`wf-arrow ${n.cls === 'done' ? 'done' : 'active'}`} />
                             )}

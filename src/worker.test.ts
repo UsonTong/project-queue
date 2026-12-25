@@ -294,10 +294,17 @@ test('画布在必要数据本身超限时分帧，刷新期间仍能完整读�
   const title = '多字节🚧\n\\\"\t'.repeat(100)
   kernel.tasks.splice(0, kernel.tasks.length, ...Array.from({ length: 600 }, (_, i): KernelTask => ({
     id: 'queue-' + i, projectId: 'k-alpha', title, status: 'queued', priority: 0, queueOrder: i, createdAt: now, updatedAt: now,
-    ...(i > 0 ? { blockedBy: ['queue-' + (i - 1)] } : {})
+    ...(i > 0 ? { blockedBy: ['queue-' + (i - 1)] } : { spec: { lane: 'express' } })
   })))
   kernel.decisions.length = 0
-  const w = await mountWorker(createTestWorker(async () => emptySources(), { clock: () => now, kernelFetch: kernel.fetcher }),
+  const expressLimits = { global: 3, perProject: 1, activeGlobal: 1, activeByProject: { 'k-alpha': 1 } }
+  const verifyLimits = { global: 6, perProject: 2, perProjectHeavy: 2, perProjectFast: 1 }
+  const kernelFetch: typeof fetch = async (input, init) => {
+    const response = await kernel.fetcher(input, init)
+    return new URL(String(input)).pathname === '/health'
+      ? Response.json({ ...await response.json(), expressLimits, verifyLimits }) : response
+  }
+  const w = await mountWorker(createTestWorker(async () => emptySources(), { clock: () => now, kernelFetch }),
     { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
   try {
     const first = await w.request('canvas.getState')
@@ -325,9 +332,13 @@ test('画布在必要数据本身超限时分帧，刷新期间仍能完整读�
     console.log('Canvas overflow UTF-8 bytes:', { headerBytes, largest, chunks: pieces.length })
     assert.ok(pieces.length > 1)
     assert.equal(full.compactDetails, true)
+    assert.deepEqual(full.expressLimits, expressLimits)
+    assert.deepEqual(full.verifyLimits, verifyLimits)
     assert.equal(full.totals.queued, 600)
     const tasks = full.projects.flatMap(project => project.tasks)
     assert.deepEqual(tasks.map(task => task.id), Array.from({ length: 600 }, (_, i) => 'queue-' + i))
+    assert.equal(tasks[0].lane, 'express')
+    assert.equal(tasks[1].lane, undefined)
     assert.deepEqual(tasks.at(-1)?.blockedBy, ['queue-598'])
     assert.equal(tasks.at(-1)?.title, tasks[0].title)
   } finally {
@@ -2233,6 +2244,89 @@ function fakeKernelV2() {
   return { ...base, fetcher, v2Seen, signalsByTask, getPolicyData: () => policy }
 }
 
+test('急诊置顶返回结构化占槽冲突，确认后原子换槽，运行中可取消急诊', async () => {
+  const kernel = fakeKernelV2()
+  kernel.decisions.length = 0
+  const older = kernel.tasks.find(task => task.id === '正在施工')!
+  const next = kernel.tasks.find(task => task.id === '普通排队')!
+  older.spec = { lane: 'express' }
+  const payloads: unknown[] = []
+  const kernelFetch: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname
+    if (path === '/health') {
+      const response = await kernel.fetcher(input, init)
+      const active = Number(older.spec?.lane === 'express' || (next.status === 'running' && next.spec?.lane === 'express'))
+      return Response.json({ ...await response.json(),
+        expressLimits: { maxGlobal: 2, maxPerProject: 1, active, activeByProject: active ? { 'k-alpha': active } : {} },
+        verifyLimits: { global: 3, perProject: 1, perProjectFast: 2, perProjectHeavy: 1 } })
+    }
+    if (path === '/api/tasks') {
+      return Response.json({ tasks: kernel.tasks.map(({ spec, ...task }) => ({ ...task, spec_json: JSON.stringify(spec) })) })
+    }
+    if (path.endsWith('/reprioritize')) {
+      const body = JSON.parse(String(init?.body))
+      payloads.push(body)
+      if (body.lane === 'express' && body.demoteActiveExpress !== true) {
+        return Response.json({ error: 'express_slot_busy', code: 'express_slot_busy',
+          activeExpressTasks: [{ id: older.id, projectId: older.projectId, title: older.title, status: older.status }] }, { status: 409 })
+      }
+      if (body.demoteActiveExpress) older.spec = { lane: 'normal' }
+      next.spec = { lane: body.lane }
+      return Response.json({ taskId: next.id, position: 1, priority: next.priority, queueOrder: next.queueOrder })
+    }
+    return kernel.fetcher(input, init)
+  }
+  const w = await mountWorker(createTestWorker(async () => emptySources(), { kernelFetch }),
+    { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    const state = await w.request('canvas.getState')
+    assert.ok(canvasJsonBytes(JSON.stringify(state)) < CANVAS_STATE_BYTE_LIMIT)
+    assert.deepEqual(state.expressLimits, { global: 2, perProject: 1, activeGlobal: 1, activeByProject: { 'k-alpha': 1 } })
+    assert.equal(state.verifyLimits?.perProjectFast, 2)
+    assert.equal(state.projects.flatMap(p => p.tasks).find(t => t.id === older.id)?.lane, 'express')
+    const input = { taskId: next.id, lane: 'express', pinToTop: true } as const
+    assert.deepEqual(await w.request('canvas.reprioritizeTask', input), { code: 'express_slot_busy',
+      activeExpressTasks: [{ taskId: older.id, title: older.title }], message: '急诊槽已被占用' })
+    assert.equal(older.spec?.lane, 'express')
+    assert.equal(next.spec?.lane, undefined)
+    assert.equal((await w.request('canvas.reprioritizeTask', { ...input, demoteActiveExpress: true })).message, '已急诊置顶')
+    const switched = await w.request('canvas.getState')
+    assert.equal(switched.projects.flatMap(p => p.tasks).find(t => t.id === next.id)?.lane, 'express')
+    assert.equal(older.status, 'running')
+    next.status = 'running'
+    assert.equal((await w.request('canvas.reprioritizeTask', { taskId: next.id, lane: 'normal' })).message, '已取消急诊')
+    assert.equal((await w.request('canvas.getState')).projects.flatMap(p => p.tasks).find(t => t.id === next.id)?.lane, undefined)
+    assert.deepEqual(payloads, [{ pinToTop: true, lane: 'express' },
+      { pinToTop: true, lane: 'express', demoteActiveExpress: true }, { lane: 'normal' }])
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
+test('旧内核只返回单验货槽时保留普通置顶，急诊请求不触发任务写入', async () => {
+  const kernel = fakeKernelV2()
+  const kernelFetch: typeof fetch = async (input, init) => {
+    const response = await kernel.fetcher(input, init)
+    return new URL(String(input)).pathname === '/health'
+      ? Response.json({ ...await response.json(), verifyLimits: { global: 3, perProject: 1 } }) : response
+  }
+  const w = await mountWorker(createTestWorker(async () => emptySources(), { kernelFetch }),
+    { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } }) })
+  try {
+    const state = await w.request('canvas.getState')
+    assert.equal(state.expressLimits, undefined)
+    assert.deepEqual(state.verifyLimits, { global: 3, perProject: 1 })
+    assert.ok(state.projects.flatMap(p => p.tasks).every(task => task.lane === undefined))
+    await assert.rejects(w.request('canvas.reprioritizeTask', { taskId: '普通排队', lane: 'express', pinToTop: true }), /未启用急诊通道/)
+    assert.ok(!kernel.v2Seen.some(entry => entry.route.endsWith('/reprioritize')))
+    assert.equal((await w.request('canvas.reprioritizeTask', { taskId: '普通排队', pinToTop: true })).message, '已置顶至队列第 1 位')
+  } finally {
+    await w.deactivate()
+    kernel.cleanup()
+  }
+})
+
 test('v1.0.0 V2 内核真掌控全链路：运行/验货强停回执、Steer 与停验重改、信号时间线、排队置顶与策略读写', async () => {
   const kernel = fakeKernelV2()
   const now = Date.now()
@@ -2296,6 +2390,7 @@ test('v1.0.0 V2 内核真掌控全链路：运行/验货强停回执、Steer 与
 
     // 5. Reprioritize (atomic pinToTop -> position 1)
     const pin = await w.request('canvas.reprioritizeTask', { taskId: '另一条排队', pinToTop: true })
+    assert.ok(!pin.code)
     assert.equal(pin.taskId, '另一条排队')
     assert.equal(pin.position, 1)
     assert.match(pin.message, /已置顶至队列第 1 位/)

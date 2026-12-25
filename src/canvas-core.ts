@@ -995,6 +995,7 @@ export function describeTask(
   return {
     id, title, projectId, status, step, label, tone, detail,
     source: 'kernel',
+    ...(!isTerminal && task.spec?.lane === 'express' && { lane: 'express' as const }),
     verifyProfile,
     workflowMode,
     priority: task.priority,

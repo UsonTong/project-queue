@@ -28,7 +28,7 @@ import type { BotLaunch } from './model-catalog'
 import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-client.ts'
 import { CanvasHistory, canvasState, isBotHomeWorktree, stripAnsi } from './canvas-core.ts'
 import { createCanvasSnapshotTransport } from './canvas-snapshot.ts'
-import type { CanvasCollision, CanvasReworkGuide, CanvasState, VerifyProfile, WorkflowMode, WorkspaceKind } from './protocol'
+import type { CanvasCollision, CanvasReworkGuide, CanvasState, LaneLimits, VerifyProfile, WorkflowMode, WorkspaceKind } from './protocol'
 import type { KernelLedger } from './kernel-client'
 import type { ForwardStats } from './protocol'
 import { buildBackgroundRepairHandoff, buildBotCardHandoffs, checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
@@ -1029,11 +1029,11 @@ export function createWorker(
         // A response or deferral committed while this older read was in flight.
         // The action schedules a fresh read after this one settles.
         if (beforeRead !== kernelWrites) return
-        const { activeTasks, pendingDecisions, schedulerLimits } = result.health
+        const { activeTasks, pendingDecisions, schedulerLimits, verifyLimits, expressLimits } = result.health
         kernelClient = client
         kernelStatus = {
           mode, connected: true, url: client.url, activeTasks, pendingDecisions,
-          ...(schedulerLimits ? { schedulerLimits } : {})
+          ...(schedulerLimits && { schedulerLimits }), ...(verifyLimits && { verifyLimits }), ...(expressLimits && { expressLimits })
         }
         ledger = result.ledger
         truncated = result.truncated
@@ -1515,6 +1515,7 @@ export function createWorker(
     let canvasClient: KernelClient | undefined
     let canvasLedger: KernelLedger | undefined
     let canvasLimits: SchedulerLimits | undefined
+    let canvasLaneLimits: LaneLimits = {}
     let canvasCollisions: CanvasCollision[] = []
     let canvasError: string | undefined
     let canvasIncludeProbes = false
@@ -1527,6 +1528,7 @@ export function createWorker(
     let usageLoading: Promise<void> | undefined
     function invalidateCanvas() {
       canvas = reading = canvasClient = canvasLedger = canvasLimits = canvasError = undefined
+      canvasLaneLimits = {}
       canvasCollisions = []
       history = new CanvasHistory()
     }
@@ -1614,8 +1616,8 @@ export function createWorker(
       if (modelWarning) next.modelWarnings = [modelWarning]
       canvasIncludeProbes = includeProbes
       canvasIncludeHidden = includeHidden
-      canvas = next
-      return next
+      canvas = { ...next, ...canvasLaneLimits }
+      return canvas
     }
     function offlineCanvas(error: string): CanvasState {
       return { projects: [], syncedAt: 0, totals: { running: 0, queued: 0, decisions: 0, delivered: 0 },
@@ -1654,6 +1656,8 @@ export function createWorker(
         canvasClient = client
         canvasLedger = data.ledger
         canvasLimits = limits
+        const { verifyLimits, expressLimits } = data.health
+        canvasLaneLimits = { ...(verifyLimits && { verifyLimits }), ...(expressLimits && { expressLimits }) }
         canvasCollisions = collisions
         canvasError = data.truncated ? '决策卡列表已达上限' : eventError || undefined
         ensureKernelWs(client)
@@ -2230,9 +2234,15 @@ export function createWorker(
       return interact('canvas/reprioritize/' + taskId, async () => {
         const client = await resolveCanvasClient()
         if (!client || mode === 'bots') throw new Error('内核暂未连接，请刷新后重试')
+        const { lane } = input
+        if (lane !== undefined && (!(await client.health()).expressLimits || (lane !== 'normal' && lane !== 'express'))) {
+          throw new Error('当前内核未启用急诊通道')
+        }
         const payload = {
           ...(input.priority !== undefined ? { priority: input.priority } : {}),
-          pinToTop: input.pinToTop !== false
+          ...(lane !== undefined ? { lane } : {}),
+          ...(lane === 'express' && input.demoteActiveExpress === true && { demoteActiveExpress: true }),
+          ...(input.pinToTop !== undefined ? { pinToTop: input.pinToTop } : lane !== 'normal' ? { pinToTop: true } : {})
         }
         try {
           const res = await client.reprioritizeTask(taskId, payload)
@@ -2243,9 +2253,13 @@ export function createWorker(
           refreshAfterAction()
           return {
             ...res,
-            message: res.position === 1 ? '已置顶至队列第 1 位' : `已调整至队列第 ${res.position} 位`
+            message: lane === 'express' ? '已急诊置顶' : lane === 'normal' ? '已取消急诊'
+              : res.position === 1 ? '已置顶至队列第 1 位' : `已调整至队列第 ${res.position} 位`
           }
         } catch (error) {
+          if (error instanceof KernelHttpError && error.expressConflict) {
+            return { ...error.expressConflict, message: '急诊槽已被占用' }
+          }
           if (error instanceof KernelHttpError && error.status === 404) {
             throw new Error('排队置顶需切流至编排器 V2 启用')
           }
@@ -2707,7 +2721,7 @@ export function createWorker(
             const utHome = homeChatFor(rows(res.chats), UT_BOT, UT_BOT)
             if (utHome) {
               await deliver(['bot', 'chats', 'open', utHome, '--bot', UT_BOT, '--focus', '--json'])
-              return { message: '已打开 UT 对话处理待拍板事项', opened: true, focused: true }
+              return { message: '已打开个人对话处理待拍板事项', opened: true, focused: true }
             }
           } catch { /* fall back to opening queue panel */ }
         }
@@ -2873,7 +2887,7 @@ export function createWorker(
             chat = homeChatFor(rows(res.chats), UT_BOT, UT_BOT) || ''
           }
           if (!simulated && chat) await deliver(['bot', 'chats', 'open', chat, '--bot', UT_BOT, '--focus', '--json'])
-          return { message: '已打开 UT 对话' }
+          return { message: '已打开个人对话' }
         }
         const project = snapshot.projects.find(p => p.projectId === projectId || p.kernelProjectIds?.includes(projectId) || p.name === projectId)
         const target = str(targetChatId) || project?.primaryChatId || await frontChat()
