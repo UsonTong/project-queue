@@ -1235,8 +1235,7 @@ function localizeCard(card: QueueCard, now: number, decision?: KernelDecision) {
 const BOT_CARD_PREFIX = 'botcard:'
 const sortBackground = (cards: QueueCard[]) => cards.sort((a, b) =>
   b.at - a.at || (a.decisionId ?? '').localeCompare(b.decisionId ?? ''))
-export const BOT_UT_TARGET = 'bot:UT'
-export const botHandoffTargets = (owner: string) => owner === 'UT' ? [BOT_UT_TARGET] : ['bot:' + owner, BOT_UT_TARGET]
+export const botHandoffTargets = (owner: string) => ['bot:' + owner]
 export const botHandoffKey = (backgroundKey: string, target: string) => `${backgroundKey}|${target}`
 
 export function botCardPrefix(card: QueueCard) {
@@ -1432,7 +1431,7 @@ function mergeKernel(
       ...kernelQuestion(decision, env, linkedTask, typeof decision.taskId === 'string' ? taskEvents?.get(decision.taskId) : undefined, now)
     }
     // v1.0.3 addendum: env faults keep their own round/circuit rules; every other kernel card must be
-    // plain language with ≥2 options to reach the owner, otherwise it goes to bot:UT in the background.
+    // plain language with >=2 options to reach the owner, otherwise it goes to background triage.
     const ownerReserved = OWNER_RESERVED_RE.test([decision.title, decision.question, decision.contextMd].map(str).join('\n'))
     const triage = env.isEnvFault ? undefined : triageOwnerCard({
       kind: str(decision.kind), options: card.replies.length, ownerReserved,

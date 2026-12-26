@@ -1,5 +1,6 @@
 import { TokenMonitor } from './token-monitor'
 import { WorkbenchView } from './workbench'
+import { OutboxAlertBanner } from './outbox-alert-banner'
 import { ExpressAction, ExpressBadge, ExpressConfirm, LaneBadges, type Reprioritize } from './lane-ui'
 import { AttachButton, AttachmentPreview, useAttachments } from './attachment-ui'
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -3172,6 +3173,7 @@ function App() {
         {!!state?.syncedAt && <time title="上次同步">{clock(state.syncedAt)}</time>}</div>
     </header>
 
+    <OutboxAlertBanner alert={state?.outboxAlert} onReplayed={() => void load(true)} notify={notify} />
     {faults.length > 0 && (
       <section className="reportList" aria-label="模型故障">
         {faults.map(({ p, t }) =>

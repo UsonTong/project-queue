@@ -208,36 +208,104 @@ test('面板首屏省略未选中的 tab，IPC 清理嵌套字段并保留可选
   assert.match(root.innerHTML, /没有匹配的项目/)
 })
 
-test('点击已人工核对只提交对应事件 ID，保留其他告警', async () => {
+test('ADR-19 队列顶栏 Outbox 红条：健康时隐藏，异常时展示摘要、折叠详情与单条/一键重推', async () => {
   const script = readFileSync(htmlPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1]
   assert.ok(script)
   const root = { innerHTML: '' }
-  const confirmed: string[] = []
+  const calls: [string, unknown][] = []
+  let alertState: {
+    enabled: boolean
+    shouldAlert: boolean
+    pendingCount: number
+    sendingCount: number
+    deadCount: number
+    oldestPendingAgeMs: number
+    lastError: string | null
+    lastErrorCode: string | null
+    lastSuccessAt: string | null
+    items: Array<{
+      id: number
+      eventType: string
+      status: 'pending' | 'sending' | 'dead'
+      attempts: number
+      maxAttempts: number
+      title: string
+      lastError: string | null
+      lastErrorCode: string | null
+      createdAt: string
+    }>
+  } = {
+    enabled: true, shouldAlert: false, pendingCount: 0, sendingCount: 0, deadCount: 0,
+    oldestPendingAgeMs: 0, lastError: null, lastErrorCode: null, lastSuccessAt: null, items: []
+  }
   let click!: (event: unknown) => void
-  const request = async (name: string, input: { eventId: string }) => {
-    if (name === 'queue.confirmForward') {
-      confirmed.push(input.eventId)
-      return { revision: 2 }
+  const request = async (name: string, input?: unknown) => {
+    calls.push([name, input])
+    if (name === 'outbox.replayItem') {
+      const id = (input as { id: number }).id
+      alertState = {
+        ...alertState,
+        deadCount: Math.max(0, alertState.deadCount - 1),
+        items: alertState.items.filter(item => item.id !== id)
+      }
+      return { ok: true, replayed: 1, ids: [id], outboxAlert: alertState, message: `已重推通知 #${id}` }
     }
-    return { tab: 'projects', page: 0, projects: [], activeCount: 0, revision: confirmed.length + 1,
-      warnings: ['其他告警'], forwardStats: { alerts: ['e676', 'e713'].filter(id => !confirmed.includes(id))
-        .map(eventId => ({ eventId, message: '核对 ' + eventId })) } }
+    if (name === 'outbox.replayDead') {
+      alertState = { ...alertState, shouldAlert: false, deadCount: 0, oldestPendingAgeMs: 0, items: [] }
+      return { ok: true, replayed: 1, ids: [12], outboxAlert: alertState, message: '已重新入队 1 条通知' }
+    }
+    return {
+      tab: 'projects', page: 0, projects: [], activeCount: 0, revision: calls.length,
+      warnings: [], outboxAlert: alertState
+    }
   }
   const panel = runInNewContext(script + '\n({ loadView });', {
     document: { addEventListener(name: string, handler: typeof click) { if (name === 'click') click = handler },
       getElementById: (id: string) => id === 'app' ? root : null },
     window: { orca: { on() {}, plugin: { on() {}, request } } },
-    setInterval() {}
+    setInterval() {},
+    setTimeout() {},
+    clearTimeout() {}
   })
+  // Healthy: banner is completely absent
   await panel.loadView()
-  assert.equal(root.innerHTML.match(/已人工核对/g)?.length, 2)
+  assert.doesNotMatch(root.innerHTML, /outbox-alert/)
+
+  // Dead + lag: banner appears with Chinese summary, error reason, details, single & bulk replay
+  alertState = {
+    enabled: true, shouldAlert: true, pendingCount: 1, sendingCount: 0, deadCount: 2,
+    oldestPendingAgeMs: 180_000, lastError: 'ENOENT_BINARY: orca executable missing',
+    lastErrorCode: 'ENOENT_BINARY', lastSuccessAt: null,
+    items: [
+      { id: 11, eventType: 'task.completed', status: 'dead', attempts: 5, maxAttempts: 5, title: '主线任务完工', lastError: 'timeout', lastErrorCode: 'ETIMEDOUT', createdAt: '2026-12-26T00:00:00Z' },
+      { id: 12, eventType: 'decision.opened', status: 'dead', attempts: 3, maxAttempts: 5, title: '发布窗口待拍板', lastError: null, lastErrorCode: null, createdAt: '2026-12-26T00:01:00Z' }
+    ]
+  }
+  await panel.loadView()
+  assert.match(root.innerHTML, /outbox-alert/)
+  assert.match(root.innerHTML, /通知通道异常：2 条死信 · 1 条待发 · 最长滞留 3 分钟/)
+  assert.match(root.innerHTML, /ENOENT_BINARY: orca executable missing/)
+  assert.match(root.innerHTML, /data-act="outbox-replay-dead"[^>]*>一键重推/)
+
+  // Expand detail list and replay single item
   click({ target: { closest: (selector: string) => selector === '[data-act]'
-    ? { dataset: { act: 'confirm-forward', event: 'e676' } } : null } })
-  await new Promise(resolve => setTimeout(resolve, 0))
-  assert.deepEqual(confirmed, ['e676'])
-  assert.ok(!root.innerHTML.includes('e676'))
-  assert.match(root.innerHTML, /其他告警[\s\S]*核对 e713/)
-  assert.equal(root.innerHTML.match(/已人工核对/g)?.length, 1)
+    ? { dataset: { act: 'toggle-outbox-detail' } } : null } })
+  assert.match(root.innerHTML, /完工/)
+  assert.match(root.innerHTML, /待拍板/)
+  assert.match(root.innerHTML, /主线任务完工/)
+  assert.match(root.innerHTML, /重试 5\/5/)
+
+  click({ target: { closest: (selector: string) => selector === '[data-act]'
+    ? { dataset: { act: 'outbox-replay-item', outboxId: '11' } } : null } })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(calls.some(([name, input]) => name === 'outbox.replayItem' && (input as { id: number }).id === 11))
+
+  // Bulk replay dead letters and auto-clear banner
+  click({ target: { closest: (selector: string) => selector === '[data-act]'
+    ? { dataset: { act: 'outbox-replay-dead' } } : null } })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(calls.some(([name]) => name === 'outbox.replayDead'))
+  assert.doesNotMatch(root.innerHTML, /outbox-alert/)
 })
 
 test('panel.html 拆清「等调度」与「挂起待办」文案，不再误标「排队中」', async () => {
@@ -430,18 +498,14 @@ test('顶栏视图状态与原生长宽搜索栏按预期渲染', async () => {
       projectOverrides: {}
     },
     watchdogStats: { running: true, triggeredCount: 1 },
-    forwardStats: { running: true, sent: 7, alerts: [{ eventId: 'e"<1', message: '转发失败 <卡片>' }] },
-    forwardCheck: '通过',
     projects: []
   }
   panel.ui.selectedTab = 'models'
   await panel.loadView()
   assert.match(root.innerHTML, /topbar-back[^>]*data-act="toggle-models"[\s\S]*?←[\s\S]*?模型设置/)
   assert.match(root.innerHTML, /icon-btn on" data-act="toggle-models"/)
-  assert.match(root.innerHTML, /内核事件转发：运行中（已转发 7 条）/)
-  assert.match(root.innerHTML, /目标：bot:项目「队列后台执行」/)
-  assert.match(root.innerHTML, /通道自检：通过/)
-  assert.match(root.innerHTML, /转发失败 &lt;卡片&gt;[\s\S]*data-act="confirm-forward" data-event="e&quot;&lt;1"[^>]*>已人工核对/)
+  assert.match(root.innerHTML, /通知必达通道：由编排内核 Outbox 托管/)
+  assert.doesNotMatch(root.innerHTML, /confirm-forward/)
   assert.doesNotMatch(root.innerHTML, /data-act="toggle-filter"/)
   assert.match(root.innerHTML, /data-act="open-chat" data-chat="chat-front" data-bot="项目"[^>]*>打开去切换 ↗/)
   assert.match(root.innerHTML, /data-act="open-chat" data-chat="chat-mgr" data-bot="项目经理"[^>]*>打开去切换 ↗/)

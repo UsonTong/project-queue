@@ -38,6 +38,7 @@ test('慧印万家跟进模型 401 不代表执行退出，保持原进度时间
   const item = { title: '慧印万家', number: 308, __botName: 'UT', status: 'in_progress', createdAt: now - 600000 }
   const read = (text: string, at: number, state = '') => canvasState(
     { tasks: [], decisions: [], projects: [] }, history, now, [], {
+      utBotName: item.__botName,
       botItems: [{ ...item, wait: { text, at, model: 'model-a' }, links: state ? [{ kind: 'dispatch', state, settledAt: now }] : [] }]
     }).projects[0].tasks[0]
   assert.equal(health(read('完成 1/6', now - 90000)), undefined)

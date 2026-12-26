@@ -318,7 +318,7 @@ export function reviewGoal(cleanTitle: string, specGoal = ''): string {
   return body ? cap(`这个任务要做的是：${body.replace(/[。.]$/, '')}`, 90) : ''
 }
 
-// v1.0.3 addendum: owner-queue readiness. Cards whose headline/blocker still look technical go to bot:UT.
+// v1.0.3 addendum: owner-queue readiness. Cards whose headline/blocker still look technical go to background triage.
 const TECH_KEYWORD_RE = /(?<![A-Za-z])(?:protected_files|sensitive_paths|source_test_refs|clean_commands|unverified|npm|npx|pnpm|yarn|build|gradlew?|tsc|node_modules|stack ?trace|exit code|stderr|stdout)(?![A-Za-z])/i
 const TECH_IDENT_RE = /(?<![\w])(?:[a-z]+[A-Z]\w*|[A-Z][a-z0-9]+[A-Z]\w*|[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*){2,})(?![\w])/
 const DOTFILE_RE = /(?:^|[\s、，,（(“"'`])\.(?:npmrc|env|gitignore|gitattributes|editorconfig|prettierrc|eslintrc|nvmrc|yarnrc)\b/i

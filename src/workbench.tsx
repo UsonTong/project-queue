@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { health, reportingFault } from './canvas-health'
 import { ExpressAction, ExpressBadge, LaneBadges, type Reprioritize } from './lane-ui'
+import { OutboxAlertBanner } from './outbox-alert-banner'
 import type { ReactNode } from 'react'
 import { AttachButton, AttachmentPreview, useAttachments } from './attachment-ui'
 import type {
@@ -443,6 +444,7 @@ export function WorkbenchView({
 
   return (
     <div className="wf-v4-root">
+      <OutboxAlertBanner alert={state?.outboxAlert} onReplayed={onRefresh} notify={notify} />
       <div className="wf-v4-shell">
         {/* Left Sidebar: Project Directory */}
         <aside className="wf-sidebar" aria-label="项目导航目录">

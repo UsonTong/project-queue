@@ -92,7 +92,7 @@ export type QueueCard = ItemSummary & {
   reworkCount?: number
   backgroundRepairEscalated?: boolean
   backgroundRepairDispatchedAt?: number
-  /** v1.0.3: non-env cards diverted to bot:UT (worker_question / no options / technical text). */
+  /** v1.0.3: non-env cards diverted to background triage (worker_question / no options / technical text). */
   backgroundKind?: 'worker_question' | 'no_options' | 'technical'
   backgroundLabel?: string
 }
@@ -132,8 +132,37 @@ export type ModelConfig = {
 }
 export type BotLayerInfo = { name: string; exists: boolean; agent: string }
 export type WatchdogStats = { running: boolean; triggeredCount: number }
-export type ForwardStats = {
-  running: boolean; sent: number; alerts: { eventId: string; message: string }[]; error?: string
+export const OUTBOX_PENDING_ALERT_MS = 60_000
+export const OUTBOX_ALERT_MAX_ITEMS = 5
+export type OutboxAlertItem = {
+  id: number
+  eventType: string
+  status: 'pending' | 'sending' | 'dead'
+  attempts: number
+  maxAttempts: number
+  title: string
+  lastError: string | null
+  lastErrorCode: string | null
+  createdAt: string
+}
+export type OutboxAlert = {
+  enabled: boolean
+  shouldAlert: boolean
+  pendingCount: number
+  sendingCount: number
+  deadCount: number
+  oldestPendingAgeMs: number
+  lastError: string | null
+  lastErrorCode: string | null
+  lastSuccessAt: string | null
+  items: OutboxAlertItem[]
+}
+export type OutboxReplayResult = {
+  ok: boolean
+  replayed: number
+  ids: number[]
+  outboxAlert: OutboxAlert
+  message: string
 }
 export type StallMode = 'dry-run' | 'active' | 'off'
 export type StallKind = 'quota' | 'interruption' | 'idle' | 'exited' | 'expired'
@@ -193,8 +222,7 @@ export type Snapshot = {
   botLayers: BotLayerInfo[]
   modelConfig: ModelConfig
   watchdogStats: WatchdogStats
-  forwardStats?: ForwardStats
-  forwardCheck?: string
+  outboxAlert?: OutboxAlert
   stallReport?: StallReport
   activeQueue: QueueCard[]
   backgroundRepair?: QueueCard[]
@@ -485,6 +513,7 @@ export type CanvasState = LaneLimits & {
   hiddenProbes?: number
   hiddenProjects?: number
   schedulerLimits?: SchedulerLimits
+  outboxAlert?: OutboxAlert
   modelIssues?: ModelIssue[]
   modelWarnings?: string[]
   omittedHistory?: number
@@ -857,7 +886,8 @@ declare module 'orca' {
     'queue.takeoverRepair': Change<{ decisionId: string }>
     'queue.getState': { input: ViewRequest | undefined; output: QueueView }
     'queue.refresh': { output: QueueUpdate }
-    'queue.confirmForward': Change<{ eventId: string }>
+    'outbox.replayDead': { input: undefined; output: OutboxReplayResult }
+    'outbox.replayItem': { input: { id: number }; output: OutboxReplayResult }
     'queue.stallReport': { output: StallReport }
     'queue.defer': Change<ItemReference>
     'queue.respond': Change<Respond>

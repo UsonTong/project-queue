@@ -4,13 +4,11 @@ import type { PluginPanelEvents, PluginRequests, PluginRequestInput, PluginReque
 import type { OrcaWorkerApi, Disposable, PanelRequestContext } from 'orca/worker'
 // Orca supplies the Node runtime. Its generated author typings omit Node modules.
 // @ts-ignore Node built-in
-import { execFile } from 'node:child_process'
-// @ts-ignore Node built-in
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 // @ts-ignore Node built-in
-import { homedir, tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 // @ts-ignore Node built-in
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 // @ts-ignore Node built-in
 import { env, execPath, platform } from 'node:process'
 import {
@@ -18,7 +16,8 @@ import {
   homeChatFor, isBotMissingError, isProjectHiddenOrTest, itemKey, localState, object, organizeQueueCards, parseModelConfig, parseProjectConfig, rows, short, str
 } from './queue-core.ts'
 import type { ProjectConfig, ProjectGroup, Row, Sources } from './queue-core'
-import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, CanvasPolicy, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, Project, ProjectAction, Respond, SchedulerLimits, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
+import { OUTBOX_ALERT_MAX_ITEMS } from './protocol.ts'
+import type { Snapshot, QueueLocalState, AddTask, BotLayerInfo, CanvasPolicy, DataSourceMode, GrillItem, KernelStatus, LayerEngine, ModelCatalog, ModelConfig, OutboxAlert, Project, ProjectAction, Respond, SchedulerLimits, SetArchived, SetStage, StallMode, StallReport, TabId } from './protocol'
 import type { QueueCard, QueueUpdate } from './protocol'
 import {
   botLaunchFrom, describeEngine, emptyCatalog, fallbackCatalog, fetchOrcaCatalog, findModelIssues,
@@ -29,11 +28,12 @@ import { DEFAULT_KERNEL_CONFIG, KernelClient, KernelHttpError } from './kernel-c
 import { CanvasHistory, canvasState, isBotHomeWorktree, stripAnsi } from './canvas-core.ts'
 import { createCanvasSnapshotTransport } from './canvas-snapshot.ts'
 import type { CanvasCollision, CanvasReworkGuide, CanvasState, LaneLimits, VerifyProfile, WorkflowMode, WorkspaceKind } from './protocol'
-import type { KernelLedger } from './kernel-client'
-import type { ForwardStats } from './protocol'
-import { buildBackgroundRepairHandoff, buildBotCardHandoffs, checkForwardChannel, confirmForward, forwardErrorCode, forwardKernelEvents, KERNEL_TARGET, type ForwardStorage } from './kernel-forward.ts'
+import type { KernelLedger, KernelOutboxSummary } from './kernel-client'
+import { buildBackgroundRepairHandoff, buildBotCardHandoffs, cliErrorCode } from './background-handoff.ts'
+import { execOrcaCli, resolveOrcaBin } from './orca-bin.ts'
+import { buildOutboxAlert, emptyOutboxAlert, shouldTriggerOutboxAlert } from './outbox-alert.ts'
 import { emptyStallReport, STALL_INTERVAL, sweepStalls } from './stall-watch.ts'
-import { BACKGROUND_CHAT_TITLE, createBackgroundChatSender, createHomeChatSender } from './background-chat.ts'
+import { BACKGROUND_CHAT_TITLE, createBackgroundChatSender } from './background-chat.ts'
 import {
   appendAttachments, createAttachmentUploads, DEFAULT_ATTACHMENTS_ROOT, defaultTitleFromAttachments,
   normalizeAttachments, resolveTextOrAttachments, saveAttachment
@@ -67,7 +67,7 @@ type WorkerConfig = {
   worktreeTimeoutMs?: number
   attachmentsRoot?: string
 }
-const DEFAULT_USAGE_REPORT_DIR = 'C:\\Users\\SC990785\\Documents\\UT\\归档\\token-reports'
+const DEFAULT_USAGE_REPORT_DIR = join(homedir(), '.orca', 'project-queue-reports')
 const WORKTREE_QUERY_TIMEOUT_MS = 4000
 const VISIBLE_CLI_TTL_MS = 60_000
 const HIDDEN_CLI_TTL_MS = 180_000
@@ -91,11 +91,6 @@ function managerBotSetting(value: unknown) {
   return str(value)
 }
 const stallMode = (value: unknown): StallMode => value === 'active' || value === 'dry-run' ? value : 'off'
-
-function commandError(raw: unknown, fallback: string) {
-  const detail = object(object(raw).error)
-  return Object.assign(new Error(str(detail.message) || fallback), { code: str(detail.code) })
-}
 
 function findBotDir(botName: string, botsRoot = join(homedir(), '.orca', 'bots')): string {
   if (!existsSync(botsRoot)) return ''
@@ -223,34 +218,15 @@ export function resolveOrcaCli(
   osPlatform: string = platform,
   hasFile: (file: string) => boolean = existsSync
 ): string {
-  const override = str(environment.ORCA_CLI_COMMAND)
-  if (override) return override
-  if (osPlatform === 'win32') {
-    const bundled = join(dirname(hostExecPath), 'resources', 'bin', 'orca.exe')
-    if (hasFile(bundled)) return bundled
-    const entries = (environment.PATH || environment.Path || '').split(';').map(item => item.trim()).filter(Boolean)
-    for (const dir of entries) {
-      if (hasFile(join(dir, 'resources', 'bin', 'orca.exe'))) continue
-      const candidate = join(dir, 'orca.exe')
-      if (hasFile(candidate)) return candidate
-    }
-  }
-  return 'orca'
+  return resolveOrcaBin({
+    env: environment,
+    execPath: hostExecPath,
+    platform: osPlatform,
+    existsSync: hasFile
+  })
 }
 
-const executeWithin = (timeout: number): Execute => args => new Promise((resolve, reject) => {
-  const childEnv = { ...env }
-  delete childEnv.ELECTRON_RUN_AS_NODE
-  execFile(resolveOrcaCli(), args, { cwd: tmpdir(), env: childEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout, maxBuffer: 12 * 1024 * 1024 },
-    (failure: Error | null, stdout: string) => {
-      let raw
-      try { raw = JSON.parse(stdout) } catch {
-        return reject(Object.assign(failure || new Error('Orca 没有返回有效数据'), { uncertain: true }))
-      }
-      if (failure || raw.ok !== true) return reject(commandError(raw, failure?.message || 'Orca 未能完成请求'))
-      resolve(object(raw.result))
-    })
-})
+const executeWithin = (timeout: number): Execute => args => execOrcaCli(args, { timeoutMs: timeout })
 export const execute: Execute = executeWithin(30000)
 
 /** Orca's agent and model catalog, read the way Orca's own picker gets it. A provider's first
@@ -407,14 +383,16 @@ export function createWorker(
     for (const subscription of subscriptions.splice(0)) subscription.dispose()
   }
   async function activate(orca: OrcaWorkerApi) {
+    function logError(message: string) {
+      const line = '[error] ' + message
+      console.error(line)
+      if (!stopped) orca.log(line)
+    }
+
     const sendBackground = createBackgroundChatSender(args => deliver(args), {
       read: name => orca.storage.get('queueBackgroundChat:' + name),
       write: (name, id) => orca.storage.set('queueBackgroundChat:' + name, id)
     })
-    const sendHome = createHomeChatSender(
-      args => deliver(args),
-      name => name === bot ? (snapshot?.homeChatId || homeChatFor(source.chats, bot, bot)) : null
-    )
     function handlePanel<K extends keyof PluginRequests>(name: K, handler: (
       input: PluginRequestInput<K>, context: PanelRequestContext
     ) => PluginRequestOutput<K> | Promise<PluginRequestOutput<K>>) {
@@ -570,11 +548,9 @@ export function createWorker(
     }
     let kernelConfigPath = str(prefs.kernelConfigPath) || DEFAULT_KERNEL_CONFIG
     let kernelStatus: KernelStatus | undefined, kernelClient: KernelClient | undefined, ledger: KernelLedger | undefined
+    let outboxAlert: OutboxAlert = emptyOutboxAlert()
     const queueHistory = new CanvasHistory()
     let kernelWrites = 0
-    let forwardStats: ForwardStats | undefined, forwarding: Promise<void> | undefined
-    let forwardCheck: string | undefined
-    let forwardKey = ''
     let truncated = false
     const cardNumbers = new Map<string, number>()
     function kernelNumber(id: string) {
@@ -680,13 +656,9 @@ export function createWorker(
         if (!layer.exists) return describeEngine(layer.name, layer.agent, null, '待创建', catalog)
         return describeEngine(layer.name, layer.agent, read?.launch ?? null, read ? read.error : '正在读取', catalog)
       })
+      next.outboxAlert = outboxAlert
       if (kernelStatus) {
         next.kernelStatus = { ...kernelStatus }
-        if (forwardCheck) next.forwardCheck = forwardCheck
-        if (forwardStats) {
-          next.forwardStats = { ...forwardStats, running: kernelStatus.connected && forwardStats.running }
-          if (forwardStats.error) next.warnings.push(forwardStats.error)
-        }
         if (mode === 'kernel' && !kernelStatus.connected && kernelStatus.error) next.warnings.push(kernelStatus.error)
         if (truncated) next.warnings.push('内核的决策列表已达返回上限，处理当前卡片后会继续同步。')
       }
@@ -715,11 +687,11 @@ export function createWorker(
       if (simulated || stopped || !cards.length) return
       state.bgRepairDispatched ??= {}
       let changed = false
-      // Kernel cards send one handoff to bot:UT; Bot cards send one per target (own Bot + bot:UT copy),
+      // Kernel cards route to the front Bot's background chat; Bot cards route to their own Bot's background chat,
       // each deduplicated by card identity + item version + target.
       const jobs = cards.flatMap(card => card.source === 'bot'
         ? buildBotCardHandoffs(card).map(handoff => ({ card, id: handoff.key, handoff }))
-        : card.decisionId ? [{ card, id: card.decisionId, handoff: buildBackgroundRepairHandoff(card) }] : [])
+        : card.decisionId ? [{ card, id: card.decisionId, handoff: buildBackgroundRepairHandoff(card, bot) }] : [])
       for (const { card, id, handoff } of jobs) {
         if (stopped) break
         if (bgRepairInFlight.has(id)) continue
@@ -748,13 +720,13 @@ export function createWorker(
           changed = true
           orca.log((card.source === 'bot' ? 'Bot 技术提问已转交 → ' : card.backgroundKind ? '内核技术提问已分流代答 → ' : '内核环境故障已自动分流 → ') + handoff.target + '（' + id + '）')
         } catch (error) {
-          const code = forwardErrorCode(error)
+          const code = cliErrorCode(error)
           if (!object(error).uncertain && !['runtime_timeout', 'runtime_unavailable', 'operation_unknown'].includes(code)) {
             receipt.state = 'failed'
           }
           if (card.source === 'bot') changed = true
           state.bgRepairDispatched[id] = { ...receipt, errorCode: code }
-          orca.log((card.source === 'bot' ? 'Bot 待办技术提问分流发送失败（' : '内核环境故障分流发送失败（') + id + '）：' + code)
+          logError((card.source === 'bot' ? 'Bot 待办技术提问分流发送失败（' : '内核环境故障分流发送失败（') + id + '）：' + code)
         } finally {
           bgRepairInFlight.delete(id)
         }
@@ -788,7 +760,7 @@ export function createWorker(
       const organized = organizeQueueCards(next.activeQueue, clock(), { includeHidden: false, hiddenProjectNames })
       const active = organized.alive.length
       const actionableWarnings = next.warnings.filter(w => !w.includes('工作区没有读全'))
-      const hasWarnings = actionableWarnings.length > 0 || Boolean(next.forwardStats?.alerts.length)
+      const hasWarnings = actionableWarnings.length > 0 || Boolean(next.outboxAlert?.shouldAlert)
       const badge = {
         id: 'queue-status',
         icon: active ? 'bell' as const : hasWarnings ? 'warning' as const : 'check' as const,
@@ -973,59 +945,21 @@ export function createWorker(
       return pending
     }
 
-    function journalStorage(key: string): ForwardStorage {
-      return {
-        read: () => orca.storage.get(key),
-        write: record => orca.storage.set(key, record)
+    async function resolveOutboxAlert(client: KernelClient, summary?: KernelOutboxSummary): Promise<OutboxAlert> {
+      if (!summary) return emptyOutboxAlert()
+      if (!shouldTriggerOutboxAlert(summary)) return buildOutboxAlert(summary)
+      try {
+        const detail = await client.listOutbox({ status: 'pending,sending,dead', limit: OUTBOX_ALERT_MAX_ITEMS })
+        if (!detail) return buildOutboxAlert(summary)
+        return buildOutboxAlert(detail.summary ?? summary, detail.items)
+      } catch (error) {
+        logError('读取内核 Outbox 异常详情失败：' + errorText(error))
+        return buildOutboxAlert(summary)
       }
-    }
-
-    function scanEvents(client: KernelClient, data: Awaited<ReturnType<KernelClient['readLedger']>>) {
-      if (stopped || forwarding) return
-      const path = kernelConfigPath
-      const active = () => !stopped && mode !== 'bots' && path === kernelConfigPath
-      const key = 'kernelEventJournal:' + client.url
-      forwardKey = key
-      forwarding = forwardKernelEvents({
-        client, active, clock, now: data.health.now, snapshot: data,
-        run: args => run(args, true), sendBackground, sendHome, log: message => orca.log(message),
-        onEvents: events => {
-          const prevSize = queueHistory.traces.size
-          const prevCursor = queueHistory.cursor
-          queueHistory.append(events)
-          if (queueHistory.cursor !== prevCursor || queueHistory.traces.size !== prevSize) {
-            if (active() && ledger?.decisions.some(d => d.status === 'open')) {
-              void serialize(() => publish()).catch(error => { if (!stopped) orca.log(errorText(error)) })
-            }
-          }
-        },
-        storage: journalStorage(key)
-      }).catch(error => ({
-        running: false, sent: forwardStats?.sent ?? 0, alerts: forwardStats?.alerts ?? [],
-        error: '内核事件转发暂时中断（' + forwardErrorCode(error) + '），请检查内核连接、' + KERNEL_TARGET + ' 的后台对话与本地回执。下次同步会重试。'
-      })).then((stats: ForwardStats) => {
-        if (!active()) return
-        if (JSON.stringify(stats) === JSON.stringify(forwardStats)) return
-        if (stats.error) orca.log(stats.error)
-        else if (!forwardStats?.running) orca.log('内核事件转发已启动 → ' + KERNEL_TARGET + '（里程碑直推主聊，中间波次记入' + BACKGROUND_CHAT_TITLE + '），累计已转发 ' + stats.sent + ' 条')
-        forwardStats = stats
-        // Manual confirmations hold the UI queue while waiting for this writer.
-        void serialize(() => publish()).catch(error => { if (!stopped) orca.log(errorText(error)) })
-      }).finally(() => { forwarding = undefined })
-      void forwarding.catch(error => { if (!stopped) orca.log(errorText(error)) })
     }
 
     async function loadKernelData() {
       const beforeRead = kernelWrites
-      if (!forwardCheck) {
-        forwardCheck = '进行中'
-        void checkForwardChannel(args => queryCli(args, cliTtl())).then(result => {
-          if (stopped) return
-          forwardCheck = result
-          orca.log('转发通道自检 → bot:UT ' + result)
-          return serialize(() => publish())
-        }).catch(error => { if (!stopped) orca.log(forwardErrorCode(error)) })
-      }
       let client: KernelClient | undefined
       try {
         client = await KernelClient.fromFile(kernelConfigPath, kernelFetch)
@@ -1033,28 +967,31 @@ export function createWorker(
         // A response or deferral committed while this older read was in flight.
         // The action schedules a fresh read after this one settles.
         if (beforeRead !== kernelWrites) return
+        const nextOutbox = await resolveOutboxAlert(client, result.health.outbox)
+        if (beforeRead !== kernelWrites) return
         const { activeTasks, pendingDecisions, schedulerLimits, verifyLimits, expressLimits } = result.health
         kernelClient = client
         kernelStatus = {
           mode, connected: true, url: client.url, activeTasks, pendingDecisions,
           ...(schedulerLimits && { schedulerLimits }), ...(verifyLimits && { verifyLimits }), ...(expressLimits && { expressLimits })
         }
+        outboxAlert = nextOutbox
         ledger = result.ledger
         truncated = result.truncated
         ensureKernelWs(client)
-        scanEvents(client, result)
         if (watchMode !== 'off') {
           const repoPaths = [...new Set(ledger.projects.map(project => project.repoPath).filter(Boolean))].sort()
           if (JSON.stringify(repoPaths) !== JSON.stringify(kernelRepos)) {
             kernelRepos = repoPaths
             try { await orca.storage.set(KERNEL_REPOS_KEY, repoPaths) }
-            catch { orca.log('停工巡检未能保存内核仓库索引') }
+            catch { logError('停工巡检未能保存内核仓库索引') }
           }
         }
       } catch (error) {
         if (beforeRead !== kernelWrites) return
         kernelClient = undefined
         kernelStatus = { mode, connected: false, url: client?.url ?? '', activeTasks: 0, pendingDecisions: 0, error: errorText(error) }
+        outboxAlert = emptyOutboxAlert()
         ledger = undefined
         truncated = false
       }
@@ -1188,7 +1125,7 @@ export function createWorker(
         sendBackground, clock, mode: sampledMode, active: () => !stopped && watchMode === 'active',
         botForSession: async address => {
           const id = address.slice('orca_session_id:'.length)
-          for (const name of new Set([bot, KERNEL_TARGET.slice(4)])) {
+          for (const name of new Set([bot, '项目'])) {
             try {
               const result = await queryCli(['bot', 'chats', '--bot', name, '--json'], cliTtl())
               if (!Array.isArray(result.chats)) throw new Error('无法核对停工通知的 Bot 对话')
@@ -1205,11 +1142,11 @@ export function createWorker(
         if (watchMode === sampledMode) stallReport = report
       }).catch(error => {
         if (watchMode === sampledMode) stallReport = { ...stallReport, checkedAt: clock(), errors: stallReport.errors + 1 }
-        if (!stopped) orca.log('停工巡检失败：' + errorText(error))
+        logError('停工巡检失败：' + errorText(error))
       }).then(() => {
         if (!stopped) return serialize(() => publish()).then(() => {})
       }).finally(() => { stallScan = undefined; if (watchMode !== sampledMode) scanStalls() })
-      void stallScan.catch(error => { if (!stopped) orca.log(errorText(error)) })
+      void stallScan.catch(error => { logError('停工巡检异常：' + errorText(error)) })
     }
 
     const background = () => { void refresh().catch(e => { if (!stopped) orca.log(String(e)) }) }
@@ -1511,7 +1448,6 @@ export function createWorker(
     }
 
     // The canvas owns its HTTP reads and cursor. Both panels share CLI queries.
-    const UT_BOT = 'UT'
     let history = new CanvasHistory()
     const canvasTransport = createCanvasSnapshotTransport(clock)
     let canvas: CanvasState | undefined, reading: Promise<CanvasState> | undefined
@@ -1524,9 +1460,6 @@ export function createWorker(
     let canvasError: string | undefined
     let canvasIncludeProbes = false
     let canvasIncludeHidden = false
-    let utItemsCache: Row[] = []
-    let utItemsFetchedAt = -Infinity
-    let utItemsLoading: Promise<Row[]> | undefined
     let canvasWorktreesCache: Row[] | undefined
     let cachedUsage: Awaited<ReturnType<NonNullable<typeof readUsage>>>
     let usageLoading: Promise<void> | undefined
@@ -1560,24 +1493,6 @@ export function createWorker(
       }
     }
     let canvasWorktreesRaw: unknown
-    async function loadCanvasUtItems(force = false): Promise<Row[]> {
-      if (simulated || mode === 'kernel') return utItemsCache
-      if (!botMetaLoader(UT_BOT).exists) return []
-      const now = clock()
-      if (utItemsLoading) return utItemsLoading
-      if (!force && now - utItemsFetchedAt < cliTtl()) return utItemsCache
-      utItemsFetchedAt = now
-      utItemsLoading = (async () => {
-        try {
-          const result = await readBotItems(UT_BOT, utItemsCache, force, force)
-          utItemsCache = result.items
-        } catch {
-          // Keep previous cache on transient CLI errors; never block or break canvas.
-        }
-        return utItemsCache
-      })().finally(() => { utItemsLoading = undefined })
-      return utItemsLoading
-    }
     async function withUsage(result: CanvasState | Promise<CanvasState>, force = false) {
       const state = await result
       if (!readUsage) return state
@@ -1585,7 +1500,7 @@ export function createWorker(
       if (!usageLoading) {
         usageLoading = readUsage(state.projects, trees, clock(), history.dispatches, source.repos, force)
           .then(usage => { cachedUsage = usage })
-          .catch(error => { if (!stopped) orca.log('用量读取失败：' + errorText(error)) })
+          .catch(error => { logError('用量读取失败：' + errorText(error)) })
           .finally(() => { usageLoading = undefined })
       }
       if (force) await usageLoading
@@ -1605,9 +1520,8 @@ export function createWorker(
       const next = canvasState(data, history, at, snapshot.projects, {
         includeProbes,
         includeHidden,
-        botItems: [...frontItems, ...utItemsCache],
+        botItems: frontItems,
         frontBotName: bot,
-        utBotName: UT_BOT,
         repos: source.repos,
         worktrees: activeWorktrees,
         reworkGuides,
@@ -1620,23 +1534,19 @@ export function createWorker(
       if (modelWarning) next.modelWarnings = [modelWarning]
       canvasIncludeProbes = includeProbes
       canvasIncludeHidden = includeHidden
-      canvas = { ...next, ...canvasLaneLimits }
+      canvas = { ...next, ...canvasLaneLimits, outboxAlert }
       return canvas
     }
     function offlineCanvas(error: string): CanvasState {
       return { projects: [], syncedAt: 0, totals: { running: 0, queued: 0, decisions: 0, delivered: 0 },
-        ...canvas, connected: false, error }
+        ...canvas, connected: false, error, outboxAlert }
     }
-    async function readCanvas(events: CanvasHistory, includeProbes: boolean, forceUt = false, includeHidden = false) {
+    async function readCanvas(events: CanvasHistory, includeProbes: boolean, forceRefresh = false, includeHidden = false) {
       if (mode === 'bots') return offlineCanvas('当前仅使用机器人数据，请在设置中启用内核')
       const version = kernelWrites
       try {
         const client = await KernelClient.fromFile(kernelConfigPath, kernelFetch)
         async function readEvents() {
-          if (!events.cursor) {
-            const saved = object(await orca.storage.get('kernelEventJournal:' + client.url))
-            if (typeof saved.cursor === 'number') events.cursor = Math.max(0, saved.cursor - 4000)
-          }
           for (let i = 0; i < 5; i++) {
             const page = await client.pollEvents(events.cursor)
             events.append(page)
@@ -1645,21 +1555,25 @@ export function createWorker(
         }
         if (mode === 'kernel' && !simulated) {
           applyProjectGroupsConfig()
-          if (forceUt && ledger) await publish()
+          if (forceRefresh && ledger) await publish()
         }
-        const cliReads = Promise.all([loadCanvasUtItems(forceUt), fetchWorktrees(forceUt && mode === 'kernel')])
-          .catch(error => { if (!stopped) orca.log('画布 Orca 查询失败：' + errorText(error)) })
+        const cliReads = fetchWorktrees(forceRefresh && mode === 'kernel')
+          .catch(error => { logError('画布 Orca 查询失败：' + errorText(error)) })
         const [data, eventError, collisions] = await Promise.all([
           client.readLedger(),
           readEvents().catch(() => '事件同步延迟'),
           client.listCollisions().catch(() => [] as CanvasCollision[])
         ])
-        if (forceUt) await cliReads
-        const limits = data.health.schedulerLimits ?? (await client.readSchedulerLimits())
+        if (forceRefresh) await cliReads
+        const [limits, nextOutbox] = await Promise.all([
+          data.health.schedulerLimits ? Promise.resolve(data.health.schedulerLimits) : client.readSchedulerLimits(),
+          resolveOutboxAlert(client, data.health.outbox)
+        ])
         if (history !== events || version !== kernelWrites || stopped) return canvas ?? offlineCanvas('正在重新同步')
         canvasClient = client
         canvasLedger = data.ledger
         canvasLimits = limits
+        outboxAlert = nextOutbox
         const { verifyLimits, expressLimits } = data.health
         canvasLaneLimits = { ...(verifyLimits && { verifyLimits }), ...(expressLimits && { expressLimits }) }
         canvasCollisions = collisions
@@ -2717,20 +2631,6 @@ export function createWorker(
       const itemNumber = typeof input?.itemNumber === 'number' && Number.isSafeInteger(input.itemNumber) && input.itemNumber > 0 ? input.itemNumber : 0
       const targetBot = str(input?.botName)
 
-      // UT needs_you items live in bot:UT rather than bot:项目's queue — open bot:UT directly.
-      if (targetBot === UT_BOT && !targetId) {
-        if (!simulated) {
-          try {
-            const res = await deliver(['bot', 'chats', '--bot', UT_BOT, '--json'])
-            const utHome = homeChatFor(rows(res.chats), UT_BOT, UT_BOT)
-            if (utHome) {
-              await deliver(['bot', 'chats', 'open', utHome, '--bot', UT_BOT, '--focus', '--json'])
-              return { message: '已打开个人对话处理待拍板事项', opened: true, focused: true }
-            }
-          } catch { /* fall back to opening queue panel */ }
-        }
-      }
-
       let focused = false
       const focusKey = targetId || (itemNumber && targetBot ? 'bot:' + targetBot + ':' + itemNumber : '')
       if (focusKey) {
@@ -2788,6 +2688,7 @@ export function createWorker(
     )
     initialSnapshot.initialTab = initialTab
     initialSnapshot.warnings = modelWarning ? [modelWarning] : []
+    initialSnapshot.outboxAlert = outboxAlert
     initialSnapshot.modelCatalog = catalog
     initialSnapshot.stallReport = stallReport
     initialSnapshot.modelIssues = findModelIssues(modelConfig, catalog)
@@ -2882,17 +2783,7 @@ export function createWorker(
         }
         return publishAction()
       })),
-      handlePanel('canvas.openChat', ({ projectId, botName: targetBot, chatId: targetChatId }) => interact('canvas/chat', async () => {
-        const owner = str(targetBot) === UT_BOT ? UT_BOT : bot
-        if (owner === UT_BOT) {
-          let chat = str(targetChatId)
-          if (!chat && !simulated) {
-            const res = await deliver(['bot', 'chats', '--bot', UT_BOT, '--json'])
-            chat = homeChatFor(rows(res.chats), UT_BOT, UT_BOT) || ''
-          }
-          if (!simulated && chat) await deliver(['bot', 'chats', 'open', chat, '--bot', UT_BOT, '--focus', '--json'])
-          return { message: '已打开个人对话' }
-        }
+      handlePanel('canvas.openChat', ({ projectId, chatId: targetChatId }) => interact('canvas/chat', async () => {
         const project = snapshot.projects.find(p => p.projectId === projectId || p.kernelProjectIds?.includes(projectId) || p.name === projectId)
         const target = str(targetChatId) || project?.primaryChatId || await frontChat()
         if (!simulated) await deliver(['bot', 'chats', 'open', target, '--bot', bot, '--focus', '--json'])
@@ -2900,13 +2791,66 @@ export function createWorker(
       })),
       handlePanel('queue.getState', input => currentView(snapshot, input)),
       handlePanel('queue.refresh', async () => counts(await refresh('manual'))),
-      handlePanel('queue.confirmForward', ({ eventId }) => serialize(async () => {
-        await forwarding
-        if (!forwardKey || !forwardStats || !eventId) throw new Error('请先同步内核事件')
-        const updated = await confirmForward(journalStorage(forwardKey), eventId, clock())
-        forwardStats = { ...forwardStats, alerts: updated.alerts }
-        return counts(await publish())
+      handlePanel('outbox.replayDead', () => interact('outbox/replayDead', async () => {
+        if (mode === 'bots') throw new Error('当前仅使用机器人数据，无法重推内核通知')
+        const client = await resolveCanvasClient()
+        if (!client) throw new Error('内核暂未连接，请刷新后重试')
+        try {
+          const res = await client.replayDeadOutbox()
+          const health = await client.health().catch(() => undefined)
+          const nextAlert = health ? await resolveOutboxAlert(client, health.outbox) : emptyOutboxAlert()
+          outboxAlert = nextAlert
+          canvas = undefined
+          reading = undefined
+          if (!stopped) {
+            await serialize(() => publish(true))
+            postCanvasUpdated('outbox.replay')
+          }
+          return {
+            ...res,
+            outboxAlert: nextAlert,
+            message: res.replayed > 0 ? `已重新入队 ${res.replayed} 条通知` : '当前没有可重推的死信'
+          }
+        } catch (error) {
+          logError('重推死信通知失败：' + errorText(error))
+          if (error instanceof KernelHttpError && error.status === 404) {
+            throw new Error('当前内核暂不支持通知重推接口')
+          }
+          throw error
+        }
       })),
+      handlePanel('outbox.replayItem', input => {
+        const id = Math.floor(Number(input?.id))
+        if (!Number.isSafeInteger(id) || id <= 0) throw new Error('无效的通知编号')
+        return interact('outbox/replayItem/' + id, async () => {
+          if (mode === 'bots') throw new Error('当前仅使用机器人数据，无法重推内核通知')
+          const client = await resolveCanvasClient()
+          if (!client) throw new Error('内核暂未连接，请刷新后重试')
+          try {
+            const res = await client.replayOutboxItem(id)
+            const health = await client.health().catch(() => undefined)
+            const nextAlert = health ? await resolveOutboxAlert(client, health.outbox) : emptyOutboxAlert()
+            outboxAlert = nextAlert
+            canvas = undefined
+            reading = undefined
+            if (!stopped) {
+              await serialize(() => publish(true))
+              postCanvasUpdated('outbox.replay')
+            }
+            return {
+              ...res,
+              outboxAlert: nextAlert,
+              message: res.replayed > 0 ? `已重推通知 #${id}` : `通知 #${id} 当前无需重推`
+            }
+          } catch (error) {
+            logError(`重推通知 #${id} 失败：` + errorText(error))
+            if (error instanceof KernelHttpError && error.status === 404) {
+              throw new Error('未找到该通知或当前内核暂不支持单条重推')
+            }
+            throw error
+          }
+        })
+      }),
       handlePanel('queue.stallReport', async () => { await stallScan; return stallReport }),
       handlePanel('queue.defer', input => onCard(input, async card => {
         if (card.taskId !== undefined) {
@@ -2988,7 +2932,7 @@ export function createWorker(
             if (key === 'dataSourceMode') mode = sourceMode(await orca.settings.get(key))
             else {
               kernelConfigPath = str(await orca.settings.get(key)) || DEFAULT_KERNEL_CONFIG
-              forwardStats = undefined
+              outboxAlert = emptyOutboxAlert()
               if (mode === 'bots') {
                 postCanvasUpdated('settings:' + key)
                 return
@@ -2996,7 +2940,7 @@ export function createWorker(
             }
             if (mode === 'bots') {
               kernelStatus = undefined
-              forwardStats = undefined
+              outboxAlert = emptyOutboxAlert()
               kernelClient = undefined
               ledger = undefined
               truncated = false
@@ -3046,7 +2990,7 @@ export function createWorker(
       await initialRefresh
     } else {
       initialRefresh = refresh('automatic', true)
-      void initialRefresh.catch(error => { if (!stopped) orca.log('初始同步失败：' + errorText(error)) })
+      void initialRefresh.catch(error => { logError('初始同步失败：' + errorText(error)) })
       stallPoll = setInterval(scanStalls, STALL_INTERVAL)
       scanStalls()
     }

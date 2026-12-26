@@ -347,127 +347,41 @@ test('画布在必要数据本身超限时分帧，刷新期间仍能完整读�
   }
 })
 
-test('内核转发随后台刷新启动，重启接续游标，不重发历史完工或已投递事件', async () => {
+test('ADR-19：队列同步不再轮询 /api/events 转发事件，安全忽略历史 storage 游标且零个人 Bot 自检', async () => {
   const kernel = fakeKernel()
   kernel.projects[0].autopilotEnabled = true
-  const done = (seq: number): KernelEvent => ({
-    seq, eventId: 'done-' + seq, ts: 1, eventType: 'task.completed', entityId: '正在施工', taskId: '正在施工',
-    payload: { delivery: { branch: 'kernel/修复', commit: 'c0ffee' }, verdict: 'verified' }
+  kernel.events.push({
+    seq: 1, eventId: 'done-1', ts: Date.now(), eventType: 'task.completed', entityId: '正在施工', taskId: '正在施工',
+    payload: { delivery: { branch: 'kernel/fix', commit: 'c0ffee' }, verdict: 'verified' }
   })
-  kernel.events.push(done(1))
   const sends: string[][] = []
-  const host = mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } })
-  const start = () => mountWorker(createTestWorker(async args => {
-    if (args[1] === 'chats') return { chats: [{ id: 'owner', title: '项目: k-alpha 项目负责人' }] }
-    if (args[1] === 'send' && args.includes('handoff')) sends.push(args)
-    return {}
-  }, { kernelFetch: kernel.fetcher }), { host })
-  let worker = await start()
-  const settled = async (sent: number) => {
-    for (let i = 0; i < 50; i++) {
-      await new Promise(resolve => setTimeout(resolve, 5))
-      const stats = (await worker.request('queue.getState')).forwardStats
-      if (stats?.running && stats.sent === sent) return
-    }
-    throw new Error('转发状态未更新')
-  }
-  try {
-    await settled(0)
-    kernel.events.push(done(2))
-    await worker.request('queue.refresh')
-    await settled(1)
-    await worker.deactivate()
-    kernel.events.push(done(3))
-    worker = await start()
-    await settled(2)
-    assert.deepEqual(kernel.cursors, [0, 1, 2])
-    assert.equal(sends.length, 2)
-    assert.deepEqual(sends[0].slice(0, 10), ['orchestration', 'send', '--to', 'bot:项目', '--chat', testChat.id, '--type', 'handoff', '--from', 'plugin:local.project-queue'])
-    assert.match(sends[0].join(' '), /done-2/)
-    assert.match(sends[1].join(' '), /done-3/)
-    assert.ok(kernel.seen.filter(call => call.route === 'GET /api/events').every(call => call.authenticated))
-  } finally { await worker.deactivate(); kernel.cleanup() }
-})
-
-test('混合模式不打开面板也按时转发新卡，显式声明插件身份以免从临时目录猜测发件人', async () => {
-  const kernel = fakeKernel()
-  kernel.projects[0].autopilotEnabled = true
-  const sends: string[][] = []
-  const commands: string[][] = []
-  const host = mockHost({
-    settings: { ...kernel.settings, dataSourceMode: 'hybrid', refreshSeconds: 5 },
-    storage: { ['kernelEventJournal:' + kernel.url]: { cursor: 673, sent: 0, receipts: [], seedBefore: 0, lastFailure: '' } }
-  })
-  const worker = await mountWorker(createTestWorker(async args => {
-    commands.push(args)
-    if (args[1] === 'chats') return { chats: [{ id: 'halo-owner', title: '项目: k-alpha 项目负责人' }] }
-    if (args[1] === 'send' && args.includes('handoff')) {
-      sends.push(args)
-      if (!args.includes('--from')) throw Object.assign(new Error('多个工作区'), { code: 'selector_ambiguous' })
-    }
-    return emptySources()
-  }, { kernelFetch: kernel.fetcher, botMetaLoader: dualBotMeta }), { host })
-  try {
-    kernel.events.push(
-      { seq: 674, eventId: 'skip-decision', ts: Date.now(), eventType: 'decision.opened', entityId: '先确认/方案', taskId: '普通排队', payload: {} },
-      { seq: 675, eventId: 'done-card', ts: Date.now(), eventType: 'task.completed', entityId: '正在施工', taskId: '正在施工',
-        payload: { delivery: { branch: 'kernel/done', commit: 'abc1234' }, verdict: 'verified' } }
-    )
-    for (let i = 0; i < 75 && !worker.logs.some(line => line.includes('1/3 sent')); i++)
-      await new Promise(resolve => setTimeout(resolve, 100))
-    assert.deepEqual(kernel.cursors.slice(0, 2), [673, 673])
-    assert.equal(sends.length, 1)
-    assert.deepEqual(sends[0].slice(0, 10), ['orchestration', 'send', '--to', 'bot:项目',
-      '--chat', testChat.id, '--type', 'handoff', '--from', 'plugin:local.project-queue'])
-    assert.ok(!sends[0].join(' ').includes('[内核 待决策]'))
-    assert.ok(commands.every(args => !args.includes('bot:项目经理') && (!args.includes('项目经理') || args[1] === 'item')))
-    assert.match(worker.logs.join(' '), /内核事件转发 #675 → bot:项目\/队列后台执行 1\/3 sent/)
-  } finally { await worker.deactivate(); kernel.cleanup() }
-})
-
-test('启动自检每次激活只读探测 UT，人工核对后刷新与重启均不恢复告警', async () => {
-  const kernel = fakeKernel()
+  const cliCalls: string[][] = []
+  const legacyJournalKey = 'kernelEventJournal:' + kernel.url
+  const legacyBgKey = 'queueBackgroundChat:' + 'U' + 'T'
   const host = mockHost({
     settings: { ...kernel.settings, dataSourceMode: 'kernel' },
-    storage: { ['kernelEventJournal:' + kernel.url]: { cursor: 717, sent: 7, seedBefore: 0, lastFailure: '', receipts: [
-      { seq: 713, eventId: 'closed-task', state: 'failed', attempts: 3, projectId: 'halo-sfc', target: 'owner',
-        subject: '[内核 任务完成] halo-sfc #713', at: 20 }
-    ] } }
+    storage: {
+      [legacyJournalKey]: { cursor: 717, sent: 7, receipts: [], seedBefore: 0, lastFailure: '' },
+      [legacyBgKey]: 'legacy-chat-id'
+    }
   })
-  const sends: string[][] = []
-  const start = () => mountWorker(createTestWorker(async args => {
-    sends.push(args)
-    if (sends.length > 1) throw Object.assign(new Error('失败'), { code: 'bot_not_found' })
+  const worker = await mountWorker(createTestWorker(async args => {
+    cliCalls.push(args)
+    if (args[1] === 'send' && args.includes('handoff')) sends.push(args)
     return { chats: [] }
   }, { kernelFetch: kernel.fetcher }), { host })
-  let worker = await start()
-  const ready = async () => {
-    for (let i = 0; i < 60; i++) {
-      const state = await worker.request('queue.getState')
-      if (state.forwardStats?.running && state.forwardCheck !== '进行中') return state
-      await new Promise(resolve => setTimeout(resolve, 5))
-    }
-    throw new Error('等待内核转发状态超时')
-  }
   try {
-    const first = await ready()
-    assert.equal(first.forwardCheck, '通过')
-    assert.match(worker.logs.join(' '), /转发通道自检 → bot:UT 通过/)
-    assert.equal(first.forwardStats?.alerts[0].eventId, 'closed-task')
-    await worker.request('queue.confirmForward', { eventId: 'closed-task' })
-    assert.deepEqual((await worker.request('queue.getState')).forwardStats?.alerts, [])
+    const view = await worker.request('queue.getState')
+    assert.equal(view.kernelStatus?.connected, true)
+    assert.equal(view.outboxAlert?.shouldAlert, false)
     await worker.request('queue.refresh')
-    assert.equal(sends.length, 1)
+    assert.equal(kernel.seen.filter(call => call.route === 'GET /api/events').length, 0)
+    assert.equal(sends.length, 0)
+    assert.equal(cliCalls.some(args => args.includes('--bot') && args.includes('U' + 'T')), false)
+  } finally {
     await worker.deactivate()
-    worker = await start()
-    const second = await ready()
-    assert.deepEqual(second.forwardStats?.alerts, [])
-    assert.equal(second.forwardStats?.sent, 7)
-    assert.equal(second.forwardCheck, '失败（bot_not_found）')
-    assert.match(worker.logs.join(' '), /转发通道自检 → bot:UT 失败（bot_not_found）/)
-    assert.equal(sends.length, 2)
-    assert.deepEqual(sends, Array.from({ length: 2 }, () => ['bot', 'chats', '--bot', 'UT', '--json']))
-  } finally { await worker.deactivate(); kernel.cleanup() }
+    kernel.cleanup()
+  }
 })
 
 test('内核项目没有匹配的 Bot 时，三个标签的视图和面板响应都符合严格 JSON', async () => {
@@ -629,8 +543,7 @@ test('仅内核模式只有一次启动通道自检，账本读写走 HTTP，回
     const body = kernel.seen.at(-1)?.body
     assert.equal(String(body?.title).length, 499)
     assert.deepEqual(body?.spec, { description: longTask })
-    assert.equal(cli.length, 1)
-    assert.deepEqual(cli[0], ['bot', 'chats', '--bot', 'UT', '--json'])
+    assert.equal(cli.length, 0)
 
     await w.request('queue.grillItem', ref(first))
     await w.request('queue.grill', { projectName: 'alpha', projectId: 'k-alpha' })
@@ -737,13 +650,13 @@ test('混合模式显式启用双 Bot 后按仓库合并、按 ID 去重，内�
     const online = await w.request('queue.getState')
     assert.equal(online.activeCount, 4)
     assert.deepEqual(online.activeQueue.map(card => card.source), ['bot', 'kernel'])
-    assert.equal(cli.commands.length, 8)
-    assert.equal(cli.commands.filter(args => args[0] === 'bot' && args[1] === 'chats' && args.includes('UT')).length, 1)
+    assert.equal(cli.commands.length, 7)
+    assert.equal(cli.commands.filter(args => args[0] === 'bot' && args[1] === 'chats' && args.includes('U' + 'T')).length, 0)
     assert.equal(cli.peak(), 2)
 
     await w.request('queue.addTask', { projectName: '双 Bot 项目', projectId: 'k-same-name', taskText: '指定内核项目' })
     assert.equal(kernel.tasks.at(-1)?.projectId, 'k-same-name')
-    assert.equal(cli.commands.length, 8)
+    assert.equal(cli.commands.length, 7)
     kernel.controls.offline = true
     await w.request('queue.refresh')
     const fallback = await w.request('queue.getState')
@@ -1899,7 +1812,7 @@ test('画布并发热调、批量并行与串行派活、AI 拆单、取消任�
   }
 })
 
-test('混合模式全源画布融合 bot:UT 与 bot:项目 活跃项并严格屏蔽 bot:项目经理噪音', async () => {
+test('混合模式全源画布融合前台 bot:项目 活跃项并严格屏蔽历史项目经理噪音与个人 Bot 查询', async () => {
   const kernel = fakeKernel()
   const pq = kernel.project('project-queue', 'project-queue', '/repos/project-queue')
   kernel.projects.splice(0, kernel.projects.length, pq)
@@ -1911,14 +1824,14 @@ test('混合模式全源画布融合 bot:UT 与 bot:项目 活跃项并严格屏
     if (args[0] === 'repo') return { repos: [{ id: 'r-pq', kind: 'git', path: '/repos/project-queue', displayName: 'project-queue' }] }
     if (args[0] === 'worktree') return { worktrees: [] }
     if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
-    if (args[1] === 'item' && args.includes('UT')) {
+    if (args[1] === 'item' && args.includes('项目')) {
       return {
         items: [{
-          uid: 'ut-237', number: 237, status: 'in_progress',
-          title: 'project-queue v0.9.0 全源任务掌控台',
+          uid: 'front-237', number: 237, status: 'in_progress',
+          title: 'project-queue v1.0.10 全源任务掌控台',
           doneMeans: '升级完成并目检验收',
           createdAt: Date.now() - 60000, updatedAt: Date.now(),
-          links: [{ kind: 'dispatch', ref: 'ctx_ut237', state: 'working', agent: 'antigravity' }]
+          links: [{ kind: 'dispatch', ref: 'ctx_front237', state: 'working', agent: 'antigravity' }]
         }]
       }
     }
@@ -1930,7 +1843,7 @@ test('混合模式全源画布融合 bot:UT 与 bot:项目 活跃项并严格屏
     return { items: [] }
   }, {
     kernelFetch: kernel.fetcher,
-    botMetaLoader: name => ({ name, exists: ['项目', '项目经理', 'UT'].includes(name), agent: 'antigravity' })
+    botMetaLoader: name => ({ name, exists: ['项目', '项目经理'].includes(name), agent: 'antigravity' })
   }), { host: mockHost({ settings: { ...kernel.settings, dataSourceMode: 'hybrid' } }) })
   try {
     const state = await w.request('canvas.getState')
@@ -1938,10 +1851,10 @@ test('混合模式全源画布融合 bot:UT 与 bot:项目 活跃项并严格屏
     assert.equal(lane.active, true)
     assert.equal(lane.running, 1)
     assert.equal(lane.tasks.length, 1)
-    assert.equal(lane.tasks[0].source, 'ut')
+    assert.equal(lane.tasks[0].source, 'project')
     assert.equal(lane.tasks[0].itemNumber, 237)
     assert.equal(lane.tasks.some(t => t.itemNumber === 88), false)
-    assert.ok(cliCalls.some(a => a[1] === 'item' && a.includes('UT')))
+    assert.equal(cliCalls.some(a => a[1] === 'item' && a.includes('U' + 'T')), false)
   } finally {
     await w.deactivate()
     kernel.cleanup()
@@ -2676,7 +2589,7 @@ test('v1.0.0 跨仓对齐真实后端 rules 契约：解析 ruleText/rule_text �
   }
 })
 
-test('v1.0.1 纯环境故障 <=2 轮自动分流给 bot:UT 并严格去重，>=3 轮熔断升回主队列，不误伤业务/红线/Bot 卡', async () => {
+test('v1.0.1 纯环境故障 <=2 轮自动分流给前台后台对话并严格去重，>=3 轮熔断升回主队列，不误伤业务/红线/Bot 卡', async () => {
   const kernel = fakeKernel()
   kernel.projects[0].name = 'aidou-ev-platform'
   kernel.tasks.push(
@@ -2734,12 +2647,12 @@ test('v1.0.1 纯环境故障 <=2 轮自动分流给 bot:UT 并严格去重，>=3
   assert.equal(tripped.circuitTripped, true)
   assert.equal(classifyKernelEnvFault(kernel.decisions[3], kernel.tasks.find(t => t.id === 'task-redline')).isEnvFault, false)
 
-  const utHandoffs: string[][] = []
+  const bgHandoffs: string[][] = []
   const host = mockHost({ settings: { ...kernel.settings, dataSourceMode: 'hybrid' } })
   const runCli = async (args: string[]): Promise<Row> => {
-    if (args[0] === 'orchestration' && args[1] === 'send' && args.includes('bot:UT') && args.includes('handoff')) {
-      utHandoffs.push(args)
-      return { messageId: 'msg_ut_' + utHandoffs.length }
+    if (args[0] === 'orchestration' && args[1] === 'send' && args.includes('bot:项目') && args.includes('handoff')) {
+      bgHandoffs.push(args)
+      return { messageId: 'msg_bg_' + bgHandoffs.length }
     }
     if (args[0] === 'repo') return { repos: [{ id: 'r1', kind: 'git', path: '/repos/alpha', displayName: 'aidou-ev-platform' }] }
     if (args[0] === 'worktree') return { worktrees: [] }
@@ -2774,8 +2687,8 @@ test('v1.0.1 纯环境故障 <=2 轮自动分流给 bot:UT 并严格去重，>=3
     assert.ok(escalated.summary.split('\n').length <= 3)
 
     // Exactly 1 handoff sent per diverted decision (2 total)
-    assert.equal(utHandoffs.length, 2)
-    const envHandoff = utHandoffs.find(args => args.join(' ').includes('dec-env-1'))!
+    assert.equal(bgHandoffs.length, 2)
+    const envHandoff = bgHandoffs.find(args => args.join(' ').includes('dec-env-1'))!
     assert.ok(envHandoff)
     assert.match(envHandoff[envHandoff.indexOf('--subject') + 1], /^\[内核环境故障自动排障\]/)
     const envBody = envHandoff[envHandoff.indexOf('--body') + 1]
@@ -2784,14 +2697,14 @@ test('v1.0.1 纯环境故障 <=2 轮自动分流给 bot:UT 并严格去重，>=3
     assert.match(envBody, /projectId：k-alpha/)
     assert.match(envBody, /ENOENT/)
 
-    // Refreshing repeatedly AND restarting the worker must NOT re-send handoffs to bot:UT
+    // Refreshing repeatedly AND restarting the worker must NOT re-send handoffs
     await worker.request('queue.refresh')
     await worker.request('queue.refresh')
-    assert.equal(utHandoffs.length, 2)
+    assert.equal(bgHandoffs.length, 2)
     await worker.deactivate()
     worker = await mountWorker(createTestWorker(runCli, { kernelFetch: kernel.fetcher }), { host })
     await worker.request('queue.refresh')
-    assert.equal(utHandoffs.length, 2)
+    assert.equal(bgHandoffs.length, 2)
 
     // Owner manual takeover brings diverted card straight to head of main queue
     await worker.request('queue.takeoverRepair', { decisionId: 'dec-env-1' })
@@ -2838,7 +2751,7 @@ test('v1.0.1 真实脏样本清洗：根治分支截断乱码、零反引号/路
   assert.equal(halo.techDetails?.raw, haloRaw)
 })
 
-test('v1.0.2 真实漏网样本 worker_escalation 运行时告警自动分流给 bot:UT 并去重、标题转中文、零留空与 dispatch ctx_ 外泄、不误拦中文业务提问', async () => {
+test('v1.0.2 真实漏网样本 worker_escalation 运行时告警自动分流给后台对话并去重、标题转中文、零留空与 dispatch ctx_ 外泄、不误拦中文业务提问', async () => {
   const realSample = {
     id: 'ask-msg_stop_6f631759f81ae6d8e845b79e',
     projectId: 'aigc-canvas-studio',
@@ -2917,12 +2830,12 @@ test('v1.0.2 真实漏网样本 worker_escalation 运行时告警自动分流给
   })
   kernel.decisions.splice(0, kernel.decisions.length, realSample as unknown as typeof kernel.decisions[number], bizEscalation)
 
-  const utHandoffs: string[][] = []
+  const bgHandoffs: string[][] = []
   const host = mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } })
   const runCli = async (args: string[]): Promise<Row> => {
-    if (args[0] === 'orchestration' && args[1] === 'send' && args.includes('bot:UT') && args.includes('handoff')) {
-      utHandoffs.push(args)
-      return { messageId: 'msg_ut_v102_' + utHandoffs.length }
+    if (args[0] === 'orchestration' && args[1] === 'send' && args.includes('bot:项目') && args.includes('handoff')) {
+      bgHandoffs.push(args)
+      return { messageId: 'msg_bg_v102_' + bgHandoffs.length }
     }
     if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
     return { messageId: 'msg_check' }
@@ -2964,19 +2877,19 @@ test('v1.0.2 真实漏网样本 worker_escalation 运行时告警自动分流给
     assert.ok(diverted.techDetails?.raw.includes(realSample.question))
     assert.ok(diverted.techDetails?.raw.includes('dispatch ctx_74d9e791365a'))
 
-    // Deduplicated handoff sent exactly once to bot:UT with full technical details
-    assert.equal(utHandoffs.length, 1)
-    const handoffBody = utHandoffs[0][utHandoffs[0].indexOf('--body') + 1]
+    // Deduplicated handoff sent exactly once to front background chat with full technical details
+    assert.equal(bgHandoffs.length, 1)
+    const handoffBody = bgHandoffs[0][bgHandoffs[0].indexOf('--body') + 1]
     assert.match(handoffBody, /decisionId：ask-msg_stop_6f631759f81ae6d8e845b79e/)
     assert.match(handoffBody, /dispatchId：ctx_74d9e791365a/)
     assert.ok(handoffBody.includes('structworker_700e61c6-eaff-4884-995f-fb80af0bad9e'))
 
-    // Refresh & worker restart must NOT duplicate bot:UT notifications
+    // Refresh & worker restart must NOT duplicate notifications
     await worker.request('queue.refresh')
     await worker.deactivate()
     worker = await mountWorker(createTestWorker(runCli, { kernelFetch: kernel.fetcher }), { host })
     await worker.request('queue.refresh')
-    assert.equal(utHandoffs.length, 1)
+    assert.equal(bgHandoffs.length, 1)
   } finally {
     await worker.deactivate()
     kernel.cleanup()
@@ -3101,7 +3014,7 @@ test('v1.0.2 增补：三段式前因后果卡（内核卡 + Bot 待办卡 goal/
   assert.deepEqual(bareBot.contextSummary.timeline, [])
 })
 
-test('v1.0.3 增补：worker_question 走后台分流交给 bot:UT（去重、不刷 bot:项目），UT 经内核作答后自动结案', async () => {
+test('v1.0.3 增补：worker_question 走后台分流交给前台后台对话（去重、不进主聊），经内核作答后自动结案', async () => {
   const kernel = fakeKernel()
   const game1 = JSON.parse(readFileSync(new URL('./fixtures/game1-worker-question.json', import.meta.url), 'utf8'))
   kernel.decisions.splice(0, kernel.decisions.length,
@@ -3112,18 +3025,20 @@ test('v1.0.3 增补：worker_question 走后台分流交给 bot:UT（去重、�
       recommendedOption: '今晚发布', status: 'open', answerText: null, answeredAt: null, createdAt: 410
     }
   )
-  const utHandoffs: string[][] = []
-  const toFrontBot: string[][] = []
+  const bgHandoffs: string[][] = []
+  const toHomeChat: string[][] = []
   const host = mockHost({ settings: { ...kernel.settings, dataSourceMode: 'kernel' } })
   const runCli = async (args: string[]): Promise<Row> => {
-    if (args[0] === 'orchestration' && args[1] === 'send' && args.includes('bot:UT') && args.includes('handoff')) {
-      utHandoffs.push(args)
-      return { messageId: 'msg_ut_' + utHandoffs.length }
+    if (args[0] === 'orchestration' && args[1] === 'send' && args.includes('bot:项目') && args.includes('handoff')) {
+      const chatArg = args[args.indexOf('--chat') + 1]
+      if (chatArg === 'home') toHomeChat.push(args)
+      bgHandoffs.push(args)
+      return { messageId: 'msg_bg_' + bgHandoffs.length }
     }
-    if ((args[0] === 'agent' && args[1] === 'send') || (args[0] === 'orchestration' && args.includes('bot:项目'))) toFrontBot.push(args)
+    if (args[0] === 'agent' && args[1] === 'send') toHomeChat.push(args)
     if (args[0] === 'repo') return { repos: [] }
     if (args[0] === 'worktree') return { worktrees: [] }
-    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }] }
+    if (args[1] === 'chats') return { chats: [{ id: 'home', home: true }, testChat] }
     if (args[1] === 'item') return { items: [] }
     return { messageId: 'msg_check' }
   }
@@ -3135,31 +3050,31 @@ test('v1.0.3 增补：worker_question 走后台分流交给 bot:UT（去重、�
     assert.equal(view.backgroundRepair[0].decisionId, game1.id)
     assert.equal(view.backgroundRepair[0].backgroundKind, 'worker_question')
 
-    assert.equal(utHandoffs.length, 1)
-    const subject = utHandoffs[0][utHandoffs[0].indexOf('--subject') + 1]
-    const body = utHandoffs[0][utHandoffs[0].indexOf('--body') + 1]
+    assert.equal(bgHandoffs.length, 1)
+    const subject = bgHandoffs[0][bgHandoffs[0].indexOf('--subject') + 1]
+    const body = bgHandoffs[0][bgHandoffs[0].indexOf('--body') + 1]
     assert.match(subject, /^\[内核技术提问代答\]/)
     assert.match(body, new RegExp('decisionId：' + game1.id))
     assert.match(body, new RegExp('POST /api/decisions/' + game1.id + '/answer'))
     assert.match(body, /分流原因：执行端技术提问（不进主人待处理队列）/)
     assert.match(body, /可选项：无/)
     assert.match(body, /protected_files/)
-    assert.deepEqual(toFrontBot, [])
+    assert.deepEqual(toHomeChat, [])
 
     // 去重：反复刷新与重启都不重发
     await worker.request('queue.refresh')
     await worker.deactivate()
     worker = await mountWorker(createTestWorker(runCli, { kernelFetch: kernel.fetcher }), { host })
     await worker.request('queue.refresh')
-    assert.equal(utHandoffs.length, 1)
+    assert.equal(bgHandoffs.length, 1)
 
-    // UT 通过内核作答后，卡片从后台列表消失（自动结案）
+    // 经内核作答后，卡片从后台列表消失（自动结案）
     kernel.decisions[0].status = 'answered'
     await worker.request('queue.refresh')
     const after = await worker.request('queue.getState', { tab: 'queue' })
     assert.equal(after.backgroundRepairCount, 0)
     assert.deepEqual(after.activeQueue.map(c => c.decisionId), ['dec-owner-plain'])
-    assert.deepEqual(toFrontBot, [])
+    assert.deepEqual(toHomeChat, [])
   } finally {
     await worker.deactivate()
     kernel.cleanup()
@@ -3185,7 +3100,7 @@ const botCardPlain: Row = {
   question: { gist: '运营希望提高新用户转化。', text: '登录页要不要加微信快捷登录？\n- 加上\n- 先不加' }
 }
 
-test('项目经理 #295 技术卡不进主人队列：折叠为后台处理、不计待处理数、给项目经理和 UT 各一条 handoff、同版本只发一次', async () => {
+test('项目经理 #295 技术卡不进主人队列：折叠为后台处理、不计待处理数、只发给原 Bot、同版本只发一次', async () => {
   const items: Row[] = [{ ...botCard295, version: 1 }, botCardPlain]
   const replies: string[][] = []
   const sends: string[][] = []
@@ -3221,16 +3136,15 @@ test('项目经理 #295 技术卡不进主人队列：折叠为后台处理、�
     assert.equal(projects.projects.reduce((n, p) => n + p.activeNeedsYouCount, 0), 1)
 
     const bySubject = sends.filter(a => a[a.indexOf('--subject') + 1].startsWith('[技术提问改人话]'))
-    assert.equal(bySubject.length, 2)
+    assert.equal(bySubject.length, 1)
     const targets = bySubject.map(a => a[a.indexOf('--to') + 1]).sort()
-    assert.deepEqual(targets, ['bot:UT', 'bot:项目经理'])
+    assert.deepEqual(targets, ['bot:项目经理'])
     for (const args of bySubject) assert.equal(args[args.indexOf('--type') + 1], 'handoff')
-    const pm = bySubject.find(a => a[a.indexOf('--to') + 1] === 'bot:项目经理')!
+    const pm = bySubject[0]!
     const body = pm[pm.indexOf('--body') + 1]
-    assert.match(body, /你挂给主人的问题含技术细节，主人要求技术问题由你和 UT 自行决定/)
+    assert.match(body, /你挂给主人的问题含技术细节，主人要求技术问题由你自行决定/)
     assert.match(body, /能自己定的直接定并取消提问；确实需要主人拍板的业务取舍，请改成一句人话 \+ 至少 2 个选项重新挂/)
     assert.match(body, /原问题：[\s\S]*受保护的测试入口 run\.ts/)
-    assert.match(bySubject.find(a => a[a.indexOf('--to') + 1] === 'bot:UT')![bySubject[0].indexOf('--body') + 1], /UT 兜底/)
 
     // 同一版本：无关事件、刷新与重启都不再发
     items[0] = { ...items[0], lastEventId: 'ev-295-b' }
@@ -3239,12 +3153,12 @@ test('项目经理 #295 技术卡不进主人队列：折叠为后台处理、�
     await worker.deactivate()
     worker = await mountWorker(createTestWorker(run, { botMetaLoader: dualBotMeta }), { host })
     await worker.request('queue.refresh')
-    assert.equal(sends.filter(a => a[a.indexOf('--subject') + 1].startsWith('[技术提问改人话]')).length, 2)
+    assert.equal(sends.filter(a => a[a.indexOf('--subject') + 1].startsWith('[技术提问改人话]')).length, 1)
 
     // 项目经理改了问题（新版本）仍含技术词，则再发一次
     items[0] = { ...items[0], version: 2 }
     await worker.request('queue.refresh')
-    assert.equal(sends.filter(a => a[a.indexOf('--subject') + 1].startsWith('[技术提问改人话]')).length, 4)
+    assert.equal(sends.filter(a => a[a.indexOf('--subject') + 1].startsWith('[技术提问改人话]')).length, 2)
 
     // 作答通道不变：主人接管后，卡回到待处理队列，选项原样可答
     const updated = await worker.request('queue.getState', { tab: 'queue' })
@@ -3323,17 +3237,17 @@ test('保留长业务标题、普通入口、混合风险、盘点、多问和�
   assert.equal(snapshot.activeQueue.length, items.length)
 })
 
-test('模拟转交失败、抄送缺回执、UT 自己提问，刷新及重启均不重复发送', async () => {
-  for (const mode of ['失败', '缺回执', 'UT']) {
-    const owner = mode === 'UT' ? 'UT' : '项目'
+test('模拟转交失败、缺回执与正常投递，刷新及重启均不重复发送', async () => {
+  for (const mode of ['失败', '缺回执', '成功']) {
+    const owner = '项目'
     const targets: string[] = []
     const item: Row = { ...botCard295, __botName: owner }
     const run = async (args: string[]): Promise<Row> => {
       if (args[0] === 'orchestration' && args[1] === 'send') {
         const target = args[args.indexOf('--to') + 1]
         targets.push(target)
-        if (mode === '失败' && target === 'bot:项目') throw new Error('模拟拒绝')
-        if (mode === '缺回执' && target === 'bot:UT') return {}
+        if (mode === '失败') throw new Error('模拟拒绝')
+        if (mode === '缺回执') return {}
         return { messageId: 'msg_' + targets.length }
       }
       if (args[1] === 'item') return { items: args.includes(owner) ? [item] : [] }
@@ -3349,16 +3263,16 @@ test('模拟转交失败、抄送缺回执、UT 自己提问，刷新及重启�
         item.lastEventId = 'unrelated-' + i
         await worker.request('queue.refresh')
         const view = await worker.request('queue.getState', { tab: 'queue' })
-        assert.equal(view.activeCount, mode === 'UT' ? 0 : 1)
-        assert.equal(view.backgroundRepairCount, mode === 'UT' ? 1 : 0)
-        if (mode === 'UT') assert.ok(view.backgroundRepair[0].backgroundRepairDispatchedAt)
+        assert.equal(view.activeCount, mode === '成功' ? 0 : 1)
+        assert.equal(view.backgroundRepairCount, mode === '成功' ? 1 : 0)
+        if (mode === '成功') assert.ok(view.backgroundRepair[0].backgroundRepairDispatchedAt)
         else {
-          assert.match(view.activeQueue[0].backgroundLabel!, mode === '失败' ? /项目：发送失败/ : /UT：未确认送达/)
+          assert.match(view.activeQueue[0].backgroundLabel!, mode === '失败' ? /项目：发送失败/ : /项目：未确认送达/)
           assert.equal(view.activeQueue[0].decisionId, undefined)
         }
       } finally { await worker.deactivate() }
     }
-    assert.deepEqual(targets, mode === 'UT' ? ['bot:UT'] : ['bot:项目', 'bot:UT'])
+    assert.deepEqual(targets, ['bot:项目'])
   }
 })
 
@@ -3793,99 +3707,5 @@ test('慢或失败的 worktree ps 静默降级为缓存/空列表，不拖垮刷
   } finally {
     releaseSlow()
     await w.deactivate()
-  }
-})
-
-test('v1.0.9 worker 端到端：关键里程碑直推主聊、中间波次留后台、重启严格幂等、缺主聊优雅回退', async () => {
-  const kernel = fakeKernel()
-  kernel.projects[0].autopilotEnabled = true
-  kernel.tasks.splice(0, kernel.tasks.length,
-    { id: 't-top', projectId: 'k-alpha', title: '独立顶层单', status: 'done', priority: 0, queueOrder: 1, createdAt: 10, updatedAt: 20 },
-    { id: 't-mid', projectId: 'k-alpha', title: '波次1中间单', status: 'done', priority: 0, queueOrder: 2, createdAt: 10, updatedAt: 20, waveRole: 'intermediate' },
-    { id: 't-join', projectId: 'k-alpha', title: '波次2合龙单', status: 'done', priority: 0, queueOrder: 3, createdAt: 10, updatedAt: 20, waveRole: 'join', dependsOn: ['t-mid'] },
-    { id: 't-express', projectId: 'k-alpha', title: '急诊单', status: 'done', priority: 5, queueOrder: 0, createdAt: 10, updatedAt: 20, waveRole: 'intermediate', spec: { lane: 'express' } }
-  )
-  const now = Date.now()
-  kernel.events.push(
-    { seq: 1, eventId: 'm-top', ts: now + 1, eventType: 'task.completed', entityId: 't-top', taskId: 't-top',
-      payload: { delivery: { branch: 'feat/top', commit: '111aaa' }, verdict: 'verified' } },
-    { seq: 2, eventId: 'm-mid', ts: now + 2, eventType: 'task.completed', entityId: 't-mid', taskId: 't-mid', payload: {} },
-    { seq: 3, eventId: 'm-join', ts: now + 3, eventType: 'task.completed', entityId: 't-join', taskId: 't-join',
-      payload: { delivery: { branch: 'feat/join', commit: '222bbb' }, verdict: 'verified' } },
-    { seq: 4, eventId: 'm-express', ts: now + 4, eventType: 'task.completed', entityId: 't-express', taskId: 't-express',
-      payload: { delivery: { branch: 'feat/express', commit: '333ccc' }, verdict: 'verified' } },
-    { seq: 5, eventId: 'm-fail', ts: now + 5, eventType: 'task.failed', entityId: 't-mid', taskId: 't-mid',
-      payload: { reason: '验收失败' } }
-  )
-
-  const sends: string[][] = []
-  let includeHome = true
-  const host = mockHost({
-    settings: { ...kernel.settings, dataSourceMode: 'kernel' },
-    storage: { ['kernelEventJournal:' + kernel.url]: { cursor: 0, sent: 0, receipts: [], seedBefore: 0, lastFailure: '' } }
-  })
-  const start = () => mountWorker(createWorker(async args => {
-    if (args[0] === 'bot' && args[1] === 'chats') {
-      return { chats: includeHome ? [{ id: 'front-home', home: true, closed: false }, testChat] : [testChat] }
-    }
-    if (args[0] === 'orchestration' && args[1] === 'send') {
-      assert.ok(!args.includes('--item'))
-      sends.push(args)
-      return { messageId: 'msg-' + sends.length }
-    }
-    return {}
-  }, Date.now, () => ({ groups: DEFAULT_GROUPS, stages: {}, archived: [] }), () => {}, () => {}, {
-    kernelFetch: kernel.fetcher,
-    botMetaLoader: name => ({ name, exists: name === '项目', agent: 'antigravity' }),
-    modelConfigLoader: () => ({ config: defaultModelConfig() }),
-    modelConfigSaver: () => {},
-    catalogLoader: async () => ({ agents: [], synced: true, fetchedAt: 0 }),
-    botLaunchLoader: async () => null
-  }), { host })
-
-  const waitSent = async (w: Awaited<ReturnType<typeof start>>, expected: number) => {
-    for (let i = 0; i < 80; i++) {
-      const stats = (await w.request('queue.getState')).forwardStats
-      if (stats?.running && stats.sent === expected) return stats
-      await new Promise(resolve => setTimeout(resolve, 10))
-    }
-    throw new Error('等待转发计数超时')
-  }
-
-  let worker = await start()
-  try {
-    await waitSent(worker, 5)
-    assert.equal(sends.length, 5)
-    const chatOf = (evId: string) => {
-      const args = sends.find(a => a[a.indexOf('--subject') + 1].endsWith(' · ' + evId))
-      return args?.[args.indexOf('--chat') + 1]
-    }
-    assert.equal(chatOf('m-top'), 'front-home')
-    assert.equal(chatOf('m-mid'), testChat.id)
-    assert.equal(chatOf('m-join'), 'front-home')
-    assert.equal(chatOf('m-express'), 'front-home')
-    assert.equal(chatOf('m-fail'), 'front-home')
-
-    // Restart with same storage: already-delivered events are never re-sent
-    await worker.deactivate()
-    worker = await start()
-    await waitSent(worker, 5)
-    assert.equal(sends.length, 5)
-
-    // When Home Chat is unavailable, new milestone gracefully falls back to background chat
-    includeHome = false
-    await worker.deactivate()
-    kernel.events.push({
-      seq: 6, eventId: 'm-fallback', ts: now + 6, eventType: 'circuit.tripped', entityId: 't-top', taskId: 't-top',
-      payload: { provider: 'codex', category: 'auth', detail: '需重新授权' }
-    })
-    worker = await start()
-    const afterFallback = await waitSent(worker, 6)
-    assert.deepEqual(afterFallback.alerts, [])
-    assert.equal(sends.length, 6)
-    assert.equal(chatOf('m-fallback'), testChat.id)
-  } finally {
-    await worker.deactivate()
-    kernel.cleanup()
   }
 })

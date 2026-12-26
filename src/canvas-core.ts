@@ -1464,11 +1464,11 @@ export function canvasState(
   const includeProbes = options.includeProbes === true
   const includeHidden = options.includeHidden === true
   const frontBot = options.frontBotName || '项目'
-  const utBot = options.utBotName || 'UT'
-  // Strictly ingest ONLY frontBot ('项目') and utBot ('UT'); never '项目经理'.
+  const utBot = options.utBotName || ''
+  // Strictly ingest frontBot (and optional custom personal bot if explicitly passed); never legacy manager bot.
   const allowedBotItems = (options.botItems ?? []).filter(item => {
     const owner = belongsTo(item, frontBot)
-    if (owner !== frontBot && owner !== utBot) return false
+    if (owner !== frontBot && (!utBot || owner !== utBot)) return false
     if (!includeHidden && !includeProbes && isSmokeProbeText(str(item.title))) return false
     return true
   })
@@ -1695,7 +1695,7 @@ export function canvasState(
     }
   }
 
-  // All-source Bot item aggregation (bot:项目 + bot:UT) with strict deduplication.
+  // All-source Bot item aggregation with strict deduplication.
   const matchLane = buildLaneMatcher(projects, groups, options.repos ?? [])
   const dedupeKernelIds = new Set([...activeKernelTaskIds, ...visibleKernelTaskIds])
   const ensureLane = (target: { id: string; name: string; repoName?: string }): CanvasProject => {
@@ -1715,7 +1715,7 @@ export function canvasState(
   const botHistoryByLane = new Map<string, { target: { id: string; name: string; repoName?: string }; item: Row; owner: string; source: CanvasSource; closedAt: number }[]>()
   for (const item of allowedBotItems) {
     const owner = belongsTo(item, frontBot)
-    const source: CanvasSource = owner === utBot ? 'ut' : 'project'
+    const source: CanvasSource = utBot && owner === utBot ? 'ut' : 'project'
     const key = botItemIdentity(item, owner)
     if (consumedBotItems.has(key)) continue
     const status = botStatusOf(item)

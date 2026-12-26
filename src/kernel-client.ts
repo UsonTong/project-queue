@@ -15,12 +15,52 @@ export type KernelSchedulerLimits = {
   maxPendingReview: number
   backpressurePaused: boolean
 }
+export type KernelOutboxSummary = {
+  enabled: boolean
+  pendingCount: number
+  sendingCount: number
+  deadCount: number
+  oldestPendingAgeMs: number
+  lastError: string | null
+  lastErrorCode: string | null
+  lastSuccessAt: string | null
+}
+export type KernelOutboxStatus = 'pending' | 'sending' | 'sent' | 'superseded' | 'dead'
+export type KernelOutboxItem = {
+  id: number
+  eventId: string
+  entityKey: string
+  eventType: string
+  target: string
+  channel: string
+  status: KernelOutboxStatus
+  attempts: number
+  maxAttempts: number
+  nextAttemptAt: string
+  lastError: string | null
+  lastErrorCode: string | null
+  createdAt: string
+  taskId: string | null
+  projectId: string | null
+  decisionId: string | null
+  title: string | null
+}
+export type KernelOutboxResponse = {
+  summary?: KernelOutboxSummary
+  items: KernelOutboxItem[]
+}
+export type KernelOutboxReplayResult = {
+  ok: boolean
+  replayed: number
+  ids: number[]
+}
 export type KernelHealth = LaneLimits & {
   status: string
   now: string
   activeTasks: number
   pendingDecisions: number
   schedulerLimits?: KernelSchedulerLimits
+  outbox?: KernelOutboxSummary
 }
 export type KernelProject = {
   id: string; name: string; repoPath: string; status: string; createdAt: number; updatedAt: number
@@ -533,6 +573,70 @@ function parsePolicy(value: unknown): KernelPolicy {
   }
 }
 
+function nullableStr(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+function nonNegInt(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0
+}
+
+function parseOutboxSummary(value: unknown): KernelOutboxSummary | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const raw = value as Record<string, unknown>
+  return {
+    enabled: raw.enabled === true,
+    pendingCount: nonNegInt(raw.pendingCount),
+    sendingCount: nonNegInt(raw.sendingCount),
+    deadCount: nonNegInt(raw.deadCount),
+    oldestPendingAgeMs: nonNegInt(raw.oldestPendingAgeMs),
+    lastError: nullableStr(raw.lastError),
+    lastErrorCode: nullableStr(raw.lastErrorCode),
+    lastSuccessAt: nullableStr(raw.lastSuccessAt)
+  }
+}
+
+const OUTBOX_STATUSES = new Set<KernelOutboxStatus>(['pending', 'sending', 'sent', 'superseded', 'dead'])
+
+function parseOutboxItem(row: unknown): KernelOutboxItem | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+  const raw = row as Record<string, unknown>
+  const id = typeof raw.id === 'number' && Number.isSafeInteger(raw.id) && raw.id > 0 ? raw.id : 0
+  if (!id) return null
+  const statusRaw = typeof raw.status === 'string' ? raw.status : ''
+  const status: KernelOutboxStatus = OUTBOX_STATUSES.has(statusRaw as KernelOutboxStatus)
+    ? (statusRaw as KernelOutboxStatus)
+    : 'pending'
+  return {
+    id,
+    eventId: strVal(raw.eventId),
+    entityKey: strVal(raw.entityKey),
+    eventType: strVal(raw.eventType),
+    target: strVal(raw.target),
+    channel: strVal(raw.channel),
+    status,
+    attempts: nonNegInt(raw.attempts),
+    maxAttempts: Math.max(1, nonNegInt(raw.maxAttempts) || 1),
+    nextAttemptAt: strVal(raw.nextAttemptAt),
+    lastError: nullableStr(raw.lastError),
+    lastErrorCode: nullableStr(raw.lastErrorCode),
+    createdAt: strVal(raw.createdAt),
+    taskId: nullableStr(raw.taskId),
+    projectId: nullableStr(raw.projectId),
+    decisionId: nullableStr(raw.decisionId),
+    title: nullableStr(raw.title)
+  }
+}
+
+function parseOutboxReplay(value: unknown): KernelOutboxReplayResult {
+  const raw = fields(value)
+  return {
+    ok: raw.ok !== false,
+    replayed: nonNegInt(raw.replayed),
+    ids: numberList(raw.ids).filter(id => Number.isSafeInteger(id) && id > 0)
+  }
+}
+
 function parseSchedulerLimits(value: unknown): KernelSchedulerLimits | undefined {
   const raw = fields(value)
   const activeCoding = raw.activeCoding
@@ -933,14 +1037,57 @@ export class KernelClient {
   }
 
   async health() {
-    const raw = fields(await this.request('/health'))
+    let raw: Record<string, unknown>
+    try {
+      raw = fields(await this.request('/health'))
+    } catch (error) {
+      if (error instanceof KernelHttpError && error.status === 404) {
+        raw = fields(await this.request('/api/health'))
+      } else {
+        throw error
+      }
+    }
     const result = record<KernelHealth>(raw, ['status', 'now'], ['activeTasks', 'pendingDecisions'])
     if (result.status !== 'ok') throw new Error('编排内核暂未就绪')
     const schedulerLimits = parseSchedulerLimits(raw.schedulerLimits)
     const verifyLimits = parseVerifyLimits(raw.verifyLimits)
     const expressLimits = parseExpressLimits(raw.expressLimits)
-    return { status: result.status, now: result.now, activeTasks: result.activeTasks, pendingDecisions: result.pendingDecisions,
-      ...(schedulerLimits && { schedulerLimits }), ...(verifyLimits && { verifyLimits }), ...(expressLimits && { expressLimits }) }
+    const outbox = parseOutboxSummary(raw.outbox)
+    return {
+      status: result.status,
+      now: result.now,
+      activeTasks: result.activeTasks,
+      pendingDecisions: result.pendingDecisions,
+      ...(schedulerLimits && { schedulerLimits }),
+      ...(verifyLimits && { verifyLimits }),
+      ...(expressLimits && { expressLimits }),
+      ...(outbox && { outbox })
+    }
+  }
+
+  async listOutbox(params: { status?: string; limit?: number } = {}): Promise<KernelOutboxResponse | null> {
+    const status = params.status?.trim() || 'pending,sending,dead'
+    const limit = Math.max(1, Math.min(20, Math.floor(params.limit ?? 5)))
+    const query = new URLSearchParams({ status, limit: String(limit) })
+    try {
+      const raw = fields(await this.request('/api/outbox?' + query.toString()))
+      const summary = parseOutboxSummary(raw.summary)
+      const rawItems = Array.isArray(raw.items) ? raw.items : []
+      const items = rawItems.map(parseOutboxItem).filter((item): item is KernelOutboxItem => item !== null)
+      return { ...(summary ? { summary } : {}), items }
+    } catch (error) {
+      if (error instanceof KernelHttpError && error.status === 404) return null
+      throw error
+    }
+  }
+
+  async replayDeadOutbox(): Promise<KernelOutboxReplayResult> {
+    return parseOutboxReplay(await this.request('/api/outbox/replay-dead', {}))
+  }
+
+  async replayOutboxItem(id: number): Promise<KernelOutboxReplayResult> {
+    if (!Number.isSafeInteger(id) || id <= 0) throw new Error('无效的通知编号')
+    return parseOutboxReplay(await this.request('/api/outbox/' + encodeURIComponent(String(id)) + '/replay', {}))
   }
 
   async readSchedulerLimits(): Promise<KernelSchedulerLimits | undefined> {

@@ -182,7 +182,7 @@ test('v1.0.3 面板：H2 卡展示推荐标签与后果，点「再派一轮返�
 })
 
 // ---------------------------------------------------------------------------
-// v1.0.3 addendum: worker 技术提问与不合格卡一律分流给 bot:UT，不进主人队列
+// v1.0.3 addendum: worker 技术提问与不合格卡一律走后台分流，不进主人队列
 // ---------------------------------------------------------------------------
 const game1 = JSON.parse(readFileSync(join(here, 'fixtures', 'game1-worker-question.json'), 'utf8')) as KernelDecision
 
